@@ -44,7 +44,9 @@ pub(crate) enum Ended {
     Said(String),
     /// It exited with another code, printing this last.
     Code(i32, String),
-    /// The system stopped it (Unix: the signal's number), printing this last.
+    /// The system stopped it (Unix: the signal's number), printing this last. On Windows
+    /// a stopped program ends with a code instead, so this is never made there.
+    #[cfg_attr(not(unix), allow(dead_code))]
     Stopped(i32, String),
     /// It was still going when patience ran out.
     TooLong,
@@ -143,10 +145,20 @@ pub(crate) fn judge(ended: Ended) -> Option<Found> {
             signal_name(signal), with(&last)
         ))),
         Ended::Code(code, last) => Some(Found::Fails(format!(
-            "Search by meaning can't run on this computer: its engine stopped while starting (exit code {:#x}).{}",
-            code, with(&last)
+            "Search by meaning can't run on this computer: its engine stopped while starting ({}).{}",
+            code_name(code), with(&last)
         ))),
         Ended::TooLong | Ended::NotStarted(_) => None,
+    }
+}
+
+/// Windows reports a stopped program as an exit code; the common ones are named.
+fn code_name(code: i32) -> String {
+    match code as u32 {
+        0xC000_001D => "an instruction this processor doesn't have".to_string(),
+        0xC000_0005 => "a memory fault".to_string(),
+        0xC000_0409 | 0xC000_0374 => "it aborted".to_string(),
+        _ => format!("exit code {:#x}", code),
     }
 }
 
@@ -395,6 +407,10 @@ mod tests {
         assert!(why.contains("an instruction this processor doesn't have"), "{}", why);
         let Some(Found::Fails(why)) = judge(Ended::Stopped(6, "Assertion '__n < this->size()' failed.".into())) else { panic!("should fail") };
         assert!(why.contains("it aborted") && why.contains("It said: Assertion"), "{}", why);
+        let Some(Found::Fails(why)) = judge(Ended::Code(0xC000_001Du32 as i32, String::new())) else { panic!("should fail") };
+        assert!(why.contains("an instruction this processor doesn't have"), "Windows names it too: {}", why);
+        let Some(Found::Fails(why)) = judge(Ended::Code(7, "boom".into())) else { panic!("should fail") };
+        assert!(why.contains("exit code 0x7") && why.contains("It said: boom"), "{}", why);
         let Some(Found::Fails(why)) = judge(Ended::Said("the library wasn't found".into())) else { panic!("should fail") };
         assert!(why.ends_with("the library wasn't found"), "{}", why);
     }
