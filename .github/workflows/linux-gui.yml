@@ -190,6 +190,7 @@ jobs:
           if ldd "$D/usr/bin/geniuz-dashboard" | grep -q "not found"; then
             echo "::error::the deb's binary has unresolved libraries"; ldd "$D/usr/bin/geniuz-dashboard" | grep "not found"; exit 1
           fi
+          echo "3da6146e14e7b8aaec625dde11d6114c7457c87a5f93d744897da8781e35c673  $D/usr/lib/geniuz/libonnxruntime.so.1" | sha256sum -c -
           if ldd "$D/usr/bin/geniuz-dashboard" | grep -qi onnxruntime; then
             echo "::error::the deb's binary is linked to ORT again; it must open it only when needed"; exit 1
           fi

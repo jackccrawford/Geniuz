@@ -700,7 +700,7 @@ fn run(cli: Cli) -> Result<String, String> {
                 // Said in the JSON too, so a script knows the fix; absent when there's none.
                 if !result.embedded {
                     out["note"] = match geniuz::embedding::meaning_cannot_run() {
-                        Some(_) => "Found by its words: search by meaning can't run on this computer ('geniuz status' says why).".into(),
+                        Some(_) => "Found by its words: the built-in search model isn't running on this computer ('geniuz status' says why).".into(),
                         None => "Found by keywords only for now: run 'geniuz backfill' later to make it searchable by meaning.".into(),
                     };
                 }
@@ -715,7 +715,7 @@ fn run(cli: Cli) -> Result<String, String> {
                     Ok(format!("✅ Kept {}{}", address, with))
                 } else {
                     let how = match geniuz::embedding::meaning_cannot_run() {
-                        Some(_) => "found by its words: search by meaning can't run on this computer",
+                        Some(_) => "found by its words: the built-in search model isn't running on this computer",
                         None => "found by keywords only for now: run 'geniuz backfill' later",
                     };
                     Ok(format!(
@@ -1063,7 +1063,7 @@ fn run(cli: Cli) -> Result<String, String> {
             if let Ok(n) = db.unembedded_count() {
                 if n > 0 && geniuz::embedding::meaning_cannot_run().is_some() {
                     // No backfill is advised where the engine can't run it.
-                    lines.push("\n(Found by their words: search by meaning can't run on this computer.)".to_string());
+                    lines.push("\n(Found by their words: the built-in search model isn't running on this computer.)".to_string());
                 } else if n > 0 {
                     lines.push(format!(
                         "\n({} {} not embedded, so these results may be incomplete. Run 'geniuz backfill'.)",

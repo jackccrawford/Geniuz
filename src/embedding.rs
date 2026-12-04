@@ -481,7 +481,9 @@ pub fn create_backend() -> Result<Box<dyn EmbeddingBackend>, String> {
         Err(e) => {
             // A computer whose processor can't run the engine was told so once, by the
             // check that found it. Saying it again on every keep would bury the keep.
-            let known = crate::engine::known_to_fail(&models_dir());
+            // Only that explanation is not repeated: a model file that fails its checksum, or
+            // a download that fails, comes before the engine is asked and is always said.
+            let known = crate::engine::status_line(&models_dir()).as_deref() == Some(e.as_str());
             if !known {
                 eprintln!("[geniuz] The built-in search model couldn't load ({}); trying Ollama.", e);
             }
@@ -677,8 +679,10 @@ pub fn check_engine_ahead() {
     }
 }
 
-/// Why search by meaning can't run on this computer, when a check has found that it
-/// can't; `None` otherwise. Messages use it to avoid advising a backfill that can't work.
+/// Why the built-in search model isn't running on this computer, when a check has found
+/// that it can't (or couldn't, for now); `None` otherwise. Messages use it to avoid
+/// advising a backfill that can't work. It says nothing of an embedding service set up
+/// in its place: a memory that service embedded is reported as searchable by meaning.
 pub fn meaning_cannot_run() -> Option<String> {
     crate::engine::status_line(&models_dir())
 }

@@ -42,7 +42,8 @@ jobs:
       # From 5.2.0 the Linux program is not linked to this library: it opens it the
       # first time the search model is wanted (src/engine.rs). It is still fetched
       # here, by hash, because it ships in the tarball beside the program. The two
-      # ORT_ variables and the rpath below no longer affect the build.
+      # ORT_ variables are now unused, and the rpath in the Build step is no longer
+      # needed: src/engine.rs finds the library itself.
       - name: Install ONNX Runtime 1.22 (Linux, pinned by hash, shipped beside the program)
         if: runner.os == 'Linux'
         run: |
@@ -71,9 +72,10 @@ jobs:
 
       - name: Build
         run: |
-          # Linux: an rpath of $ORIGIN/../lib, so the system's loader finds the
-          # bundled ONNX Runtime beside the program even when it is started
-          # without the launcher script. install.sh still installs the launcher.
+          # Linux: an rpath of $ORIGIN/../lib. Until 5.2.0 this let the system's
+          # loader find the bundled ONNX Runtime. The program now opens that library
+          # itself (src/engine.rs) and is not linked to it, so the rpath does nothing;
+          # it is left so this step changes as little as possible in one release.
           if [ "${{ runner.os }}" = "Linux" ]; then
             export RUSTFLAGS='-C link-arg=-Wl,-rpath,$ORIGIN/../lib'
           fi

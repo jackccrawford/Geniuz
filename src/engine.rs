@@ -10,7 +10,7 @@
 //! model, and asked again only when the program or the engine's library changes.
 //!
 //! Where the engine can't run, keeping, recent and word search work as before, and
-//! `create_backend` says once why search by meaning is unavailable.
+//! `create_backend` says once why the built-in model is unavailable.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -44,21 +44,35 @@ pub enum Found {
     Fails(String),
 }
 
-/// What a note says: what a check found, or that one ran out of patience at this time
-/// (seconds since 1970) and another shouldn't be tried yet.
+/// What a note says: what a check found, or that a check at this time (seconds since
+/// 1970) settled nothing, why, and that another shouldn't be tried yet.
 #[derive(Debug, Clone, PartialEq)]
 enum Noted {
     Found(Found),
-    TooLongAt(u64),
+    NotNow { at: u64, why: String },
 }
 
-const TOO_LONG: &str = "Search by meaning couldn't be checked on this computer: starting its engine took too long. Geniuz will try again in a day.";
+/// What a finished copy means.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Verdict {
+    /// The model ran.
+    Works,
+    /// The engine can't run on this computer: remembered until the program, the engine
+    /// or the processor changes.
+    Fails(String),
+    /// Something went wrong that another day might not: remembered for a day.
+    NotNow(String),
+    /// Nothing was learned and nothing is remembered.
+    Nothing,
+}
+
+const TOO_LONG: &str = "The built-in search model couldn't be checked on this computer: starting its engine took too long. Geniuz will try again in a day.";
 
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// Whether a check that ran out of patience at `at` still holds off the next one.
+/// Whether a check that settled nothing at `at` still holds off the next one.
 fn still_waiting(at: u64) -> bool {
     now().saturating_sub(at) < TRY_AGAIN_AFTER.as_secs()
 }
@@ -96,6 +110,12 @@ pub fn answer_check_if_asked() {
         use windows_sys::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX};
         SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     }
+    // If the program that asked has gone (a window closed mid-check), nobody is left to
+    // end a copy whose engine hangs. It ends itself a little after patience runs out.
+    std::thread::spawn(|| {
+        std::thread::sleep(PATIENCE + Duration::from_secs(30));
+        std::process::exit(4);
+    });
     match crate::embedding::run_model_once() {
         Ok(()) => {
             println!("{}", RAN);
@@ -124,38 +144,31 @@ pub fn ready(models_dir: &Path) -> Result<(), String> {
     match read_note(&note, &who) {
         Some(Noted::Found(Found::Works)) => return Ok(()),
         Some(Noted::Found(Found::Fails(why))) => return Err(why),
-        Some(Noted::TooLongAt(at)) if still_waiting(at) => return Err(TOO_LONG.to_string()),
+        Some(Noted::NotNow { at, why }) if still_waiting(at) => return Err(why),
         _ => {}
     }
     let exe = std::env::current_exe().map_err(|e| format!("Couldn't find this program to check the search engine: {}", e))?;
-    let ended = run_copy(&exe, models_dir, PATIENCE);
-    if ended == Ended::TooLong {
-        // Not a verdict on this computer, but not something to repeat on every keep.
-        write_note(&note, &who, &Noted::TooLongAt(now()));
-        eprintln!("[geniuz] {}", TOO_LONG);
-        eprintln!("[geniuz] Keeping, recent memories and word search work as before.");
-        return Err(TOO_LONG.to_string());
-    }
-    match judge(ended) {
-        Some(Found::Works) => {
+    match judge(run_copy(&exe, models_dir, PATIENCE)) {
+        Verdict::Works => {
             write_note(&note, &who, &Noted::Found(Found::Works));
             Ok(())
         }
-        Some(Found::Fails(why)) => {
+        Verdict::Fails(why) => {
             write_note(&note, &who, &Noted::Found(Found::Fails(why.clone())));
             eprintln!("[geniuz] {}", why);
-            eprintln!("[geniuz] Keeping, recent memories and word search work as before. Geniuz will check again when it or the engine is updated.");
+            eprintln!("[geniuz] Keeping, recent memories and word search work as before. Geniuz will check again when it, its engine or this computer's processor changes.");
             Err(why)
         }
-        // Not a verdict on this computer: nothing is written, and the next use asks again.
-        None => Err("Search by meaning couldn't be checked just now; it will be tried again next time.".to_string()),
+        // Not a verdict on this computer, but not something to repeat on every keep.
+        Verdict::NotNow(why) => {
+            write_note(&note, &who, &Noted::NotNow { at: now(), why: why.clone() });
+            eprintln!("[geniuz] {}", why);
+            eprintln!("[geniuz] Keeping, recent memories and word search work as before.");
+            Err(why)
+        }
+        // Nothing learned and nothing written: the next use asks again.
+        Verdict::Nothing => Err("The built-in search model couldn't be checked just now; it will be tried again next time.".to_string()),
     }
-}
-
-/// Whether a check has already found that the engine can't run here. Callers use it
-/// to stay quiet after the first explanation.
-pub fn known_to_fail(models_dir: &Path) -> bool {
-    status_line(models_dir).is_some()
 }
 
 /// What a check found, in a line for `geniuz status`. `None` before any check.
@@ -163,8 +176,8 @@ pub fn status_line(models_dir: &Path) -> Option<String> {
     match read_note(&note_path(models_dir), &fingerprint())? {
         Noted::Found(Found::Works) => None,
         Noted::Found(Found::Fails(why)) => Some(why),
-        Noted::TooLongAt(at) if still_waiting(at) => Some(TOO_LONG.to_string()),
-        Noted::TooLongAt(_) => None,
+        Noted::NotNow { at, why } if still_waiting(at) => Some(why),
+        Noted::NotNow { .. } => None,
     }
 }
 
@@ -179,24 +192,33 @@ fn note_path(models_dir: &Path) -> PathBuf {
     models_dir.join(format!("engine-{}.checked", safe))
 }
 
-/// Turn how the copy ended into what it means here. `None` when it says nothing
-/// lasting about this computer.
-pub(crate) fn judge(ended: Ended) -> Option<Found> {
+/// Turn how the copy ended into what it means here.
+///
+/// Only an engine the processor refuses is remembered as "can't run": an instruction it
+/// lacks, an abort, a memory fault. Those don't change until the hardware or the engine
+/// does. An error Geniuz reported itself, or the system ending the copy (as it does
+/// when memory runs short), may not happen tomorrow, so it holds for a day.
+pub(crate) fn judge(ended: Ended) -> Verdict {
+    const CANT: &str = "The built-in search model can't run on this computer";
+    const NOT_NOW: &str = "The built-in search model couldn't start on this computer just now";
     let with = |last: &str| if last.is_empty() { String::new() } else { format!(" It said: {}", last) };
     match ended {
-        Ended::Clean { ran: true } => Some(Found::Works),
+        Ended::Clean { ran: true } => Verdict::Works,
         // A program without the check started instead (an older helper, say): no verdict.
-        Ended::Clean { ran: false } => None,
-        Ended::Said(e) => Some(Found::Fails(format!("Search by meaning can't run on this computer: {}", e))),
-        Ended::Stopped(signal, last) => Some(Found::Fails(format!(
-            "Search by meaning can't run on this computer: its engine stopped while starting ({}).{}",
-            signal_name(signal), with(&last)
-        ))),
-        Ended::Code(code, last) => Some(Found::Fails(format!(
-            "Search by meaning can't run on this computer: its engine stopped while starting ({}).{}",
-            code_name(code), with(&last)
-        ))),
-        Ended::TooLong | Ended::NotStarted(_) => None,
+        Ended::Clean { ran: false } => Verdict::Nothing,
+        Ended::Said(e) => Verdict::NotNow(format!("{}: {}. Geniuz will try again in a day.", NOT_NOW, e.trim_end_matches('.'))),
+        // 9 and 15 are the system or a person ending it, not the processor refusing it.
+        Ended::Stopped(signal @ (9 | 15), _) => Verdict::NotNow(format!(
+            "{}: {}. Geniuz will try again in a day.", NOT_NOW, signal_name(signal)
+        )),
+        Ended::Stopped(signal, last) => Verdict::Fails(format!(
+            "{}: its engine stopped while starting ({}).{}", CANT, signal_name(signal), with(&last)
+        )),
+        Ended::Code(code, last) => Verdict::Fails(format!(
+            "{}: its engine stopped while starting ({}).{}", CANT, code_name(code), with(&last)
+        )),
+        Ended::TooLong => Verdict::NotNow(TOO_LONG.to_string()),
+        Ended::NotStarted(_) => Verdict::Nothing,
     }
 }
 
@@ -215,7 +237,8 @@ fn signal_name(signal: i32) -> String {
         4 => "an instruction this processor doesn't have".to_string(),
         6 => "it aborted".to_string(),
         7 | 11 => "a memory fault".to_string(),
-        9 => "the system ended it, likely for lack of memory".to_string(),
+        9 => "the system ended its engine, likely for lack of memory".to_string(),
+        15 => "its engine was asked to stop".to_string(),
         n => format!("signal {}", n),
     }
 }
@@ -308,12 +331,69 @@ fn last_line(text: &str) -> String {
 fn fingerprint() -> String {
     let exe = std::env::current_exe().ok();
     format!(
-        "v1 {} {} program={} engine={}",
+        "v2 {} {} cpu={} program={} engine={}",
         std::env::consts::OS,
         std::env::consts::ARCH,
+        cpu(),
         exe.as_deref().map(stamp).unwrap_or_else(|| "unknown".to_string()),
         library().as_deref().map(stamp).unwrap_or_else(|| "built-in".to_string()),
     )
+}
+
+/// The processor, as far as it can be told apart cheaply. The same program and engine
+/// work on a Raspberry Pi 5 and not on a Pi 3, and a card or a home directory moves
+/// between computers: an answer found on one must not be trusted on the other.
+fn cpu() -> String {
+    let told = cpu_told();
+    if told.is_empty() {
+        return "unknown".to_string();
+    }
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(told.as_bytes());
+    hash.iter().take(8).map(|b| format!("{:02x}", b)).collect()
+}
+
+/// Linux: the lines of /proc/cpuinfo that name the processor and what it can do.
+#[cfg(target_os = "linux")]
+fn cpu_told() -> String {
+    let text = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let mut seen = std::collections::BTreeSet::new();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else { continue };
+        let key = key.trim();
+        if matches!(key, "model name" | "vendor_id" | "cpu family" | "model" | "flags"
+            | "CPU implementer" | "CPU architecture" | "CPU variant" | "CPU part" | "Features" | "Model") {
+            seen.insert(format!("{}={}", key, value.trim()));
+        }
+    }
+    seen.into_iter().collect::<Vec<_>>().join(";")
+}
+
+/// Mac: the processor's name, as the system reports it.
+#[cfg(target_os = "macos")]
+fn cpu_told() -> String {
+    let mut buf = [0u8; 256];
+    let mut len = buf.len();
+    let name = b"machdep.cpu.brand_string\0";
+    let got = unsafe {
+        libc::sysctlbyname(name.as_ptr().cast(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0)
+    };
+    if got != 0 {
+        return String::new();
+    }
+    String::from_utf8_lossy(&buf[..len.min(buf.len())]).trim_end_matches('\0').trim().to_string()
+}
+
+/// Windows: what it puts in every program's environment about the processor.
+#[cfg(windows)]
+fn cpu_told() -> String {
+    ["PROCESSOR_IDENTIFIER", "PROCESSOR_REVISION", "PROCESSOR_LEVEL"].iter()
+        .map(|k| std::env::var(k).unwrap_or_default()).collect::<Vec<_>>().join(";")
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn cpu_told() -> String {
+    String::new()
 }
 
 /// A file's path, size and time of last change: enough to notice it was replaced.
@@ -350,25 +430,36 @@ pub(crate) mod linux {
     /// The names the library is shipped under, most exact first.
     const NAMES: [&str; 3] = ["libonnxruntime.so.1.22.0", "libonnxruntime.so.1", "libonnxruntime.so"];
 
-    /// The directories Geniuz looks in, relative to the running program: beside it
-    /// (the download, unpacked as it comes), in `../lib` (the same download arranged
-    /// as bin and lib), then where the packages install it.
+    /// The directories Geniuz looks in, relative to the running program: beside it (the
+    /// download, unpacked as it comes), in `../lib/geniuz` (the packages), in `../lib`
+    /// (the download arranged as bin and lib, and the AppImage), then `/usr/lib/geniuz`.
+    ///
+    /// `../lib` is skipped when it is one of the system's own library directories, as
+    /// it is for a program installed in `/usr/bin` or `/usr/local/bin`: a distribution's
+    /// own `libonnxruntime.so` lives there, and Geniuz must not pick that up by name.
     pub(crate) fn places(exe: Option<&Path>) -> Vec<PathBuf> {
+        const SYSTEM: [&str; 4] = ["/", "/usr", "/usr/local", "/opt"];
         let mut dirs = Vec::new();
         if let Some(dir) = exe.and_then(Path::parent) {
             dirs.push(dir.to_path_buf());
             if let Some(up) = dir.parent() {
-                dirs.push(up.join("lib"));
                 dirs.push(up.join("lib").join("geniuz"));
+                if !SYSTEM.iter().any(|s| up == Path::new(s)) {
+                    dirs.push(up.join("lib"));
+                }
             }
         }
-        dirs.push(PathBuf::from("/usr/lib/geniuz"));
+        let packaged = PathBuf::from("/usr/lib/geniuz");
+        if !dirs.contains(&packaged) {
+            dirs.push(packaged);
+        }
         dirs
     }
 
     /// `GENIUZ_ENGINE_LIB` names the file outright; otherwise the first of `NAMES`
     /// found in `places`. A library elsewhere on the system is never picked up by
     /// name: Geniuz runs the engine it was shipped with or one the person chose.
+    /// The variable wins over every place searched, the one beside the program included.
     pub(crate) fn library() -> Option<PathBuf> {
         if let Ok(chosen) = std::env::var("GENIUZ_ENGINE_LIB") {
             if !chosen.is_empty() {
@@ -400,7 +491,8 @@ fn read_note(note: &Path, who: &str) -> Option<Noted> {
     } else if let Some(why) = verdict.strip_prefix("fails: ") {
         Some(Noted::Found(Found::Fails(why.to_string())))
     } else {
-        verdict.strip_prefix("too long at ").and_then(|at| at.trim().parse().ok()).map(Noted::TooLongAt)
+        let (at, why) = verdict.strip_prefix("not now at ")?.split_once(": ")?;
+        Some(Noted::NotNow { at: at.trim().parse().ok()?, why: why.to_string() })
     }
 }
 
@@ -409,7 +501,7 @@ fn write_note(note: &Path, who: &str, noted: &Noted) {
     let verdict = match noted {
         Noted::Found(Found::Works) => "works".to_string(),
         Noted::Found(Found::Fails(why)) => format!("fails: {}", why.replace('\n', " ")),
-        Noted::TooLongAt(at) => format!("too long at {}", at),
+        Noted::NotNow { at, why } => format!("not now at {}: {}", at, why.replace('\n', " ")),
     };
     let tmp = note.with_extension(format!("checked.{}.tmp", std::process::id()));
     if std::fs::write(&tmp, format!("{}\n{}\n", who, verdict)).is_ok() {
@@ -445,8 +537,9 @@ mod tests {
     fn a_check_that_took_too_long_holds_off_the_next_for_a_day_and_no_longer() {
         let dir = scratch("later");
         let note = dir.join("engine.checked");
-        write_note(&note, "v1 this program", &Noted::TooLongAt(now()));
-        let Some(Noted::TooLongAt(at)) = read_note(&note, "v1 this program") else { panic!("should read back") };
+        write_note(&note, "v1 this program", &Noted::NotNow { at: now(), why: TOO_LONG.to_string() });
+        let Some(Noted::NotNow { at, why }) = read_note(&note, "v1 this program") else { panic!("should read back") };
+        assert_eq!(why, TOO_LONG, "the reason comes back whole, colons and all");
         assert!(still_waiting(at), "a moment ago still holds");
         assert!(!still_waiting(now() - TRY_AGAIN_AFTER.as_secs() - 1), "a day and a second ago does not");
         assert!(!still_waiting(0));
@@ -479,24 +572,48 @@ mod tests {
 
     #[test]
     fn only_a_copy_that_ran_the_model_counts_as_working() {
-        assert_eq!(judge(Ended::Clean { ran: true }), Some(Found::Works));
-        assert_eq!(judge(Ended::Clean { ran: false }), None, "an exit 0 without the mark proves nothing");
-        assert_eq!(judge(Ended::TooLong), None, "slow is not broken");
-        assert_eq!(judge(Ended::NotStarted("no such file".into())), None);
+        assert_eq!(judge(Ended::Clean { ran: true }), Verdict::Works);
+        assert_eq!(judge(Ended::Clean { ran: false }), Verdict::Nothing, "an exit 0 without the mark proves nothing");
+        assert_eq!(judge(Ended::NotStarted("no such file".into())), Verdict::Nothing);
+    }
+
+    #[test]
+    fn only_a_processor_refusing_the_engine_is_remembered_as_cant_run() {
+        // The processor's own refusals: lasting.
+        for ended in [Ended::Stopped(4, String::new()), Ended::Stopped(6, String::new()), Ended::Stopped(11, String::new()),
+                      Ended::Code(0xC000_001Du32 as i32, String::new())] {
+            assert!(matches!(judge(ended), Verdict::Fails(_)));
+        }
+        // What another day might not bring: held for a day, never forever.
+        for ended in [Ended::TooLong, Ended::Stopped(9, String::new()), Ended::Stopped(15, String::new()),
+                      Ended::Said("Failed to load tokenizer: out of memory".into())] {
+            let Verdict::NotNow(why) = judge(ended) else { panic!("should be for a day") };
+            assert!(why.contains("try again in a day"), "{}", why);
+        }
     }
 
     #[test]
     fn a_stopped_engine_is_named_in_words_a_person_can_use() {
-        let Some(Found::Fails(why)) = judge(Ended::Stopped(4, String::new())) else { panic!("should fail") };
+        let Verdict::Fails(why) = judge(Ended::Stopped(4, String::new())) else { panic!("should fail") };
         assert!(why.contains("an instruction this processor doesn't have"), "{}", why);
-        let Some(Found::Fails(why)) = judge(Ended::Stopped(6, "Assertion '__n < this->size()' failed.".into())) else { panic!("should fail") };
+        assert!(why.starts_with("The built-in search model can't run"), "it names the built-in model, not all search by meaning: {}", why);
+        let Verdict::Fails(why) = judge(Ended::Stopped(6, "Assertion '__n < this->size()' failed.".into())) else { panic!("should fail") };
         assert!(why.contains("it aborted") && why.contains("It said: Assertion"), "{}", why);
-        let Some(Found::Fails(why)) = judge(Ended::Code(0xC000_001Du32 as i32, String::new())) else { panic!("should fail") };
+        let Verdict::Fails(why) = judge(Ended::Code(0xC000_001Du32 as i32, String::new())) else { panic!("should fail") };
         assert!(why.contains("an instruction this processor doesn't have"), "Windows names it too: {}", why);
-        let Some(Found::Fails(why)) = judge(Ended::Code(7, "boom".into())) else { panic!("should fail") };
+        let Verdict::Fails(why) = judge(Ended::Code(7, "boom".into())) else { panic!("should fail") };
         assert!(why.contains("exit code 0x7") && why.contains("It said: boom"), "{}", why);
-        let Some(Found::Fails(why)) = judge(Ended::Said("the library wasn't found".into())) else { panic!("should fail") };
-        assert!(why.ends_with("the library wasn't found"), "{}", why);
+        let Verdict::NotNow(why) = judge(Ended::Stopped(9, String::new())) else { panic!("should be for a day") };
+        assert!(why.contains("lack of memory"), "{}", why);
+    }
+
+    #[test]
+    fn the_fingerprint_names_the_processor() {
+        let who = fingerprint();
+        assert!(who.starts_with("v2 "), "{}", who);
+        let cpu = who.split(' ').find_map(|part| part.strip_prefix("cpu=")).expect("a cpu part");
+        assert_ne!(cpu, "unknown", "this computer's processor can be told: {}", who);
+        assert_eq!(cpu, super::cpu(), "and is the same each time");
     }
 
     #[cfg(unix)]
@@ -556,9 +673,25 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_library_is_looked_for_beside_the_program_first() {
-        let places = linux::places(Some(Path::new("/opt/geniuz/bin/geniuz")));
-        assert_eq!(places[0], PathBuf::from("/opt/geniuz/bin"));
-        assert_eq!(places[1], PathBuf::from("/opt/geniuz/lib"));
-        assert_eq!(places.last().unwrap(), &PathBuf::from("/usr/lib/geniuz"));
+        let places = linux::places(Some(Path::new("/home/me/.local/bin/geniuz")));
+        assert_eq!(places, [
+            PathBuf::from("/home/me/.local/bin"), PathBuf::from("/home/me/.local/lib/geniuz"),
+            PathBuf::from("/home/me/.local/lib"), PathBuf::from("/usr/lib/geniuz"),
+        ]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_system_library_directory_is_never_searched_by_name() {
+        for exe in ["/usr/bin/geniuz", "/usr/local/bin/geniuz", "/bin/geniuz", "/opt/bin/geniuz"] {
+            let places = linux::places(Some(Path::new(exe)));
+            for system in ["/usr/lib", "/usr/local/lib", "/lib", "/opt/lib"] {
+                assert!(!places.contains(&PathBuf::from(system)), "{} must not search {}", exe, system);
+            }
+            assert!(places.contains(&PathBuf::from("/usr/lib/geniuz")));
+        }
+        // Inside an AppImage the program is in <mount>/usr/bin, and <mount>/usr/lib is its own.
+        let places = linux::places(Some(Path::new("/tmp/.mount_Geniuz/usr/bin/geniuz-dashboard")));
+        assert!(places.contains(&PathBuf::from("/tmp/.mount_Geniuz/usr/lib")));
     }
 }
