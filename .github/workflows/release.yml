@@ -39,7 +39,11 @@ jobs:
           echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
           echo "CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++" >> $GITHUB_ENV
 
-      - name: Install ONNX Runtime 1.22 (Linux, pinned by hash, dynamic link)
+      # From 5.2.0 the Linux program is not linked to this library: it opens it the
+      # first time the search model is wanted (src/engine.rs). It is still fetched
+      # here, by hash, because it ships in the tarball beside the program. The two
+      # ORT_ variables and the rpath below no longer affect the build.
+      - name: Install ONNX Runtime 1.22 (Linux, pinned by hash, shipped beside the program)
         if: runner.os == 'Linux'
         run: |
           # The runtime comes from our own 5.1.5 release, and must match the hash we
