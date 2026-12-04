@@ -1,4 +1,5 @@
 pub mod embedding;
+pub mod engine;
 pub mod embed_client;
 pub mod embed_socket;
 pub mod db;

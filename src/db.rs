@@ -707,7 +707,8 @@ impl DatabaseManager {
         let cached = self.get_cached_embeddings()?;
         if cached.is_empty() {
             // An empty folder has nothing to prepare, so there is nothing to say.
-            if self.count().unwrap_or(0) > 0 {
+            // And where the search engine can't run, a backfill is not advised: it can't work.
+            if self.count().unwrap_or(0) > 0 && crate::embedding::meaning_cannot_run().is_none() {
                 eprintln!("[geniuz] No embedding cache. Run: geniuz backfill");
             }
             return self.keyword_search_in(query, window, limit);
@@ -730,12 +731,27 @@ impl DatabaseManager {
         let mut ranked: Vec<crate::embedding::ScoredMemory> = if cached.is_empty() {
             Vec::new()
         } else {
+            // With no way to read the query by meaning, it is still read by its words:
+            // a search answers with what it can find, never with only an error. A
+            // computer already told its engine can't run is not told again each search.
+            let by_words = |why: String| {
+                if crate::embedding::meaning_cannot_run().is_none() {
+                    eprintln!("[geniuz] {} Showing word matches.", why.trim_end_matches('.').to_string() + ".");
+                }
+                self.keyword_search_in(query, window, limit)
+            };
             let made;
             let be: &dyn crate::embedding::EmbeddingBackend = match backend {
                 Some(b) => b,
-                None => { made = crate::embedding::create_backend()?; made.as_ref() }
+                None => match crate::embedding::create_backend() {
+                    Ok(b) => { made = b; made.as_ref() }
+                    Err(why) => return by_words(why),
+                },
             };
-            let q = be.embed(query)?;
+            let q = match be.embed(query) {
+                Ok(q) => q,
+                Err(why) => return by_words(why),
+            };
             let gists = self.gist_vectors(be, window);
             let mut scored: Vec<crate::embedding::ScoredMemory> = cached.into_iter().map(|c| {
                 let body = crate::embedding::cosine_similarity(&q, &c.embedding);

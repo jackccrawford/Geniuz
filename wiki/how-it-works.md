@@ -92,6 +92,12 @@ Search by meaning runs locally through ONNX Runtime, using a BERT sentence model
 
 If the built-in model fails to load, Geniuz tries an embedding service instead: Ollama on your own machine by default. See [Using it](using-it.md#settings).
 
+### Where the model can't run
+
+The model's engine is tuned closely to the processor it finds, and on a processor it doesn't expect it can stop a program outright, with no error to catch. A Raspberry Pi 3 is one such computer. So before Geniuz starts the engine, a throwaway copy of the program starts it and runs the model once. If the copy lives, Geniuz goes ahead. If it doesn't, Geniuz tells you once that the built-in model can't run on this computer, and carries on: keeping, recent memories and word search all work, and a search with a question answers by its words. What the check found is written beside the model, in a file named for the program (`engine-geniuz.checked` for `geniuz`, `engine-geniuz-embed.checked` for the helper), and asked again only when Geniuz, its engine or the computer's processor changes. Only a processor refusing the engine is remembered that way. A check that took too long, or that the system cut short, is tried again a day later. `geniuz status` says what it found.
+
+On Linux the engine is a library file, `libonnxruntime.so.1.22.0`, that ships beside the program. Geniuz opens it the first time the model is wanted, looking beside the program, then in `../lib/geniuz`, then in `../lib`, then in `/usr/lib/geniuz`. It never takes a library from the system's own directories (`/usr/lib`, `/usr/local/lib`) by name. `GENIUZ_ENGINE_LIB` names a file to use instead of searching. Before 5.2.0 the Linux program needed that library just to start. On Mac and Windows the engine is part of the program.
+
 ## Your data stays on your machine
 
 When Geniuz runs, it stores all your data locally, in a file on your computer. There is no account, no cloud and no telemetry. On Mac and Linux the files in the default data directory are readable by you alone: Geniuz creates them that way, and closes a directory an earlier version left open to other users of the computer. A directory you chose yourself with `GENIUZ_HOME`, or by making `~/.geniuz` a link, is left as you set it, and `geniuz status` tells you if others can read it. On Windows your profile is private already; a directory chosen elsewhere is not checked.

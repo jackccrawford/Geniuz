@@ -43,6 +43,8 @@ fn watch_exec_command(template: &str, e: &geniuz::db::MemoryEntry) -> (String, V
 fn main() {
     // Before anything is written: files Geniuz makes belong to their owner alone.
     geniuz::private::by_default();
+    // In the throwaway copy that checks the search engine, this runs the check and exits.
+    geniuz::engine::answer_check_if_asked();
 
     let cli = Cli::from_arg_matches(&Cli::build().get_matches())
         .expect("Failed to parse arguments");
@@ -697,7 +699,10 @@ fn run(cli: Cli) -> Result<String, String> {
                 }
                 // Said in the JSON too, so a script knows the fix; absent when there's none.
                 if !result.embedded {
-                    out["note"] = "Found by keywords only for now: run 'geniuz backfill' later to make it searchable by meaning.".into();
+                    out["note"] = match geniuz::embedding::meaning_cannot_run() {
+                        Some(_) => "Found by its words: the built-in search model isn't running on this computer ('geniuz status' says why).".into(),
+                        None => "Found by keywords only for now: run 'geniuz backfill' later to make it searchable by meaning.".into(),
+                    };
                 }
                 Ok(serde_json::to_string_pretty(&out).unwrap())
             } else {
@@ -709,9 +714,13 @@ fn run(cli: Cli) -> Result<String, String> {
                 if result.embedded {
                     Ok(format!("✅ Kept {}{}", address, with))
                 } else {
+                    let how = match geniuz::embedding::meaning_cannot_run() {
+                        Some(_) => "found by its words: the built-in search model isn't running on this computer",
+                        None => "found by keywords only for now: run 'geniuz backfill' later",
+                    };
                     Ok(format!(
-                        "✅ Kept {}{} (found by keywords only for now: run 'geniuz backfill' later)",
-                        address, with
+                        "✅ Kept {}{} ({})",
+                        address, with, how
                     ))
                 }
             }
@@ -1052,7 +1061,10 @@ fn run(cli: Cli) -> Result<String, String> {
             // ranking. Say so, so the gap reads as absent rather than as
             // nothing-was-there.
             if let Ok(n) = db.unembedded_count() {
-                if n > 0 {
+                if n > 0 && geniuz::embedding::meaning_cannot_run().is_some() {
+                    // No backfill is advised where the engine can't run it.
+                    lines.push("\n(Found by their words: the built-in search model isn't running on this computer.)".to_string());
+                } else if n > 0 {
                     lines.push(format!(
                         "\n({} {} not embedded, so these results may be incomplete. Run 'geniuz backfill'.)",
                         n, if n == 1 { "memory" } else { "memories" }
@@ -1307,7 +1319,11 @@ fn run(cli: Cli) -> Result<String, String> {
             if let geniuz::private::Found::OpenByChoice(note) | geniuz::private::Found::StillOpen(note) = geniuz::private::data_dir() {
                 lines.push(format!("Note: {}", note));
             }
-            if embeddings < memories {
+            if let Some(why) = geniuz::embedding::meaning_cannot_run() {
+                // Said where the person looks for it, and no backfill is advised that can't work.
+                lines.push(why);
+                lines.push("Keeping, recent memories and word search work as before.".to_string());
+            } else if embeddings < memories {
                 lines.push("Run 'geniuz backfill' to make the rest searchable by meaning.".to_string());
             } else if memories > 0 {
                 lines.push("Search by meaning: ready".to_string());

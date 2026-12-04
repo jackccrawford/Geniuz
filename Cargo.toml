@@ -1,6 +1,6 @@
 [package]
 name = "geniuz"
-version = "5.1.7"
+version = "5.2.0"
 edition = "2021"
 description = "Your AI remembers now — persistent memory for AI agents"
 license = "MIT"
@@ -48,7 +48,7 @@ regex = "1"
 dirs = "5"
 
 # Embedding: built-in ONNX inference for semantic search
-ort = { version = "2.0.0-rc.12", default-features = false, features = ["std", "api-17", "download-binaries", "copy-dylibs", "tls-native"] }
+# The engine itself (`ort`, ONNX Runtime) is declared per platform, below.
 tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 ureq = { version = "3", features = ["json"] }
 interprocess = "2"
@@ -72,6 +72,19 @@ base64 = "0.22"
 [dev-dependencies]
 tempfile = "3"
 
+# The search model's engine. On Mac and Windows it is built into the program. On Linux
+# it is a library file shipped beside Geniuz and opened the first time the model is
+# wanted (`load-dynamic`), never when the program starts: until 5.2.0 the Linux program
+# was linked to that file, and on a computer where the library can't load (a Raspberry
+# Pi 3) not even `geniuz --version` ran. See src/engine.rs.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+ort = { version = "2.0.0-rc.12", default-features = false, features = ["std", "api-17", "download-binaries", "copy-dylibs", "tls-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# api-18, not the 17 used elsewhere: with `load-dynamic`, this release of `ort` compiles a
+# call that only exists from 18 (src/ep/vitis.rs). The library shipped beside Geniuz is 1.22.
+ort = { version = "2.0.0-rc.12", default-features = false, features = ["std", "api-18", "load-dynamic"] }
+
 # umask, so the files Geniuz creates are private to their owner (src/private.rs).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -79,5 +92,5 @@ libc = "0.2"
 # The embed helper's pipe: who owns it and who is at the other end (src/embed_socket.rs).
 # Both are already in the build through `interprocess`, at these versions.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_Diagnostics_Debug"] }
 widestring = "1"
