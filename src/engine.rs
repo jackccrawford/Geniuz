@@ -353,24 +353,49 @@ fn cpu() -> String {
     hash.iter().take(8).map(|b| format!("{:02x}", b)).collect()
 }
 
-/// Linux: the lines of /proc/cpuinfo that name the processor and what it can do.
-#[cfg(target_os = "linux")]
+/// Intel and AMD processors, on every system: asked of the processor itself. Its maker,
+/// its family, model and stepping, and the feature words the engine cares about (AVX2
+/// among them). Never the environment: on Windows `PROCESSOR_IDENTIFIER` says the same,
+/// but a program started by a launcher that passes on only some variables (Claude
+/// Desktop starting `geniuz mcp serve`, a scheduled task) doesn't have it, and the
+/// answer then changed with whoever started the program, each undoing the other's note.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+fn cpu_told() -> String {
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::{__cpuid, __cpuid_count};
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::{__cpuid, __cpuid_count};
+    #[allow(unused_unsafe)]
+    unsafe {
+        let l0 = __cpuid(0);
+        let mut maker = Vec::with_capacity(12);
+        for word in [l0.ebx, l0.edx, l0.ecx] {
+            maker.extend_from_slice(&word.to_le_bytes());
+        }
+        let l1 = __cpuid(1);
+        let (b7, c7) = if l0.eax >= 7 { let l7 = __cpuid_count(7, 0); (l7.ebx, l7.ecx) } else { (0, 0) };
+        format!("{} {:08x} {:08x} {:08x} {:08x} {:08x}", String::from_utf8_lossy(&maker), l1.eax, l1.ecx, l1.edx, b7, c7)
+    }
+}
+
+/// Linux on other processors (ARM): the lines of /proc/cpuinfo that name the processor
+/// and what it can do. The kernel writes that file; the environment has no part in it.
+#[cfg(all(target_os = "linux", not(any(target_arch = "x86_64", target_arch = "x86"))))]
 fn cpu_told() -> String {
     let text = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     let mut seen = std::collections::BTreeSet::new();
     for line in text.lines() {
         let Some((key, value)) = line.split_once(':') else { continue };
         let key = key.trim();
-        if matches!(key, "model name" | "vendor_id" | "cpu family" | "model" | "flags"
-            | "CPU implementer" | "CPU architecture" | "CPU variant" | "CPU part" | "Features" | "Model") {
+        if matches!(key, "CPU implementer" | "CPU architecture" | "CPU variant" | "CPU part" | "Features" | "Model") {
             seen.insert(format!("{}={}", key, value.trim()));
         }
     }
     seen.into_iter().collect::<Vec<_>>().join(";")
 }
 
-/// Mac: the processor's name, as the system reports it.
-#[cfg(target_os = "macos")]
+/// Mac on Apple silicon: the processor's name, as the system reports it.
+#[cfg(all(target_os = "macos", not(any(target_arch = "x86_64", target_arch = "x86"))))]
 fn cpu_told() -> String {
     let mut buf = [0u8; 256];
     let mut len = buf.len();
@@ -384,14 +409,12 @@ fn cpu_told() -> String {
     String::from_utf8_lossy(&buf[..len.min(buf.len())]).trim_end_matches('\0').trim().to_string()
 }
 
-/// Windows: what it puts in every program's environment about the processor.
-#[cfg(windows)]
-fn cpu_told() -> String {
-    ["PROCESSOR_IDENTIFIER", "PROCESSOR_REVISION", "PROCESSOR_LEVEL"].iter()
-        .map(|k| std::env::var(k).unwrap_or_default()).collect::<Vec<_>>().join(";")
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+/// Anything else (Windows on ARM, which Geniuz is not built for today): not told apart.
+#[cfg(not(any(
+    target_arch = "x86_64", target_arch = "x86",
+    all(target_os = "linux", not(any(target_arch = "x86_64", target_arch = "x86"))),
+    all(target_os = "macos", not(any(target_arch = "x86_64", target_arch = "x86"))),
+)))]
 fn cpu_told() -> String {
     String::new()
 }
@@ -605,6 +628,24 @@ mod tests {
         assert!(why.contains("exit code 0x7") && why.contains("It said: boom"), "{}", why);
         let Verdict::NotNow(why) = judge(Ended::Stopped(9, String::new())) else { panic!("should be for a day") };
         assert!(why.contains("lack of memory"), "{}", why);
+    }
+
+    #[test]
+    fn the_processor_is_not_read_from_the_environment() {
+        // A launcher may pass on only some variables. Windows' own names for the
+        // processor are the ones a program might be tempted to read.
+        let before = super::cpu();
+        let names = ["PROCESSOR_IDENTIFIER", "PROCESSOR_REVISION", "PROCESSOR_LEVEL", "PROCESSOR_ARCHITECTURE"];
+        let saved: Vec<_> = names.iter().map(|n| std::env::var_os(n)).collect();
+        for n in names { std::env::remove_var(n); }
+        let without = super::cpu();
+        for n in names { std::env::set_var(n, "something else entirely"); }
+        let changed = super::cpu();
+        for (n, v) in names.iter().zip(saved) {
+            match v { Some(v) => std::env::set_var(n, v), None => std::env::remove_var(n) }
+        }
+        assert_eq!(before, without, "removing them changes nothing");
+        assert_eq!(before, changed, "nor does setting them to something else");
     }
 
     #[test]
