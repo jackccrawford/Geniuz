@@ -203,9 +203,40 @@ fn load_engine_library() -> Result<(), String> {
         ort::init_from(&lib)
             .map_err(|e| format!("the search engine's library couldn't be opened ({}): {}", lib.display(), e))?
             .commit();
+        leave_before_the_library_is_taken_down();
         Ok(())
     }).clone()
 }
+
+/// A library opened while the program runs is taken down, at exit, before the program's
+/// own exit code runs. `ort` releases the engine from that exit code, so it would call
+/// into a library already dismantled: on a Raspberry Pi 5 every command that had used
+/// the model printed its answer and then died with a memory fault (4 Dec 2026). With
+/// the library linked at build time, as before 5.2.0, the order is the other way round.
+///
+/// So once the library is open, the process ends at the first step of exiting, with
+/// the status it was exiting with, and nothing of the engine is torn down piece by
+/// piece. Rust has flushed its own output by then; the C library's is flushed here.
+/// The engine holds nothing that outlives the process: no file is left half-written.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn leave_before_the_library_is_taken_down() {
+    extern "C" {
+        // glibc: like `atexit`, and the handler is told the exit status.
+        fn on_exit(handler: extern "C" fn(libc::c_int, *mut libc::c_void), arg: *mut libc::c_void) -> libc::c_int;
+    }
+    extern "C" fn leave(status: libc::c_int, _: *mut libc::c_void) {
+        unsafe {
+            libc::fflush(std::ptr::null_mut());
+            libc::_exit(status);
+        }
+    }
+    // Handlers run last-registered first, and the library registered its own when it
+    // was opened, a moment ago: this one runs before them.
+    unsafe { on_exit(leave, std::ptr::null_mut()); }
+}
+
+#[cfg(all(target_os = "linux", not(target_env = "gnu")))]
+fn leave_before_the_library_is_taken_down() {}
 
 /// On Mac and Windows the engine is part of the program: nothing to open.
 #[cfg(not(target_os = "linux"))]

@@ -79,7 +79,7 @@ pub fn ready(models_dir: &Path) -> Result<(), String> {
         return Ok(());
     }
     let who = fingerprint();
-    let note = models_dir.join("engine.checked");
+    let note = note_path(models_dir);
     if let Some(found) = read_note(&note, &who) {
         return match found {
             Found::Works => Ok(()),
@@ -107,15 +107,26 @@ pub fn ready(models_dir: &Path) -> Result<(), String> {
 /// Whether a check has already found that the engine can't run here. Callers use it
 /// to stay quiet after the first explanation.
 pub fn known_to_fail(models_dir: &Path) -> bool {
-    matches!(read_note(&models_dir.join("engine.checked"), &fingerprint()), Some(Found::Fails(_)))
+    matches!(read_note(&note_path(models_dir), &fingerprint()), Some(Found::Fails(_)))
 }
 
 /// What a check found, in a line for `geniuz status`. `None` before any check.
 pub fn status_line(models_dir: &Path) -> Option<String> {
-    match read_note(&models_dir.join("engine.checked"), &fingerprint())? {
+    match read_note(&note_path(models_dir), &fingerprint())? {
         Found::Works => None,
         Found::Fails(why) => Some(why),
     }
+}
+
+/// Where this program's answer is written. Each program has its own note: the helper
+/// and the command-line program are separate files, each with its own answer, and one
+/// shared note had each of them overwriting the other's and checking again every time.
+fn note_path(models_dir: &Path) -> PathBuf {
+    let name = std::env::current_exe().ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "geniuz".to_string());
+    let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    models_dir.join(format!("engine-{}.checked", safe))
 }
 
 /// Turn how the copy ended into what it means here. `None` when it says nothing
@@ -217,8 +228,8 @@ pub(crate) fn run_as_copy(mut command: Command, models_dir: &Path, patience: Dur
 /// The last thing the copy wrote, kept short: it goes into a note and a message.
 fn last_line(text: &str) -> String {
     let line = text.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-    let mut short: String = line.chars().take(240).collect();
-    if line.chars().count() > 240 {
+    let mut short: String = line.chars().take(160).collect();
+    if line.chars().count() > 160 {
         short.push('…');
     }
     short
