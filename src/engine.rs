@@ -14,6 +14,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Set in the throwaway copy. It tells that copy to run the check and exit, and
@@ -26,6 +28,13 @@ const RAN: &str = "geniuz-engine-ran";
 const SAID: &str = "geniuz-engine-said: ";
 /// Long enough for a slow card to read the model; a healthy check takes under a second.
 const PATIENCE: Duration = Duration::from_secs(300);
+/// After a check that ran out of patience, how long before another is tried. Without
+/// this, an engine that hangs would cost every keep the whole of `PATIENCE`.
+const TRY_AGAIN_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+/// One check at a time in a process: a second caller waits for the first one's answer.
+static CHECKING: Mutex<()> = Mutex::new(());
+/// Tells apart the output files of checks started by one process.
+static CHECKS_STARTED: AtomicU32 = AtomicU32::new(0);
 
 /// What the check found.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +42,25 @@ pub enum Found {
     Works,
     /// The engine can't run here. The text is for the person.
     Fails(String),
+}
+
+/// What a note says: what a check found, or that one ran out of patience at this time
+/// (seconds since 1970) and another shouldn't be tried yet.
+#[derive(Debug, Clone, PartialEq)]
+enum Noted {
+    Found(Found),
+    TooLongAt(u64),
+}
+
+const TOO_LONG: &str = "Search by meaning couldn't be checked on this computer: starting its engine took too long. Geniuz will try again in a day.";
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Whether a check that ran out of patience at `at` still holds off the next one.
+fn still_waiting(at: u64) -> bool {
+    now().saturating_sub(at) < TRY_AGAIN_AFTER.as_secs()
 }
 
 /// How the throwaway copy ended.
@@ -60,6 +88,14 @@ pub fn answer_check_if_asked() {
     if std::env::var(ASKED).ok().as_deref() != Some("1") {
         return;
     }
+    // Windows, by default, holds a crashed program open while it gathers a report and may
+    // show "has stopped working". The copy exists to crash if the engine can't run: it
+    // must die at once with its code, or the check would wait out its whole patience.
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX};
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    }
     match crate::embedding::run_model_once() {
         Ok(()) => {
             println!("{}", RAN);
@@ -80,23 +116,33 @@ pub fn ready(models_dir: &Path) -> Result<(), String> {
     if cfg!(test) || std::env::var(ASKED).ok().as_deref() == Some("1") {
         return Ok(());
     }
+    // One check at a time: a second caller in this process waits here, then reads the
+    // note the first one wrote. (A poisoned lock only means a caller panicked; go on.)
+    let _one_at_a_time = CHECKING.lock().unwrap_or_else(|e| e.into_inner());
     let who = fingerprint();
     let note = note_path(models_dir);
-    if let Some(found) = read_note(&note, &who) {
-        return match found {
-            Found::Works => Ok(()),
-            Found::Fails(why) => Err(why),
-        };
+    match read_note(&note, &who) {
+        Some(Noted::Found(Found::Works)) => return Ok(()),
+        Some(Noted::Found(Found::Fails(why))) => return Err(why),
+        Some(Noted::TooLongAt(at)) if still_waiting(at) => return Err(TOO_LONG.to_string()),
+        _ => {}
     }
     let exe = std::env::current_exe().map_err(|e| format!("Couldn't find this program to check the search engine: {}", e))?;
     let ended = run_copy(&exe, models_dir, PATIENCE);
+    if ended == Ended::TooLong {
+        // Not a verdict on this computer, but not something to repeat on every keep.
+        write_note(&note, &who, &Noted::TooLongAt(now()));
+        eprintln!("[geniuz] {}", TOO_LONG);
+        eprintln!("[geniuz] Keeping, recent memories and word search work as before.");
+        return Err(TOO_LONG.to_string());
+    }
     match judge(ended) {
         Some(Found::Works) => {
-            write_note(&note, &who, &Found::Works);
+            write_note(&note, &who, &Noted::Found(Found::Works));
             Ok(())
         }
         Some(Found::Fails(why)) => {
-            write_note(&note, &who, &Found::Fails(why.clone()));
+            write_note(&note, &who, &Noted::Found(Found::Fails(why.clone())));
             eprintln!("[geniuz] {}", why);
             eprintln!("[geniuz] Keeping, recent memories and word search work as before. Geniuz will check again when it or the engine is updated.");
             Err(why)
@@ -109,14 +155,16 @@ pub fn ready(models_dir: &Path) -> Result<(), String> {
 /// Whether a check has already found that the engine can't run here. Callers use it
 /// to stay quiet after the first explanation.
 pub fn known_to_fail(models_dir: &Path) -> bool {
-    matches!(read_note(&note_path(models_dir), &fingerprint()), Some(Found::Fails(_)))
+    status_line(models_dir).is_some()
 }
 
 /// What a check found, in a line for `geniuz status`. `None` before any check.
 pub fn status_line(models_dir: &Path) -> Option<String> {
     match read_note(&note_path(models_dir), &fingerprint())? {
-        Found::Works => None,
-        Found::Fails(why) => Some(why),
+        Noted::Found(Found::Works) => None,
+        Noted::Found(Found::Fails(why)) => Some(why),
+        Noted::TooLongAt(at) if still_waiting(at) => Some(TOO_LONG.to_string()),
+        Noted::TooLongAt(_) => None,
     }
 }
 
@@ -179,9 +227,17 @@ pub(crate) fn run_copy(program: &Path, models_dir: &Path, patience: Duration) ->
 }
 
 pub(crate) fn run_as_copy(mut command: Command, models_dir: &Path, patience: Duration) -> Ended {
-    let tag = std::process::id();
+    let tag = format!("{}-{}", std::process::id(), CHECKS_STARTED.fetch_add(1, Ordering::Relaxed));
     let out_path = models_dir.join(format!("engine.check.{}.out", tag));
     let err_path = models_dir.join(format!("engine.check.{}.err", tag));
+    // A console program started by a parent with no console gets a new, visible one on
+    // Windows. The copy's output goes to files; it needs no window.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     let open = |p: &Path| std::fs::File::create(p).map_err(|e| format!("{}: {}", p.display(), e));
     let (out, err) = match (open(&out_path), open(&err_path)) {
         (Ok(o), Ok(e)) => (o, e),
@@ -332,7 +388,7 @@ pub(crate) mod linux {
     }
 }
 
-fn read_note(note: &Path, who: &str) -> Option<Found> {
+fn read_note(note: &Path, who: &str) -> Option<Noted> {
     let text = std::fs::read_to_string(note).ok()?;
     let mut lines = text.lines();
     if lines.next()? != who {
@@ -340,17 +396,20 @@ fn read_note(note: &Path, who: &str) -> Option<Found> {
     }
     let verdict = lines.next()?;
     if verdict == "works" {
-        Some(Found::Works)
+        Some(Noted::Found(Found::Works))
+    } else if let Some(why) = verdict.strip_prefix("fails: ") {
+        Some(Noted::Found(Found::Fails(why.to_string())))
     } else {
-        verdict.strip_prefix("fails: ").map(|why| Found::Fails(why.to_string()))
+        verdict.strip_prefix("too long at ").and_then(|at| at.trim().parse().ok()).map(Noted::TooLongAt)
     }
 }
 
 /// Written whole or not at all, so a reader never sees half a note.
-fn write_note(note: &Path, who: &str, found: &Found) {
-    let verdict = match found {
-        Found::Works => "works".to_string(),
-        Found::Fails(why) => format!("fails: {}", why.replace('\n', " ")),
+fn write_note(note: &Path, who: &str, noted: &Noted) {
+    let verdict = match noted {
+        Noted::Found(Found::Works) => "works".to_string(),
+        Noted::Found(Found::Fails(why)) => format!("fails: {}", why.replace('\n', " ")),
+        Noted::TooLongAt(at) => format!("too long at {}", at),
     };
     let tmp = note.with_extension(format!("checked.{}.tmp", std::process::id()));
     if std::fs::write(&tmp, format!("{}\n{}\n", who, verdict)).is_ok() {
@@ -374,11 +433,36 @@ mod tests {
     fn a_note_answers_only_for_the_program_it_was_written_about() {
         let dir = scratch("note");
         let note = dir.join("engine.checked");
-        write_note(&note, "v1 this program", &Found::Fails("no good here".into()));
-        assert_eq!(read_note(&note, "v1 this program"), Some(Found::Fails("no good here".into())));
+        write_note(&note, "v1 this program", &Noted::Found(Found::Fails("no good here".into())));
+        assert_eq!(read_note(&note, "v1 this program"), Some(Noted::Found(Found::Fails("no good here".into()))));
         assert_eq!(read_note(&note, "v1 a newer program"), None, "a changed program asks again");
-        write_note(&note, "v1 this program", &Found::Works);
-        assert_eq!(read_note(&note, "v1 this program"), Some(Found::Works));
+        write_note(&note, "v1 this program", &Noted::Found(Found::Works));
+        assert_eq!(read_note(&note, "v1 this program"), Some(Noted::Found(Found::Works)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_check_that_took_too_long_holds_off_the_next_for_a_day_and_no_longer() {
+        let dir = scratch("later");
+        let note = dir.join("engine.checked");
+        write_note(&note, "v1 this program", &Noted::TooLongAt(now()));
+        let Some(Noted::TooLongAt(at)) = read_note(&note, "v1 this program") else { panic!("should read back") };
+        assert!(still_waiting(at), "a moment ago still holds");
+        assert!(!still_waiting(now() - TRY_AGAIN_AFTER.as_secs() - 1), "a day and a second ago does not");
+        assert!(!still_waiting(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_checks_from_one_process_do_not_share_their_output_files() {
+        let dir = scratch("twice");
+        let d2 = dir.clone();
+        let other = std::thread::spawn(move || run_as_copy(sh("sleep 0.3; echo geniuz-engine-ran"), &d2, Duration::from_secs(20)));
+        let mine = run_as_copy(sh("echo 'geniuz-engine-said: mine'; exit 3"), &dir, Duration::from_secs(20));
+        assert_eq!(mine, Ended::Said("mine".into()));
+        assert_eq!(other.join().unwrap(), Ended::Clean { ran: true });
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

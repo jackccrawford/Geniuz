@@ -668,6 +668,15 @@ pub fn embed_pair(body: &str, gist: &str) -> (Option<Vec<f32>>, Option<Vec<f32>>
     }
 }
 
+/// Check the engine now, off to one side, if the model is already here: a program with a
+/// window calls this from a background thread when it starts, so the first search doesn't
+/// hold the window while the check runs. Never starts a download.
+pub fn check_engine_ahead() {
+    if model_is_here() {
+        let _ = crate::engine::ready(&models_dir());
+    }
+}
+
 /// Why search by meaning can't run on this computer, when a check has found that it
 /// can't; `None` otherwise. Messages use it to avoid advising a backfill that can't work.
 pub fn meaning_cannot_run() -> Option<String> {

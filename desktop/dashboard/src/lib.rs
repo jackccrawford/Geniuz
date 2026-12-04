@@ -1265,6 +1265,10 @@ pub fn run() {
     geniuz::private::by_default();
     // In the throwaway copy that checks the search engine, this runs the check and exits.
     geniuz::engine::answer_check_if_asked();
+    // The first search or keep after an install would otherwise hold the window while the
+    // search engine is checked (a couple of seconds, more on a slow computer). Done here
+    // on a thread of its own; a search that arrives meanwhile waits for this one's answer.
+    std::thread::spawn(geniuz::embedding::check_engine_ahead);
     match geniuz::private::data_dir() {
         geniuz::private::Found::Tightened(n) => eprintln!("[geniuz] Your notes were readable by other users of this computer. They are now private to you ({} files and directories changed).", n),
         geniuz::private::Found::StillOpen(note) => eprintln!("[geniuz] {}", note),
