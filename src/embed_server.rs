@@ -38,6 +38,8 @@ fn read_by(stream: &mut interprocess::local_socket::Stream, buf: &mut [u8], dead
 
 fn main() {
     geniuz::private::by_default();
+    // In the throwaway copy that checks the search engine, this runs the check and exits.
+    geniuz::engine::answer_check_if_asked();
     let idle_secs = std::env::var("GENIUZ_EMBED_IDLE")
         .ok()
         .and_then(|v| v.parse().ok())

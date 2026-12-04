@@ -48,7 +48,7 @@ regex = "1"
 dirs = "5"
 
 # Embedding: built-in ONNX inference for semantic search
-ort = { version = "2.0.0-rc.12", default-features = false, features = ["std", "api-17", "download-binaries", "copy-dylibs", "tls-native"] }
+# The engine itself (`ort`, ONNX Runtime) is declared per platform, below.
 tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 ureq = { version = "3", features = ["json"] }
 interprocess = "2"
@@ -71,6 +71,17 @@ base64 = "0.22"
 
 [dev-dependencies]
 tempfile = "3"
+
+# The search model's engine. On Mac and Windows it is built into the program. On Linux
+# it is a library file shipped beside Geniuz and opened the first time the model is
+# wanted (`load-dynamic`), never when the program starts: until 5.2.0 the Linux program
+# was linked to that file, and on a computer where the library can't load (a Raspberry
+# Pi 3) not even `geniuz --version` ran. See src/engine.rs.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+ort = { version = "2.0.0-rc.12", default-features = false, features = ["std", "api-17", "download-binaries", "copy-dylibs", "tls-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ort = { version = "2.0.0-rc.12", default-features = false, features = ["std", "api-17", "load-dynamic"] }
 
 # umask, so the files Geniuz creates are private to their owner (src/private.rs).
 [target.'cfg(unix)'.dependencies]

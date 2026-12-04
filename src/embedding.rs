@@ -53,6 +53,11 @@ fn default_models_dir() -> PathBuf {
     crate::data_dir().join("models")
 }
 
+/// Where the search model's files live: `GENIUZ_MODELS_PATH`, or `models` in the data directory.
+pub(crate) fn models_dir() -> PathBuf {
+    std::env::var("GENIUZ_MODELS_PATH").map(PathBuf::from).unwrap_or_else(|_| default_models_dir())
+}
+
 pub trait EmbeddingBackend {
     fn embed(&self, text: &str) -> Result<Vec<f32>, String>;
     fn name(&self) -> &str;
@@ -69,9 +74,7 @@ pub struct BuiltinBackend {
 
 impl BuiltinBackend {
     pub fn new() -> Result<Self, String> {
-        let models_dir = std::env::var("GENIUZ_MODELS_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| default_models_dir());
+        let models_dir = models_dir();
 
         std::fs::create_dir_all(&models_dir)
             .map_err(|e| format!("Failed to create models directory: {}", e))?;
@@ -84,6 +87,12 @@ impl BuiltinBackend {
         let first_time = !model_path.exists();
         ensure_verified(&model_path, pinned_model(), "model", HF_BASE_URL)?;
         ensure_verified(&tokenizer_path, PINNED_TOKENIZER, "tokenizer", HF_BASE_URL)?;
+
+        // The engine is started here only once a throwaway copy of this program has
+        // started it and lived (see `engine`): on a processor it doesn't expect it can
+        // stop the whole program, and a keep must never be lost to that.
+        crate::engine::ready(&models_dir)?;
+        load_engine_library()?;
 
         let session = ort::session::Session::builder()
             .map_err(|e| format!("Failed to create ONNX session builder: {}", e))?
@@ -166,6 +175,42 @@ impl BuiltinBackend {
 
         Ok(pooled)
     }
+}
+
+/// Load the model and run it once. This is the whole of the engine check, run in
+/// the throwaway copy: if the engine can't work on this computer, it is this call
+/// that never returns.
+pub(crate) fn run_model_once() -> Result<(), String> {
+    let backend = BuiltinBackend::new()?;
+    let meaning = backend.infer("Is the search engine working on this computer?")?;
+    if meaning.len() != EMBEDDING_DIM {
+        return Err(format!("the search model answered with {} numbers where {} were expected", meaning.len(), EMBEDDING_DIM));
+    }
+    Ok(())
+}
+
+/// On Linux the engine is a library file shipped beside Geniuz, opened here the first
+/// time the model is wanted and not when the program starts. Until 5.2.0 the program
+/// was linked to it, so on a computer where the library couldn't load, nothing ran.
+#[cfg(target_os = "linux")]
+fn load_engine_library() -> Result<(), String> {
+    static LOADED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    LOADED.get_or_init(|| {
+        let lib = crate::engine::library().ok_or_else(|| {
+            "the search engine's library (libonnxruntime.so.1.22.0) wasn't found beside Geniuz. \
+             It comes in the same download; keep the files together, or set GENIUZ_ENGINE_LIB to it.".to_string()
+        })?;
+        ort::init_from(&lib)
+            .map_err(|e| format!("the search engine's library couldn't be opened ({}): {}", lib.display(), e))?
+            .commit();
+        Ok(())
+    }).clone()
+}
+
+/// On Mac and Windows the engine is part of the program: nothing to open.
+#[cfg(not(target_os = "linux"))]
+fn load_engine_library() -> Result<(), String> {
+    Ok(())
 }
 
 impl EmbeddingBackend for BuiltinBackend {
@@ -373,6 +418,15 @@ impl EmbeddingBackend for OllamaBackend {
         let embedding = resp.embeddings.into_iter().next()
             .ok_or_else(|| "Ollama returned no embeddings".to_string())?;
         if embedding.is_empty() { return Err("Ollama returned empty embedding".to_string()); }
+        // Geniuz's index holds 384 numbers a memory. A model of another size (Ollama's
+        // default here answers with 768) was stored anyway until 5.2.0, and every search
+        // then skipped it as corrupted while the keep reported it searchable by meaning.
+        if embedding.len() != EMBEDDING_DIM {
+            return Err(format!(
+                "Ollama's model {} answers with {} numbers a text, and Geniuz's index holds {}. Search by meaning needs a {}-number model (GENIUZ_EMBED_MODEL)",
+                self.model, embedding.len(), EMBEDDING_DIM, EMBEDDING_DIM
+            ));
+        }
         Ok(embedding)
     }
     fn name(&self) -> &str { "ollama" }
@@ -394,7 +448,12 @@ pub fn create_backend() -> Result<Box<dyn EmbeddingBackend>, String> {
     match BuiltinBackend::new() {
         Ok(b) => Ok(Box::new(b)),
         Err(e) => {
-            eprintln!("[geniuz] The built-in search model couldn't load ({}); trying Ollama.", e);
+            // A computer whose processor can't run the engine was told so once, by the
+            // check that found it. Saying it again on every keep would bury the keep.
+            let known = crate::engine::known_to_fail(&models_dir());
+            if !known {
+                eprintln!("[geniuz] The built-in search model couldn't load ({}); trying Ollama.", e);
+            }
             let backend = OllamaBackend::new();
             // Verify ollama is reachable before claiming ready
             let agent = ureq::Agent::config_builder()
@@ -556,7 +615,7 @@ pub fn embed_content(text: &str) -> Result<Vec<f32>, String> {
 /// asks this first, so that it never starts a download: two downloads at once
 /// (a search beginning while a backfill does) would share one partial file.
 pub fn model_is_here() -> bool {
-    let dir = std::env::var("GENIUZ_MODELS_PATH").map(PathBuf::from).unwrap_or_else(|_| default_models_dir());
+    let dir = models_dir();
     dir.join("model.onnx").is_file() && dir.join("tokenizer.json").is_file()
 }
 
@@ -576,6 +635,12 @@ pub fn embed_pair(body: &str, gist: &str) -> (Option<Vec<f32>>, Option<Vec<f32>>
         Ok(be) => (be.embed(body).ok(), be.embed(gist).ok()),
         Err(_) => (None, None),
     }
+}
+
+/// Why search by meaning can't run on this computer, when a check has found that it
+/// can't; `None` otherwise. Messages use it to avoid advising a backfill that can't work.
+pub fn meaning_cannot_run() -> Option<String> {
+    crate::engine::status_line(&models_dir())
 }
 
 pub fn model_id() -> &'static str { "paraphrase-multilingual-MiniLM-L12-v2-qint8" }
