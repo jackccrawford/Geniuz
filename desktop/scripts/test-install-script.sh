@@ -1,8 +1,8 @@
 #!/bin/bash
-# Runs pieces of install.sh against scratch folders, with stand-ins for curl, sudo and
-# the package tools, so nothing is downloaded or installed and no home is touched:
+# Checks the launchers install.sh writes, and that the script parses, without downloading
+# anything or touching a home:
 #   desktop/scripts/test-install-script.sh
-# install.sh as a whole is never run here: it installs into a real home.
+# install.sh itself is never run here: it installs into a real home.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 SCRIPT="$PWD/install.sh"
@@ -10,12 +10,6 @@ T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 failed=0
 check() { if [ "$1" = 0 ]; then echo "ok   $2"; else echo "FAIL $2"; failed=$((failed + 1)); fi; }
 is() { [ "$1" = "$2" ] && echo 0 || { echo "       got:  [$1]" >&2; echo "       want: [$2]" >&2; echo 1; }; }
-has() { case "$1" in *"$2"*) echo 0 ;; *) echo "       [$2] not in: $1" >&2; echo 1 ;; esac; }
-hasnt() { case "$1" in *"$2"*) echo "       [$2] in: $1" >&2; echo 1 ;; *) echo 0 ;; esac; }
-# The lines of install.sh from the first one that starts with $1 to the next one that is $2.
-piece() { A="$1" B="$2" awk 'on { print; if ($0 == ENVIRON["B"]) exit } !on && index($0, ENVIRON["A"]) == 1 { on = 1; print }' "$SCRIPT"; }
-# A stand-in program in $T/stub that prints its name and arguments, then exits $2.
-stub() { mkdir -p "$T/stub"; printf '#!/bin/sh\necho "%s $*" >> "%s/calls"\n%s\nexit %s\n' "$1" "$T" "${3:-}" "$2" > "$T/stub/$1"; chmod +x "$T/stub/$1"; }
 SHELLS="/bin/sh"; [ -x /bin/dash ] && SHELLS="$SHELLS /bin/dash"
 
 # 1. The launchers it writes put their own lib folder first and never leave an empty
