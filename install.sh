@@ -113,13 +113,14 @@ if [ -n "$BUNDLED_LIB" ]; then
     # Linux symlinks
     ln -sf "$LIB_NAME" "$LIB_DIR/libonnxruntime.so"
     ln -sf "$LIB_NAME" "$LIB_DIR/libonnxruntime.so.1"
-    # Wrapper script for LD_LIBRARY_PATH
+    # Wrapper script for LD_LIBRARY_PATH. With the variable unset, it must not end in
+    # an empty entry: the loader reads one as the current folder, searched first.
     mv "${INSTALL_DIR}/geniuz" "${INSTALL_DIR}/geniuz.bin"
     cat > "${INSTALL_DIR}/geniuz" <<'WRAPPER'
 #!/bin/sh
 SELF="$0"; while [ -L "$SELF" ]; do SELF="$(readlink "$SELF")"; done
 DIR="$(cd "$(dirname "$SELF")" && pwd)"
-export LD_LIBRARY_PATH="${DIR}/../lib:${LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="${DIR}/../lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "${DIR}/geniuz.bin" "$@"
 WRAPPER
     chmod +x "${INSTALL_DIR}/geniuz"
@@ -130,7 +131,7 @@ WRAPPER
 #!/bin/sh
 SELF="$0"; while [ -L "$SELF" ]; do SELF="$(readlink "$SELF")"; done
 DIR="$(cd "$(dirname "$SELF")" && pwd)"
-export LD_LIBRARY_PATH="${DIR}/../lib:${LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="${DIR}/../lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "${DIR}/geniuz-embed.bin" "$@"
 WRAPPER
       chmod +x "${INSTALL_DIR}/geniuz-embed"
@@ -146,7 +147,7 @@ WRAPPER
 #!/bin/sh
 SELF="$0"; while [ -L "$SELF" ]; do SELF="$(readlink "$SELF")"; done
 DIR="$(cd "$(dirname "$SELF")" && pwd)"
-export DYLD_LIBRARY_PATH="${DIR}/../lib:${DYLD_LIBRARY_PATH}"
+export DYLD_LIBRARY_PATH="${DIR}/../lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
 exec "${DIR}/geniuz.bin" "$@"
 WRAPPER
     chmod +x "${INSTALL_DIR}/geniuz"
@@ -156,7 +157,7 @@ WRAPPER
 #!/bin/sh
 SELF="$0"; while [ -L "$SELF" ]; do SELF="$(readlink "$SELF")"; done
 DIR="$(cd "$(dirname "$SELF")" && pwd)"
-export DYLD_LIBRARY_PATH="${DIR}/../lib:${DYLD_LIBRARY_PATH}"
+export DYLD_LIBRARY_PATH="${DIR}/../lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
 exec "${DIR}/geniuz-embed.bin" "$@"
 WRAPPER
       chmod +x "${INSTALL_DIR}/geniuz-embed"
