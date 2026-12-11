@@ -150,6 +150,15 @@ impl Registry {
         }
         only_our_schema(&conn).map_err(|e| format!("{} wasn't imported: {}", source.display(), e))?;
         plain_columns(&conn).map_err(|e| format!("{} wasn't imported: {}", source.display(), e))?;
+        // Tables come in as the file defines them, and a rule of its own in one would
+        // decide, at every later keep, what becomes of a memory.
+        if let Some(why) = table_rules_of_its_own(&conn).map_err(|e| format!("{} wasn't imported: {}", source.display(), e))? {
+            return Err(format!(
+                "{} wasn't imported: {}, which Geniuz never writes, and which could remove or drop memories as they are kept.",
+                source.display(),
+                why
+            ));
+        }
         let memories: i64 = conn
             .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
             .map_err(|e| format!("Couldn't read {}: {}", source.display(), e))?;
@@ -187,17 +196,49 @@ impl Registry {
             return Err(format!("Not imported. {}", why));
         }
         if !scan.unavailable.is_empty() || !scan.pending_moves.is_empty() {
-            let places: Vec<String> = scan.unavailable.iter().chain(scan.pending_moves.iter()).map(|p| p.display().to_string()).collect();
+            // Each said as it is seen: an empty mount point is there, not out of reach.
+            let (gone, seen): (Vec<&PathBuf>, Vec<&PathBuf>) = scan.unavailable.iter().partition(|p| !p.is_dir());
+            let mut why: Vec<String> = Vec::new();
+            let places: Vec<String> = gone.into_iter().chain(&scan.pending_moves).map(|p| p.display().to_string()).collect();
+            if !places.is_empty() {
+                why.push(format!("Geniuz can't look in {} right now", places.join(" or ")));
+            }
+            why.extend(seen.iter().map(|p| format!("{} {}", p.display(), crate::folders::out_of_reach_why(p))));
             return Err(format!(
-                "Not imported. Geniuz can't look in {} right now, so it can't tell whether this folder is already there. \
+                "Not imported. {}, so Geniuz can't tell whether this folder is already there. \
                  Reconnect it and run `geniuz folder list`, or take it off the list with `geniuz folder remove`, then import.",
-                places.join(" or ")
+                why.join("; ")
             ));
         }
+        // A folder that is here part-way through a move is said as that, before anything
+        // the move left unreadable on the way.
         if let Some(at) = self.mid_move(&uuid) {
             return Err(format!(
                 "This folder is already here, part-way through a move ({}). Run `geniuz folder list` with both drives connected to finish it. Nothing was changed.",
                 at.display()
+            ));
+        }
+        // Nor of a folder whose file is there but can't be read right now: it may be this one.
+        // A directory Geniuz can't look in is named in `folder list`, and stops only the
+        // import of the folder whose ID it is named for: that folder is most likely in it.
+        let unread: Vec<&(PathBuf, String)> = scan.unreadable.iter().filter(|(p, _)| !p.is_dir()).collect();
+        if !unread.is_empty() {
+            let why: Vec<String> = unread.iter().map(|(_, why)| format!("  {}", why)).collect();
+            return Err(format!(
+                "Not imported. Geniuz can't read everything in the places it looks right now, so it can't tell whether this folder is already there:\n{}\n\
+                 Settle each of these first, then import. Nothing was changed.",
+                why.join("\n")
+            ));
+        }
+        let named_for_it = scan.unreadable.iter().find(|(p, _)| {
+            p.is_dir() && p.file_name().map(|n| same(&n.to_string_lossy())).unwrap_or(false)
+        });
+        if let Some((_, why)) = named_for_it {
+            return Err(format!(
+                "Not imported. {}. That directory is named for this folder's ID, so the folder is most likely in it, \
+                 and importing it would make a second copy; when both can be seen, both are blocked. \
+                 Import it once Geniuz can look in that directory. Nothing was changed.",
+                why.trim_end_matches('.')
             ));
         }
         if let Some(f) = scan.folders.iter().find(|f| same(&f.uuid)) {
@@ -217,6 +258,19 @@ impl Registry {
                 f.name,
                 f.short_id(),
                 f.short_id()
+            ));
+        }
+        // Another folder whose ID begins the same: an address names a folder by those
+        // eight characters alone, so neither could be reached by one.
+        let same_short = |u: &str| u.chars().take(SHORT_ID).collect::<String>().eq_ignore_ascii_case(&short);
+        let taken = scan.folders.iter().map(|f| (f.name.clone(), &f.uuid))
+            .chain(scan.blocked.iter().map(|b| (b.name.clone(), &b.uuid)))
+            .chain(archived.iter().map(|f| (format!("{} (archived)", f.name), &f.uuid)))
+            .find(|(_, u)| same_short(u));
+        if let Some((name, _)) = taken {
+            return Err(format!(
+                "Not imported. This folder's ID begins with {}, as the ID of {} does, and an address names a folder by those eight characters alone. Nothing was changed.",
+                short, name
             ));
         }
         // Its memories, under any folder ID: a copy that was given another identity.
@@ -371,7 +425,7 @@ impl Registry {
     fn mid_move(&self, uuid: &str) -> Option<PathBuf> {
         let mut roots = vec![self.home.clone()];
         roots.extend(self.added().into_iter().filter(|d| d.is_dir()));
-        let (_, paused) = read_all(&roots);
+        let (_, paused, _) = read_all(&roots, None);
         if let Some(f) = paused.iter().find(|f| f.uuid.eq_ignore_ascii_case(uuid)) {
             return Some(f.db_path.clone());
         }
@@ -441,6 +495,89 @@ fn only_our_schema(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// The triggers and views in a file that Geniuz didn't write, by name. Every Geniuz
+/// from 4.0 on wrote each of its own in the same words, and a move writes its fence the
+/// same way each time, so anything else came from somewhere else: a trigger runs inside
+/// Geniuz whenever the folder is written to.
+pub(super) fn triggers_and_views_of_its_own(conn: &Connection) -> Result<Vec<String>, String> {
+    let fail = |e: rusqlite::Error| format!("its triggers and views couldn't be read ({})", e);
+    let ours = Connection::open_in_memory().map_err(fail)?;
+    ours.execute_batch(crate::db::SCHEMA).map_err(fail)?;
+    ours.execute_batch(&fence_sql(&ours)?).map_err(fail)?;
+    let objects = |c: &Connection| -> Result<Vec<(String, Option<String>)>, rusqlite::Error> {
+        let mut stmt = c.prepare("SELECT name, sql FROM sqlite_master WHERE type IN ('trigger', 'view')")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect()
+    };
+    let expected = objects(&ours).map_err(fail)?;
+    Ok(objects(conn).map_err(fail)?.into_iter().filter(|o| !expected.contains(o)).map(|(name, _)| name).collect())
+}
+
+/// What `only_our_schema` and `plain_columns` refuse, read without changing the file: a
+/// name Geniuz's schema uses, given to something of another kind (a table where Geniuz
+/// has a view is read in the view's place, and one under a trigger's name keeps the
+/// trigger from being made), or a computed column in the two tables that decide what a
+/// folder is and holds. A name the file lacks is made when the folder is opened.
+/// `None` when there is neither.
+pub(super) fn schema_of_its_own(conn: &Connection) -> Result<Option<String>, String> {
+    let fail = |e: rusqlite::Error| format!("its tables couldn't be read ({})", e);
+    let ours = Connection::open_in_memory().map_err(fail)?;
+    ours.execute_batch(crate::db::SCHEMA).map_err(fail)?;
+    let kinds = |c: &Connection| -> Result<HashMap<String, String>, rusqlite::Error> {
+        let mut stmt = c.prepare("SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view', 'trigger')")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?.to_lowercase(), r.get(1)?)))?;
+        rows.collect()
+    };
+    let (expected, found) = (kinds(&ours).map_err(fail)?, kinds(conn).map_err(fail)?);
+    let mut names: Vec<&String> = expected.keys().collect();
+    names.sort();
+    for name in names {
+        let kind = &expected[name];
+        if let Some(theirs) = found.get(name).filter(|k| *k != kind) {
+            return Ok(Some(format!("its {} is a {}, where Geniuz has a {}", name, theirs, kind)));
+        }
+    }
+    for table in ["memories", "_meta"] {
+        let computed: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM pragma_table_xinfo('{}') WHERE hidden != 0", table), [], |r| r.get(0))
+            .map_err(fail)?;
+        if computed > 0 {
+            return Ok(Some(format!("its {} table has a computed column", table)));
+        }
+    }
+    Ok(None)
+}
+
+/// A rule in a table Geniuz writes that decides what becomes of a row, which no Geniuz
+/// has ever written: a conflict clause (ON CONFLICT REPLACE removes an earlier row and
+/// no delete trigger fires; IGNORE drops the new one), or a foreign key (whose actions
+/// can remove rows elsewhere). `None` when there is none.
+pub(super) fn table_rules_of_its_own(conn: &Connection) -> Result<Option<String>, String> {
+    let fail = |e: rusqlite::Error| format!("its tables couldn't be read ({})", e);
+    let ours = Connection::open_in_memory().map_err(fail)?;
+    ours.execute_batch(crate::db::SCHEMA).map_err(fail)?;
+    let mut stmt = ours.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").map_err(fail)?;
+    let tables: Vec<String> = stmt.query_map([], |r| r.get(0)).and_then(|rows| rows.collect()).map_err(fail)?;
+    for table in tables {
+        let sql: Option<String> = conn
+            .query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1", [&table], |r| r.get(0))
+            .optional()
+            .map_err(fail)?
+            .flatten();
+        // The words as written: a conflict clause can't be spelled without this one.
+        if sql.is_some_and(|s| s.to_lowercase().contains("conflict")) {
+            return Ok(Some(format!("its {} table says what to do on a conflict (ON CONFLICT)", table)));
+        }
+        let keys: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_list(?1)", [&table], |r| r.get(0))
+            .map_err(fail)?;
+        if keys > 0 {
+            return Ok(Some(format!("its {} table has a foreign key", table)));
+        }
+    }
+    Ok(None)
+}
+
 /// Have the file's bytes on the disk, not only on their way there.
 fn sync(file: &Path) -> Result<(), String> {
     std::fs::OpenOptions::new()
@@ -494,6 +631,8 @@ fn name_from_file(file: &Path) -> String {
 
 /// A directory only its owner can enter, whatever the process was started with.
 fn make_private_dir(dir: &Path) -> Result<(), String> {
+    // Only Unix sets a mode here, so only there is the builder changed after it is made.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);

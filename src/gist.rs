@@ -67,6 +67,16 @@ where
     Ok(best.1.to_string())
 }
 
+/// A gist as a list shows it: on one line. A line break in a stored gist would start
+/// a line that reads as another result, with an ID and a time of its own, so each is
+/// shown as a space. The gist itself is kept as it was given.
+pub fn one_line(gist: &str) -> String {
+    gist.replace("\r\n", " ")
+        .chars()
+        .map(|c| if matches!(c, '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}') { ' ' } else { c })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -141,7 +141,7 @@ fn bound(raw: &str, now: DateTime<Utc>, is_until: bool) -> Result<DateTime<Utc>,
     }
     if let Ok(d) = NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
         let day = if is_until { d.succ_opt().ok_or("is past the end of the calendar")? } else { d };
-        return local(day.and_hms_opt(0, 0, 0).unwrap());
+        return day_start(&Local, day);
     }
     let norm = raw.replacen('T', " ", 1);
     if let Ok(t) = NaiveDateTime::parse_from_str(&norm, "%Y-%m-%d %H:%M:%S") {
@@ -175,12 +175,27 @@ fn relative(raw: &str) -> Option<Duration> {
 }
 
 fn local(t: NaiveDateTime) -> Result<DateTime<Utc>, String> {
-    // A clock-change gap has no such local time; take the earliest reading.
+    // Where the clocks go back, a time happens twice: take the earlier reading.
+    // A time the clocks skip never happened, and is refused; some zone data
+    // reads the very moment they jump on the old clock, and some does not.
     Local
         .from_local_datetime(&t)
         .earliest()
         .map(|t| t.with_timezone(&Utc))
         .ok_or_else(|| format!("`{t}` does not exist in local time"))
+}
+
+/// The first instant of a local day. Where the clocks go forward at midnight,
+/// the day starts when they change: the first minute it has. Zone data differs
+/// on whether midnight itself reads as that moment, so it is looked for, not
+/// assumed.
+fn day_start<Tz: TimeZone>(tz: &Tz, d: NaiveDate) -> Result<DateTime<Utc>, String> {
+    let midnight = d.and_hms_opt(0, 0, 0).unwrap();
+    // A whole day can be skipped, so look as far as the next midnight.
+    (0..=24 * 60)
+        .find_map(|m| tz.from_local_datetime(&(midnight + Duration::minutes(m))).earliest())
+        .map(|t| t.with_timezone(&Utc))
+        .ok_or_else(|| format!("`{midnight}` does not exist in local time"))
 }
 
 /// A stored `created_at` in the window's form, whatever shape it was written in.
@@ -221,6 +236,17 @@ mod tests {
     }
 
     #[test]
+    fn a_local_until_includes_the_minute_or_second_it_names() {
+        let at = |h, m, s| Local.with_ymd_and_hms(2026, 9, 30, h, m, s).unwrap().with_timezone(&Utc).format(SQL_TS).to_string();
+        let w = Window::parse_at(None, Some("2026-09-30 10:00"), now()).unwrap();
+        assert!(w.contains(&at(10, 0, 59)));
+        assert!(!w.contains(&at(10, 1, 0)));
+        let w = Window::parse_at(None, Some("2026-09-30 10:00:00"), now()).unwrap();
+        assert!(w.contains(&at(10, 0, 0)));
+        assert!(!w.contains(&at(10, 0, 1)));
+    }
+
+    #[test]
     fn a_date_is_a_local_day_and_until_covers_all_of_it() {
         let w = Window::parse_at(Some("2026-09-23"), Some("2026-09-23"), now()).unwrap();
         let start = Local.with_ymd_and_hms(2026, 9, 23, 0, 0, 0).unwrap().with_timezone(&Utc);
@@ -229,6 +255,52 @@ mod tests {
         assert!(w.contains(&last.format(SQL_TS).to_string()));
         assert!(!w.contains(&(start - Duration::seconds(1)).format(SQL_TS).to_string()));
         assert!(!w.contains(&(last + Duration::seconds(1)).format(SQL_TS).to_string()));
+    }
+
+    /// A zone whose clocks go from -04:00 to -03:00 at midnight on 2038-09-05,
+    /// as Santiago's do. `MIDNIGHT_READS_OLD` says whether midnight itself
+    /// reads as the moment of the change, as zone files that list the change
+    /// have it, or is skipped with the rest of the hour, as the rule for years
+    /// past a file's last listed change has it.
+    #[derive(Clone)]
+    struct SkipsMidnight<const MIDNIGHT_READS_OLD: bool>;
+
+    impl<const M: bool> TimeZone for SkipsMidnight<M> {
+        type Offset = chrono::FixedOffset;
+        fn from_offset(_: &Self::Offset) -> Self {
+            SkipsMidnight
+        }
+        fn offset_from_local_date(&self, local: &NaiveDate) -> chrono::MappedLocalTime<Self::Offset> {
+            self.offset_from_local_datetime(&local.and_hms_opt(0, 0, 0).unwrap())
+        }
+        fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> chrono::MappedLocalTime<Self::Offset> {
+            let change = NaiveDate::from_ymd_opt(2038, 9, 5).unwrap().and_hms_opt(0, 0, 0).unwrap();
+            if *local < change || (M && *local == change) {
+                chrono::MappedLocalTime::Single(chrono::FixedOffset::west_opt(4 * 3600).unwrap())
+            } else if *local < change + Duration::hours(1) {
+                chrono::MappedLocalTime::None
+            } else {
+                chrono::MappedLocalTime::Single(chrono::FixedOffset::west_opt(3 * 3600).unwrap())
+            }
+        }
+        fn offset_from_utc_date(&self, utc: &NaiveDate) -> Self::Offset {
+            self.offset_from_utc_datetime(&utc.and_hms_opt(0, 0, 0).unwrap())
+        }
+        fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> Self::Offset {
+            let change = NaiveDate::from_ymd_opt(2038, 9, 5).unwrap().and_hms_opt(4, 0, 0).unwrap();
+            chrono::FixedOffset::west_opt(if *utc < change { 4 * 3600 } else { 3 * 3600 }).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_day_whose_midnight_is_skipped_starts_when_the_clocks_change() {
+        let day = NaiveDate::from_ymd_opt(2038, 9, 5).unwrap();
+        let change = Utc.with_ymd_and_hms(2038, 9, 5, 4, 0, 0).unwrap();
+        assert_eq!(day_start(&SkipsMidnight::<true>, day), Ok(change));
+        assert_eq!(day_start(&SkipsMidnight::<false>, day), Ok(change));
+        // An ordinary day starts at its midnight.
+        let before = NaiveDate::from_ymd_opt(2038, 9, 4).unwrap();
+        assert_eq!(day_start(&SkipsMidnight::<false>, before), Ok(Utc.with_ymd_and_hms(2038, 9, 4, 4, 0, 0).unwrap()));
     }
 
     #[test]

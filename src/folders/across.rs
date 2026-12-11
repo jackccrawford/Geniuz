@@ -37,12 +37,15 @@ pub struct Across {
     pub memories: usize,
     /// Folders that couldn't be read, reported rather than quietly left out.
     pub skipped: Vec<String>,
+    /// Folders known but not usable right now, each with the reason: see [`not_searched`].
+    pub not_searched: Vec<(String, String)>,
 }
 
 /// Search every visible folder and merge: best score first, then newest.
 pub fn search_across(reg: &Registry, search: &Search, window: &Window, limit: usize) -> Across {
-    let mut out = Across { hits: Vec::new(), searched: 0, memories: 0, skipped: Vec::new() };
-    for folder in reg.scan().folders {
+    let scan = reg.scan();
+    let mut out = Across { hits: Vec::new(), searched: 0, memories: 0, skipped: Vec::new(), not_searched: not_searched(&scan) };
+    for folder in scan.folders {
         let found = crate::db::DatabaseManager::open_existing(&folder.db_path.to_string_lossy()).and_then(|db| {
             let mut entries = match search {
                 Search::Recent => db.recent_in(window, limit),
@@ -75,12 +78,113 @@ pub fn search_across(reg: &Registry, search: &Search, window: &Window, limit: us
     out
 }
 
+/// Why a folder from before Geniuz 4.0 is left out, in the words folder list uses.
+pub const OLD_FORMAT: &str = "is from a Geniuz before 4.0 and isn't opened";
+/// Why a station.db already in the current format is left out: a Geniuz that used one
+/// in place converted it, and kept its name.
+pub const OLD_NAME: &str = "is in the current format under an older name, and isn't opened";
+
+/// Why this station.db is left out, in the words folder list uses.
+pub fn old_store_why(db: &Path) -> &'static str {
+    if in_current_format(db) { OLD_NAME } else { OLD_FORMAT }
+}
+
+/// What to do with a station.db that isn't opened, in the words folder list uses.
+pub fn old_store_advice(db: &Path) -> String {
+    if db.with_file_name(DB_FILE).exists() && !in_current_format(db) {
+        // Import refuses one from before 4.0 until the script has been run on it, and the
+        // script's last step renames a station.db to memory.db: here, over a folder in use.
+        format!(
+            "it is an older store, separate from the memory.db beside it. To use its memories, copy it somewhere else \
+             with sqlite3's .backup, or together with its -wal and -shm files, run {} on the copy and bring the copy in \
+             with `geniuz folder import`, then move this file, with its -wal and -shm files, out of the data directory. \
+             Renaming it memory.db here would replace the memory.db beside it, a folder in use",
+            crate::db::MIGRATION_SCRIPT
+        )
+    } else if db.with_file_name(DB_FILE).exists() {
+        // A memory.db beside it holds the name it would take.
+        format!("to use its memories, import it, then move it out of the data directory: geniuz folder import \"{}\"", db.display())
+    } else if in_current_format(db) {
+        "it needs only renaming to memory.db, with its -wal and -shm files, while nothing has it open".to_string()
+    } else {
+        format!("back it up and run {} on it", crate::db::MIGRATION_SCRIPT)
+    }
+}
+
+/// Why an added directory that is there holds nothing Geniuz can use: it is empty.
+pub const EMPTY_DIR: &str = "is there but empty, as a mount point is with nothing mounted on it";
+
+/// Why an added directory is out of reach, as it is seen right now: gone, there but
+/// empty, or there but not to be listed.
+pub fn out_of_reach_why(dir: &Path) -> String {
+    match std::fs::read_dir(dir).map(|mut entries| entries.next().is_none()) {
+        Ok(true) => EMPTY_DIR.to_string(),
+        Err(e) if dir.is_dir() => format!("can't be listed: {}", e),
+        _ => "can't be reached right now".to_string(),
+    }
+}
+
+/// What Geniuz knows of but can't use right now, each with the reason: added
+/// directories that can't be reached, a first folder that couldn't be opened, and
+/// blocked copies. A command that works on
+/// every folder names these, so that leaving them out doesn't read as all.
+pub fn not_usable(scan: &Scan) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (i, dir) in scan.unavailable.iter().enumerate() {
+        // The data directory comes first when the first folder couldn't be opened,
+        // and it is there, so it is named with its own reason, as folder list does.
+        match &scan.first_folder_problem {
+            Some(_) if i == 0 && dir.join(OLD_DB_FILE).is_file() && !dir.join(DB_FILE).exists() => {
+                out.push((dir.join(OLD_DB_FILE).display().to_string(), old_store_why(&dir.join(OLD_DB_FILE)).to_string()));
+            }
+            Some(why) if i == 0 => out.push((dir.display().to_string(), why.clone())),
+            _ => out.push((dir.display().to_string(), out_of_reach_why(dir))),
+        }
+    }
+    for b in &scan.blocked {
+        out.push((b.name.clone(), b.reason.clone()));
+    }
+    out
+}
+
+/// What a listing across every folder leaves out: what [`not_usable`] names,
+/// folders older than 4.0, which are never opened, unfinished moves that wait,
+/// whose folder is in no list until the move can be settled, and files that can't be
+/// opened or read. A move waits when its original can't be reached, and also when the
+/// original is there but the copy can't yet be shown to be final, so the reason says
+/// only that it can't be settled yet.
+pub fn not_searched(scan: &Scan) -> Vec<(String, String)> {
+    let mut out = not_usable(scan);
+    out.extend(scan.old_format.iter().map(|db| (db.display().to_string(), old_store_why(db).to_string())));
+    out.extend(scan.pending_moves.iter().map(|dir| {
+        (dir.display().to_string(), "is an unfinished move that can't be settled yet".to_string())
+    }));
+    out.extend(scan.unreadable.iter().map(|(db, why)| (db.display().to_string(), unreadable_reason(db, why))));
+    out
+}
+
+/// The reason a file can't be read, without its path, which is said beside it.
+/// The reasons folder list shows are whole sentences that begin with the path or
+/// name it, and the error from the database can end with it too; any other reason
+/// is given whole.
+pub fn unreadable_reason(db: &Path, why: &str) -> String {
+    let path = db.display().to_string();
+    let error = |e: &str| e.strip_suffix(&format!(": {}", path)).unwrap_or(e).to_string();
+    why.strip_prefix(&format!("Couldn't open {}: ", path))
+        .map(|e| format!("can't be opened: {}", error(e)))
+        .or_else(|| why.strip_prefix(&format!("Couldn't read {}: ", path)).map(|e| format!("can't be read: {}", error(e))))
+        .or_else(|| why.strip_prefix(&format!("{} ", path)).map(|rest| rest.trim_end_matches('.').to_string()))
+        .unwrap_or_else(|| why.to_string())
+}
+
 /// What [`backfill_all`] did in one folder.
 pub struct Backfilled {
     pub name: String,
     pub bodies: usize,
     pub gists: usize,
     pub failed: usize,
+    /// The reason the first failure gave, when there was one.
+    pub why: Option<String>,
 }
 
 /// What [`backfill_all`] did: the folders it changed, and the ones it could not
@@ -97,11 +201,19 @@ pub struct BackfillReport {
 /// rest still run. Only the model failing to load ends the run, since no folder
 /// after that would fare better. Folders with nothing to do are left out.
 pub fn backfill_all(reg: &Registry) -> BackfillReport {
+    backfill_all_with(reg, crate::embedding::create_backend)
+}
+
+/// [`backfill_all`], with the model loaded by `load`: a program's background work
+/// passes [`crate::embedding::create_backend_without_download`].
+pub fn backfill_all_with(
+    reg: &Registry, load: fn() -> Result<Box<dyn EmbeddingBackend>, String>,
+) -> BackfillReport {
     let mut loaded: Option<std::rc::Rc<dyn EmbeddingBackend>> = None;
     let no_model = std::cell::RefCell::new(None::<String>);
     let mut backend = || -> Result<std::rc::Rc<dyn EmbeddingBackend>, String> {
         if let Some(b) = &loaded { return Ok(b.clone()); }
-        match crate::embedding::create_backend() {
+        match load() {
             Ok(b) => {
                 let b: std::rc::Rc<dyn EmbeddingBackend> = std::rc::Rc::from(b);
                 loaded = Some(b.clone());
@@ -115,20 +227,15 @@ pub fn backfill_all(reg: &Registry) -> BackfillReport {
     };
     let mut report = BackfillReport::default();
     let scan = reg.scan();
-    for dir in &scan.unavailable {
-        report.skipped.push((dir.display().to_string(), "can't be reached right now".to_string()));
-    }
-    for b in &scan.blocked {
-        report.skipped.push((b.name.clone(), b.reason.clone()));
-    }
+    report.skipped = not_searched(&scan);
     for f in scan.folders {
         let db = match crate::db::DatabaseManager::open_existing(&f.db_path.to_string_lossy()) {
             Ok(db) => db,
             Err(e) => { report.skipped.push((f.name, e)); continue; }
         };
-        match db.backfill(&mut backend) {
-            Ok((0, 0, 0)) => {}
-            Ok((bodies, gists, failed)) => report.done.push(Backfilled { name: f.name, bodies, gists, failed }),
+        match db.backfill_with_reason(&mut backend) {
+            Ok((0, 0, 0, _)) => {}
+            Ok((bodies, gists, failed, why)) => report.done.push(Backfilled { name: f.name, bodies, gists, failed, why }),
             Err(e) => {
                 let model_failed = no_model.borrow().is_some();
                 report.skipped.push((f.name, e));

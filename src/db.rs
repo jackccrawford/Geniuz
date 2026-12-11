@@ -6,6 +6,13 @@ use std::path::Path;
 
 use crate::window::Window;
 
+/// What a search of a folder with no embeddings says, if anything. An empty folder has
+/// nothing to prepare, so there is nothing to say; and where the search engine can't
+/// run, a backfill is not advised: it can't work.
+fn backfill_hint(memories: usize, engine_cannot_run: impl FnOnce() -> bool) -> Option<&'static str> {
+    (memories > 0 && !engine_cannot_run()).then_some("No embedding cache. Run: geniuz backfill")
+}
+
 pub struct DatabaseManager {
     pub db_path: String,
 }
@@ -15,6 +22,24 @@ pub struct DatabaseManager {
 /// Callers pair this with `ESCAPE '\'` in the SQL.
 fn escape_like(term: &str) -> String {
     term.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+/// A memory's gist as every reader takes it from the stored record, the column `p`:
+/// the gist, else the start of the content. Geniuz writes the record as JSON holding
+/// both, but a row put in by hand or carried in a folder's file may hold something
+/// else, and a memory can't be removed. A record that isn't JSON, holds neither, or
+/// holds a gist that isn't text reads as the start of the record itself, where an
+/// error would end every listing of that folder.
+fn gist_sql(p: &str, chars: usize) -> String {
+    format!(
+        "COALESCE(CASE WHEN json_valid({p}) THEN CAST(COALESCE(json_extract({p}, '$.gist'), \
+         substr(json_extract({p}, '$.content'), 1, {chars})) AS TEXT) END, substr({p}, 1, {chars}))"
+    )
+}
+
+/// A memory's content from the column `p`, as text: none when the record isn't JSON.
+fn content_sql(p: &str) -> String {
+    format!("CASE WHEN json_valid({p}) THEN CAST(json_extract({p}, '$.content') AS TEXT) END")
 }
 
 /// How many memories found by keyword, but not yet embedded, get a place on a
@@ -36,6 +61,12 @@ fn unembedded_share(limit: usize, semantic_hits: usize, unembedded_hits: usize) 
 /// places over seven queries, relevant memories took 8 by meaning alone, 20 with
 /// gist vectors, 35 with words at this share.
 const WORD_SHARE: f32 = 0.5;
+
+/// The size of a stored vector the index can use. One of another size (Ollama's
+/// default model answers with 768 numbers, and was stored anyway before 5.2.0) is
+/// skipped by every search, so it counts as missing: reported as not yet embedded,
+/// found by its words meanwhile, and made again by backfill.
+const VECTOR_BYTES: usize = crate::embedding::EMBEDDING_DIM * 4;
 
 /// The most time one search spends making gist vectors for older memories.
 const GIST_FILL_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -288,9 +319,9 @@ impl DatabaseManager {
         // A reply goes under a memory in this same folder, or not at all: falling
         // back to a new thread would quietly drop the link that was asked for. A
         // full address is accepted, and one naming another folder is refused with
-        // the reason.
-        let parent_uuid = if let Some(p) = parent {
-            let p = p.trim();
+        // the reason. A blank parent, as a client sends for an optional field it
+        // has no value for, is no parent, as in the dashboard and MCP recall.
+        let parent_uuid = if let Some(p) = parent.map(str::trim).filter(|p| !p.is_empty()) {
             let (folder_part, memory_part) = match p.split_once(':') {
                 Some((f, m)) => (Some(f.trim()), m.trim()),
                 None => (None, p),
@@ -308,6 +339,9 @@ impl DatabaseManager {
                 if here.is_some_and(|h| !h.to_uppercase().starts_with(&f.to_uppercase())) {
                     return Err(elsewhere());
                 }
+            }
+            if memory_part.is_empty() {
+                return Err(format!("The parent {} names a folder but no memory in it to reply to.", p.to_uppercase()));
             }
             // resolve_uuid takes a full 36-character ID on trust; a parent has to exist here.
             let found = self.resolve_uuid(memory_part)?.filter(|id| {
@@ -345,8 +379,14 @@ impl DatabaseManager {
         // The gist gets a vector of its own: search scores a memory by whichever of
         // the two is closer to the query. Without the body's vector there is none.
         let gist_text = crate::embedding::gist_text(gist);
-        let (embedding, gist_embedding) = match backend {
-            Some(b) => (b.embed(content).ok(), b.embed(&gist_text).ok()),
+        // A model that loaded and refused the body says why, and is kept to be said.
+        let (embedding, gist_embedding, why_not_embedded) = match backend {
+            // The model not here yet (see NotHereYet): kept without, as when none loads.
+            Some(b) if !b.embeds() => (None, None, None),
+            Some(b) => match b.embed(content) {
+                Ok(v) => (Some(v), b.embed(&gist_text).ok(), None),
+                Err(e) => (None, None, Some(e)),
+            },
             None => crate::embedding::embed_pair(content, &gist_text),
         };
         let gist_embedding = embedding.as_ref().and(gist_embedding);
@@ -355,19 +395,36 @@ impl DatabaseManager {
         // was kept without an embedding, and how to fix it.
 
         // Insert memory + (optional) embedding atomically in one transaction
-        let conn = self.conn()?;
-        let tx = conn.unchecked_transaction()
+        // The write lock is taken at the start: the count below is a read, and SQLite
+        // never waits for another writer when a read turns into a write.
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| format!("Failed to begin transaction: {}", e))?;
-        if let Some(ts) = created_at {
+        // A file from somewhere else can carry rules of its own: a trigger that drops
+        // the new row, or a column whose ON CONFLICT REPLACE removes an earlier memory
+        // (no delete trigger fires for that). A keep adds exactly this one memory and
+        // removes none, or it keeps nothing.
+        let count = || tx.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get::<_, i64>(0))
+            .map_err(|e| format!("Failed to insert: {}", e));
+        let before = count()?;
+        let added = if let Some(ts) = created_at {
             tx.execute(
                 "INSERT INTO memories (memory_uuid, payload, created_at, parent_uuid) VALUES (?1, ?2, ?3, ?4)",
                 rusqlite::params![&uuid, &payload_str, ts, &parent_uuid],
-            ).map_err(|e| format!("Failed to insert: {}", e))?;
+            ).map_err(|e| format!("Failed to insert: {}", e))?
         } else {
             tx.execute(
                 &format!("INSERT INTO memories (memory_uuid, payload, created_at, parent_uuid) VALUES (?1, ?2, {NOW_UTC}, ?3)"),
                 rusqlite::params![&uuid, &payload_str, &parent_uuid],
-            ).map_err(|e| format!("Failed to insert: {}", e))?;
+            ).map_err(|e| format!("Failed to insert: {}", e))?
+        };
+        let there = tx.query_row("SELECT 1 FROM memories WHERE memory_uuid = ?1", [&uuid], |_| Ok(()))
+            .optional()
+            .map_err(|e| format!("Failed to insert: {}", e))?
+            .is_some();
+        if added != 1 || !there || count()? != before + 1 {
+            return Err("The memory wasn't kept. This folder's file has rules Geniuz didn't write (a trigger, or a table \
+                        defined its own way), and they changed what the keep wrote, so nothing was changed.".to_string());
         }
         if let Some(emb) = &embedding {
             let blob = crate::embedding::embedding_to_blob(emb);
@@ -424,7 +481,8 @@ impl DatabaseManager {
         Ok(KeepResult {
             uuid: uuid[..8].to_string(),
             embedded: embedding.is_some(),
-            images: images.iter().map(|i| i[..8].to_string()).collect(),
+            images: images.iter().map(|i| i.chars().take(8).collect()).collect(),
+            why_not_embedded,
         })
     }
 
@@ -441,10 +499,11 @@ impl DatabaseManager {
     /// reachable, and "oldest first" starts at the oldest, not at the newest page reversed.
     pub fn page(&self, oldest_first: bool, offset: usize, limit: usize) -> Result<Vec<MemoryEntry>, String> {
         let dir = if oldest_first { "ASC" } else { "DESC" };
+        let gist = gist_sql("payload", 200);
         let conn = self.conn()?;
         let mut stmt = conn.prepare(&format!(
             "SELECT memory_uuid,
-                    COALESCE(json_extract(payload, '$.gist'), substr(json_extract(payload, '$.content'), 1, 200)) as gist,
+                    {gist} as gist,
                     created_at, parent_uuid
              FROM memories ORDER BY created_at {dir}, rowid {dir} LIMIT ?1 OFFSET ?2"
         )).map_err(|e| format!("Query failed: {}", e))?;
@@ -465,10 +524,11 @@ impl DatabaseManager {
     /// The newest memories inside `window`, newest first.
     pub fn recent_in(&self, window: &Window, limit: usize) -> Result<Vec<MemoryEntry>, String> {
         let (cond, wparams) = window.sql("created_at", 2);
+        let gist = gist_sql("payload", 200);
         let conn = self.conn()?;
         let mut stmt = conn.prepare(&format!(
             "SELECT memory_uuid,
-                    COALESCE(json_extract(payload, '$.gist'), substr(json_extract(payload, '$.content'), 1, 200)) as gist,
+                    {gist} as gist,
                     created_at, parent_uuid
              FROM memories WHERE {cond} ORDER BY created_at DESC, rowid DESC LIMIT ?1"
         )).map_err(|e| format!("Query failed: {}", e))?;
@@ -492,13 +552,14 @@ impl DatabaseManager {
 
     /// Memories created after a given time, oldest first.
     pub fn since(&self, timestamp: &str, limit: usize) -> Result<Vec<MemoryEntry>, String> {
+        let (gist, content) = (gist_sql("payload", 200), content_sql("payload"));
         let conn = self.conn()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT memory_uuid,
-                    COALESCE(json_extract(payload, '$.gist'), substr(json_extract(payload, '$.content'), 1, 200)) as gist,
-                    created_at, parent_uuid, json_extract(payload, '$.content')
+                    {gist} as gist,
+                    created_at, parent_uuid, {content}
              FROM memories WHERE created_at > ?1 ORDER BY created_at ASC, rowid ASC LIMIT ?2"
-        ).map_err(|e| format!("Query failed: {}", e))?;
+        )).map_err(|e| format!("Query failed: {}", e))?;
 
         let rows = stmt.query_map(rusqlite::params![timestamp, limit as i32], |row| {
             let uuid: String = row.get(0)?;
@@ -563,15 +624,16 @@ impl DatabaseManager {
     /// Memories written after a position, in the order they were written, each with
     /// its own position.
     pub fn after(&self, pos: &(String, i64), limit: usize) -> Result<Vec<((String, i64), MemoryEntry)>, String> {
+        let (gist, content) = (gist_sql("payload", 200), content_sql("payload"));
         let conn = self.conn()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT memory_uuid,
-                    COALESCE(json_extract(payload, '$.gist'), substr(json_extract(payload, '$.content'), 1, 200)) as gist,
-                    created_at, parent_uuid, json_extract(payload, '$.content'), rowid
+                    {gist} as gist,
+                    created_at, parent_uuid, {content}, rowid
              FROM memories
              WHERE rowid > ?2
              ORDER BY rowid ASC LIMIT ?3"
-        ).map_err(|e| format!("Query failed: {}", e))?;
+        )).map_err(|e| format!("Query failed: {}", e))?;
         let rows = stmt.query_map(rusqlite::params![pos.0, pos.1, limit as i64], |row| {
             let uuid: String = row.get(0)?;
             let parent: Option<String> = row.get(3)?;
@@ -592,18 +654,20 @@ impl DatabaseManager {
     /// on the input; memories store UUIDs uppercase. Used by `recall` to short-circuit
     /// UUID-shaped queries before falling through to semantic search — a UUID-shaped
     /// query has no useful semantic content to embed, so treating it as a lookup key
-    /// is the honest thing to do.
+    /// is the honest thing to do. An ambiguous prefix is an error, never a guess
+    /// (resolve_uuid).
     pub fn get_by_uuid_prefix(&self, prefix: &str) -> Result<Option<MemoryEntry>, String> {
+        let Some(full) = self.resolve_uuid(prefix)? else { return Ok(None) };
+        let (gist, content) = (gist_sql("payload", 200), content_sql("payload"));
         let conn = self.conn()?;
-        let pattern = format!("{}%", prefix.to_uppercase());
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT memory_uuid,
-                    COALESCE(json_extract(payload, '$.gist'), substr(json_extract(payload, '$.content'), 1, 200)) as gist,
-                    created_at, parent_uuid, json_extract(payload, '$.content')
-             FROM memories WHERE memory_uuid LIKE ?1 LIMIT 1"
-        ).map_err(|e| format!("Query failed: {}", e))?;
+                    {gist} as gist,
+                    created_at, parent_uuid, {content}
+             FROM memories WHERE memory_uuid = ?1 COLLATE NOCASE LIMIT 1"
+        )).map_err(|e| format!("Query failed: {}", e))?;
 
-        let mut rows = stmt.query(rusqlite::params![pattern])
+        let mut rows = stmt.query(rusqlite::params![full])
             .map_err(|e| format!("Query failed: {}", e))?;
         if let Some(row) = rows.next().map_err(|e| e.to_string())? {
             let uuid: String = row.get(0).map_err(|e| e.to_string())?;
@@ -644,9 +708,14 @@ impl DatabaseManager {
         if terms.is_empty() { return self.recent_in(window, limit); }
 
         // Build parameterized LIKE conditions: ?1, ?2, ... for terms, ?N+1 for
-        // limit, then the window's bounds.
+        // limit, then the window's bounds. Each is matched against what was kept,
+        // the gist and the content, not the stored record: every record holds the
+        // keys "gist" and "content", so "is" or "on" would match them all, and it
+        // holds a quote or a backslash escaped, so a term with one never matched.
+        let text = "(COALESCE(json_extract(payload, '$.gist'), '') || char(10) ||
+                     COALESCE(json_extract(payload, '$.content'), ''))";
         let conditions: Vec<String> = (0..terms.len())
-            .map(|i| format!("payload LIKE ?{} ESCAPE '\\'", i + 1))
+            .map(|i| format!("{text} LIKE ?{} ESCAPE '\\'", i + 1))
             .collect();
         let where_clause = conditions.join(" OR ");
         let limit_param = terms.len() + 1;
@@ -654,10 +723,10 @@ impl DatabaseManager {
 
         let sql = format!(
             "SELECT memory_uuid,
-                    COALESCE(json_extract(payload, '$.gist'), substr(json_extract(payload, '$.content'), 1, 200)) as gist,
+                    {} as gist,
                     created_at, parent_uuid
-             FROM memories WHERE ({}) AND {} ORDER BY created_at DESC, rowid DESC LIMIT ?{}",
-            where_clause, wcond, limit_param
+             FROM memories WHERE json_valid(payload) AND ({}) AND {} ORDER BY created_at DESC, rowid DESC LIMIT ?{}",
+            gist_sql("payload", 200), where_clause, wcond, limit_param
         );
 
         let conn = self.conn()?;
@@ -706,10 +775,8 @@ impl DatabaseManager {
     ) -> Result<Vec<MemoryEntry>, String> {
         let cached = self.get_cached_embeddings()?;
         if cached.is_empty() {
-            // An empty folder has nothing to prepare, so there is nothing to say.
-            // And where the search engine can't run, a backfill is not advised: it can't work.
-            if self.count().unwrap_or(0) > 0 && crate::embedding::meaning_cannot_run().is_none() {
-                eprintln!("[geniuz] No embedding cache. Run: geniuz backfill");
+            if let Some(hint) = backfill_hint(self.count().unwrap_or(0), || crate::embedding::meaning_cannot_run().is_some()) {
+                eprintln!("[geniuz] {}", hint);
             }
             return self.keyword_search_in(query, window, limit);
         }
@@ -743,7 +810,7 @@ impl DatabaseManager {
             let made;
             let be: &dyn crate::embedding::EmbeddingBackend = match backend {
                 Some(b) => b,
-                None => match crate::embedding::create_backend() {
+                None => match crate::embedding::search_backend(query) {
                     Ok(b) => { made = b; made.as_ref() }
                     Err(why) => return by_words(why),
                 },
@@ -830,7 +897,7 @@ impl DatabaseManager {
         // meaning alone would have reached them; meaning fills the rest.
         let names = crate::dig::names(query);
         if !names.is_empty() {
-            let mut named = self.name_hits(&names, window, limit)?;
+            let mut named = self.name_hits(&names, window)?;
             for (e, _) in named.iter_mut() {
                 e.score = scores.get(&e.memory_uuid).copied();
             }
@@ -942,15 +1009,24 @@ impl DatabaseManager {
     pub fn backfill(
         &self, backend: &mut dyn FnMut() -> Result<std::rc::Rc<dyn crate::embedding::EmbeddingBackend>, String>,
     ) -> Result<(usize, usize, usize), String> {
+        self.backfill_with_reason(backend).map(|(bodies, gists, failed, _)| (bodies, gists, failed))
+    }
+
+    /// [`Self::backfill`], with the reason the first failure gave, so it can be said: a
+    /// model that loads and then refuses every text fails each one the same way.
+    pub fn backfill_with_reason(
+        &self, backend: &mut dyn FnMut() -> Result<std::rc::Rc<dyn crate::embedding::EmbeddingBackend>, String>,
+    ) -> Result<(usize, usize, usize, Option<String>), String> {
         let bodies = self.unembedded_memories()?;
         let (mut made_bodies, mut made_gists, mut failed) = (0, 0, 0);
+        let mut why: Option<String> = None;
         if !bodies.is_empty() {
             let be = backend()?;
             let _ = self.set_embedding_model(crate::embedding::model_id());
             for (uuid, content) in &bodies {
                 match be.embed(content).and_then(|v| self.cache_embedding(uuid, &v)) {
                     Ok(()) => made_bodies += 1,
-                    Err(_) => failed += 1,
+                    Err(e) => { failed += 1; why.get_or_insert(e); }
                 }
             }
         }
@@ -960,14 +1036,15 @@ impl DatabaseManager {
             for (uuid, gist) in &gists {
                 match be.embed(&crate::embedding::gist_text(gist)).and_then(|v| self.cache_gist_embedding(uuid, &v)) {
                     Ok(()) => made_gists += 1,
-                    Err(_) => failed += 1,
+                    Err(e) => { failed += 1; why.get_or_insert(e); }
                 }
             }
         }
-        Ok((made_bodies, made_gists, failed))
+        Ok((made_bodies, made_gists, failed, why))
     }
 
-    /// Memories that have a body vector and a gist, but no gist vector yet, newest first.
+    /// Memories that have a body vector and a gist, but no gist vector yet, newest
+    /// first. A vector of the wrong size counts as none (see [`VECTOR_BYTES`]).
     pub fn ungisted_memories(&self) -> Result<Vec<(String, String)>, String> {
         Ok(self.ungisted_in_order()?.into_iter().map(|(id, gist, _)| (id, gist)).collect())
     }
@@ -975,15 +1052,15 @@ impl DatabaseManager {
     /// The same, each with its time.
     fn ungisted_in_order(&self) -> Result<Vec<(String, String, String)>, String> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT s.memory_uuid, json_extract(s.payload, '$.gist'), s.created_at
+        let mut stmt = conn.prepare(&format!(
+            "SELECT s.memory_uuid, CAST(json_extract(s.payload, '$.gist') AS TEXT), s.created_at
                FROM memories s
-               JOIN memory_embeddings e ON e.memory_uuid = s.memory_uuid
+               JOIN memory_embeddings e ON e.memory_uuid = s.memory_uuid AND length(e.embedding) = {VECTOR_BYTES}
                LEFT JOIN memory_gist_embeddings g ON g.memory_uuid = s.memory_uuid
-              WHERE g.memory_uuid IS NULL AND json_valid(s.payload)
+              WHERE (g.memory_uuid IS NULL OR length(g.embedding) <> {VECTOR_BYTES}) AND json_valid(s.payload)
                 AND trim(COALESCE(json_extract(s.payload, '$.gist'), '')) <> ''
               ORDER BY s.rowid DESC"
-        ).map_err(|e| format!("Query failed: {}", e))?;
+        )).map_err(|e| format!("Query failed: {}", e))?;
         let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))
             .map_err(|e| format!("Query failed: {}", e))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
@@ -1002,7 +1079,7 @@ impl DatabaseManager {
     /// Memories inside `window` holding any of `names` verbatim (case kept),
     /// with how many they hold. SQL narrows on ASCII names (case-blind, so it
     /// over-includes); the verbatim check is made here.
-    fn name_hits(&self, names: &[String], window: &Window, limit: usize) -> Result<Vec<(MemoryEntry, usize)>, String> {
+    fn name_hits(&self, names: &[String], window: &Window) -> Result<Vec<(MemoryEntry, usize)>, String> {
         let text = "(COALESCE(json_extract(payload, '$.gist'), '') || char(10) ||
                      COALESCE(json_extract(payload, '$.content'), ''))";
         let (wcond, wparams) = window.sql("created_at", 1);
@@ -1018,10 +1095,11 @@ impl DatabaseManager {
         } else {
             "1".to_string()
         };
+        let gist = gist_sql("payload", 200);
         let conn = self.conn()?;
         let mut stmt = conn.prepare(&format!(
             "SELECT memory_uuid,
-                    COALESCE(json_extract(payload, '$.gist'), substr(json_extract(payload, '$.content'), 1, 200)),
+                    {gist},
                     created_at, parent_uuid, {text}
                FROM memories WHERE json_valid(payload) AND {wcond} AND {ncond}
               ORDER BY created_at DESC"
@@ -1045,10 +1123,9 @@ impl DatabaseManager {
                 images_unavailable: 0,
             }, n));
         }
-        // Enough to fill the page after sorting by names held; more would
-        // only be cut.
-        out.sort_by(|a, b| b.1.cmp(&a.1));
-        out.truncate(limit.max(1) * 4);
+        // All of them: the caller orders them by names held, then by meaning, and
+        // only then cuts to the page. Cut here, before meaning is known, the
+        // newest would stand in for the best.
         Ok(out)
     }
 
@@ -1059,8 +1136,11 @@ impl DatabaseManager {
         let terms: Vec<&str> = query.split_whitespace().collect();
         if terms.is_empty() { return Ok(Vec::new()); }
 
+        // What was kept, not the stored record (see keyword_search_in).
+        let text = "(COALESCE(json_extract(m.payload, '$.gist'), '') || char(10) ||
+                     COALESCE(json_extract(m.payload, '$.content'), ''))";
         let conditions: Vec<String> = (0..terms.len())
-            .map(|i| format!("payload LIKE ?{} ESCAPE '\\'", i + 1))
+            .map(|i| format!("{text} LIKE ?{} ESCAPE '\\'", i + 1))
             .collect();
         let where_clause = conditions.join(" OR ");
         let limit_param = terms.len() + 1;
@@ -1068,13 +1148,13 @@ impl DatabaseManager {
 
         let sql = format!(
             "SELECT m.memory_uuid,
-                    COALESCE(json_extract(m.payload, '$.gist'), substr(json_extract(m.payload, '$.content'), 1, 200)) as gist,
+                    {} as gist,
                     m.created_at, m.parent_uuid
              FROM memories m
              LEFT JOIN memory_embeddings e ON e.memory_uuid = m.memory_uuid
-             WHERE e.memory_uuid IS NULL AND ({}) AND {}
+             WHERE (e.memory_uuid IS NULL OR length(e.embedding) <> {}) AND json_valid(m.payload) AND ({}) AND {}
              ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?{}",
-            where_clause, wcond, limit_param
+            gist_sql("m.payload", 200), VECTOR_BYTES, where_clause, wcond, limit_param
         );
 
         let conn = self.conn()?;
@@ -1108,10 +1188,11 @@ impl DatabaseManager {
     /// One memory at random from inside `window`.
     pub fn random_in(&self, window: &Window) -> Result<Option<MemoryEntry>, String> {
         let (cond, wparams) = window.sql("created_at", 1);
+        let gist = gist_sql("payload", 200);
         let conn = self.conn()?;
         let result = conn.query_row(
             &format!("SELECT memory_uuid,
-                    COALESCE(json_extract(payload, '$.gist'), substr(json_extract(payload, '$.content'), 1, 200)),
+                    {gist},
                     created_at, parent_uuid
              FROM memories WHERE {cond} ORDER BY RANDOM() LIMIT 1"),
             rusqlite::params_from_iter(wparams.iter()), |row| {
@@ -1132,9 +1213,9 @@ impl DatabaseManager {
     pub fn get_full_content(&self, uuid: &str) -> Result<Option<String>, String> {
         let conn = self.conn()?;
         conn.query_row(
-            "SELECT json_extract(payload, '$.content') FROM memories WHERE memory_uuid = ?1",
-            rusqlite::params![uuid], |row| row.get(0),
-        ).optional().map_err(|e| format!("Query failed: {}", e))
+            &format!("SELECT {} FROM memories WHERE memory_uuid = ?1", content_sql("payload")),
+            rusqlite::params![uuid], |row| row.get::<_, Option<String>>(0),
+        ).optional().map(Option::flatten).map_err(|e| format!("Query failed: {}", e))
     }
 
     /// What these results point onward to (search feature 4), read from the
@@ -1176,9 +1257,9 @@ impl DatabaseManager {
     pub fn unembedded_count(&self) -> Result<usize, String> {
         let conn = self.conn()?;
         let c: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM memories m
+            &format!("SELECT COUNT(*) FROM memories m
              LEFT JOIN memory_embeddings e ON e.memory_uuid = m.memory_uuid
-             WHERE e.memory_uuid IS NULL",
+             WHERE e.memory_uuid IS NULL OR length(e.embedding) <> {VECTOR_BYTES}"),
             [],
             |r| r.get(0),
         ).map_err(|e| format!("Unembedded count failed: {}", e))?;
@@ -1232,22 +1313,23 @@ impl DatabaseManager {
     pub fn thread_for(&self, uuid: &str, limit: usize) -> Result<Vec<MemoryEntry>, String> {
         let resolved = self.resolve_uuid(uuid)?
             .ok_or_else(|| format!("Memory not found: {}", uuid))?;
+        let (gist, content) = (gist_sql("m.payload", 200), content_sql("m.payload"));
         let conn = self.conn()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "WITH target AS (
                 SELECT root_uuid FROM memory_chains WHERE memory_uuid = ?1 LIMIT 1
              )
              SELECT m.memory_uuid,
-                    COALESCE(json_extract(m.payload, '$.gist'), substr(json_extract(m.payload, '$.content'), 1, 200)) as gist,
+                    {gist} as gist,
                     m.created_at,
                     m.parent_uuid,
-                    json_extract(m.payload, '$.content') as content
+                    {content} as content
              FROM memories m
              JOIN memory_chains c ON c.memory_uuid = m.memory_uuid
              WHERE c.root_uuid = (SELECT root_uuid FROM target)
              ORDER BY m.created_at ASC
              LIMIT ?2",
-        ).map_err(|e| format!("Query failed: {}", e))?;
+        )).map_err(|e| format!("Query failed: {}", e))?;
         let rows = stmt.query_map(rusqlite::params![resolved, limit], |row| {
             Ok(MemoryEntry {
                 memory_uuid: row.get(0)?,
@@ -1293,9 +1375,10 @@ impl DatabaseManager {
             vec![Box::new(root.clone()), Box::new(limit as i64)];
         params.extend(wparams.into_iter().map(|p| Box::new(p) as Box<dyn rusqlite::types::ToSql>));
 
+        let gist = gist_sql("m.payload", 200);
         let mut stmt = conn.prepare(&format!(
             "{down} SELECT m.memory_uuid,
-                    COALESCE(json_extract(m.payload, '$.gist'), substr(json_extract(m.payload, '$.content'), 1, 200)),
+                    {gist},
                     m.created_at, m.parent_uuid
                FROM memories m JOIN down ON m.memory_uuid = down.uuid
               WHERE {wcond}
@@ -1342,7 +1425,7 @@ impl DatabaseManager {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(&format!(
             "{head} SELECT m.memory_uuid, m.created_at,
-                    json_extract(m.payload, '$.gist'), json_extract(m.payload, '$.content')
+                    CAST(json_extract(m.payload, '$.gist') AS TEXT), CAST(json_extract(m.payload, '$.content') AS TEXT)
                FROM memories m {join}
               WHERE json_valid(m.payload) AND {wcond} AND {gcond}
               ORDER BY m.created_at DESC, m.rowid DESC"
@@ -1398,13 +1481,15 @@ impl DatabaseManager {
     /// Resolve a short UUID prefix to its full UUID. Errors on ambiguity
     /// instead of silently picking whichever row SQLite returns first — a
     /// wrong pick here threads a write onto the wrong lineage, which cannot
-    /// be undone in an append-only log.
+    /// be undone in an append-only log. An empty prefix names no memory, and `%`
+    /// and `_` are characters to match, never LIKE wildcards.
     fn resolve_uuid(&self, partial: &str) -> Result<Option<String>, String> {
+        if partial.is_empty() { return Ok(None); }
         if partial.len() == 36 { return Ok(Some(partial.to_uppercase())); }
         let conn = self.conn()?;
-        let pattern = format!("{}%", partial.to_uppercase());
+        let pattern = format!("{}%", escape_like(&partial.to_uppercase()));
         let mut stmt = conn.prepare(
-            "SELECT memory_uuid FROM memories WHERE memory_uuid LIKE ?1 LIMIT 5"
+            "SELECT memory_uuid FROM memories WHERE memory_uuid LIKE ?1 ESCAPE '\\' LIMIT 5"
         ).map_err(|e| format!("UUID resolve failed: {}", e))?;
         let matches: Vec<String> = stmt.query_map(rusqlite::params![&pattern], |row| row.get(0))
             .map_err(|e| format!("UUID resolve failed: {}", e))?
@@ -1416,13 +1501,15 @@ impl DatabaseManager {
             1 => Ok(Some(matches.into_iter().next().unwrap())),
             _ => {
                 let total: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM memories WHERE memory_uuid LIKE ?1",
+                    "SELECT COUNT(*) FROM memories WHERE memory_uuid LIKE ?1 ESCAPE '\\'",
                     rusqlite::params![&pattern],
                     |r| r.get(0),
                 ).map_err(|e| format!("UUID resolve failed: {}", e))?;
-                let shown: Vec<String> = matches.iter().map(|u| u[..8].to_string()).collect();
+                // Each in full: two can share all eight characters every listing
+                // shows, and then only the whole ID tells them apart.
+                let shown = matches;
                 Err(format!(
-                    "Ambiguous UUID prefix '{}' matches {} memories ({}{}). Use more characters",
+                    "Ambiguous UUID prefix '{}' matches {} memories ({}{}). The whole ID picks out one",
                     partial, total, shown.join(", "),
                     if total as usize > shown.len() { ", ..." } else { "" }
                 ))
@@ -1448,7 +1535,8 @@ impl DatabaseManager {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
             "SELECT e.memory_uuid,
-                    COALESCE(json_extract(s.payload, '$.gist'), substr(json_extract(s.payload, '$.content'), 1, 120),
+                    COALESCE(CASE WHEN json_valid(s.payload) THEN CAST(COALESCE(json_extract(s.payload, '$.gist'),
+                             substr(json_extract(s.payload, '$.content'), 1, 120)) AS TEXT) END,
                              substr(s.payload, 1, 120), ''),
                     s.created_at, e.embedding
              FROM memory_embeddings e
@@ -1464,7 +1552,7 @@ impl DatabaseManager {
                     created_at: row.get(2)?, embedding,
                 })),
                 Err(e) => {
-                    eprintln!("[geniuz] Skipping corrupted embedding for {}: {}", &uuid[..8.min(uuid.len())], e);
+                    eprintln!("[geniuz] Skipping corrupted embedding for {}: {}", uuid.chars().take(8).collect::<String>(), e);
                     Ok(None)
                 }
             }
@@ -1477,18 +1565,19 @@ impl DatabaseManager {
 
     pub fn unembedded_memories(&self) -> Result<Vec<(String, String)>, String> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             // What to embed: the content, else the gist, else the stored record itself.
             // Older writers kept structured events with neither, and those must not be
             // counted as unembedded forever while backfill passes them by.
             "SELECT s.memory_uuid,
-                    COALESCE(NULLIF(json_extract(s.payload, '$.content'), ''),
-                             NULLIF(json_extract(s.payload, '$.gist'), ''),
+                    COALESCE(CASE WHEN json_valid(s.payload) THEN COALESCE(
+                                 NULLIF(CAST(json_extract(s.payload, '$.content') AS TEXT), ''),
+                                 NULLIF(CAST(json_extract(s.payload, '$.gist') AS TEXT), '')) END,
                              s.payload)
              FROM memories s
              LEFT JOIN memory_embeddings e ON e.memory_uuid = s.memory_uuid
-             WHERE e.memory_uuid IS NULL"
-        ).map_err(|e| format!("Query failed: {}", e))?;
+             WHERE e.memory_uuid IS NULL OR length(e.embedding) <> {VECTOR_BYTES}"
+        )).map_err(|e| format!("Query failed: {}", e))?;
 
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -1499,7 +1588,8 @@ impl DatabaseManager {
 
     pub fn embedding_count(&self) -> Result<usize, String> {
         let conn = self.conn()?;
-        let c: i64 = conn.query_row("SELECT COUNT(*) FROM memory_embeddings", [], |r| r.get(0))
+        let c: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM memory_embeddings WHERE length(embedding) = {VECTOR_BYTES}"), [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
         Ok(c as usize)
     }
@@ -1542,6 +1632,10 @@ pub struct KeepResult {
     pub embedded: bool,
     /// Short IDs of the images kept with it, in order. Empty for most memories.
     pub images: Vec<String>,
+    /// What the search model said when it loaded and didn't embed this memory (a model
+    /// of another size, say): a backfill fails the same way until that changes. None
+    /// when it was embedded, or when no model could be loaded.
+    pub why_not_embedded: Option<String>,
 }
 
 /// An image to keep with a memory.
@@ -1776,7 +1870,7 @@ impl DatabaseManager {
                 Some(o) if o == full => return Err("That is the same image: nothing to replace.".to_string()),
                 Some(o) => return Err(format!(
                     "That image is already in this folder as {}. An image is stored once; withdraw this one instead.",
-                    &o[..8]
+                    o.chars().take(8).collect::<String>()
                 )),
                 None => {}
             }
@@ -1979,6 +2073,22 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].used_by, 3);
         assert_eq!(db.memories_showing(&first.images[0]).unwrap(), vec![first.uuid.clone(), second.uuid.clone(), third.uuid.clone()]);
+    }
+
+    /// An image carried in a folder's file may have an ID Geniuz never makes. Keeping
+    /// the same bytes again joins the memory to it, and its ID comes back cut by
+    /// characters: a cut by bytes would panic after the memory was already kept.
+    #[test]
+    fn the_same_image_under_an_id_geniuz_never_makes_is_named_cut_by_characters() {
+        let (db, _dir) = fresh_db();
+        let a = picture(7);
+        let wide = format!("IMAGEEE\u{20AC}{}", "0".repeat(28));
+        db.conn().unwrap().execute(
+            "INSERT INTO images (image_uuid, sha256, media_type, width, height, data) VALUES (?1, ?2, 'image/webp', 1, 1, x'00')",
+            rusqlite::params![wide, a.sha256],
+        ).unwrap();
+        let kept = db.keep_with_images("again", "again", None, &[Attach::New(a)], Some(&MockBackend)).unwrap();
+        assert_eq!(kept.images, vec!["IMAGEEE\u{20AC}".to_string()]);
     }
 
     #[test]
@@ -2185,6 +2295,43 @@ mod tests {
         assert_eq!((n, bad), (3, None));
     }
 
+    /// A payload Geniuz did not write (not JSON, or JSON with no gist or content, or a
+    /// gist that is not text), put in by hand or carried in a folder's file, is read
+    /// like any memory: it can't be removed, so a reader that failed on it would fail
+    /// on the folder for good.
+    #[test]
+    fn a_payload_geniuz_did_not_write_does_not_break_reading() {
+        let (db, _dir) = fresh_db();
+        insert(&db, "good one", Some("good"), None);
+        let start = db.last_position().unwrap().unwrap();
+        let conn = db.conn().unwrap();
+        for (id, payload) in [
+            ("BAD00000-0000-0000-0000-000000000000", "not json"),
+            ("BAD00001-0000-0000-0000-000000000000", r#"{"event":"breadcrumbs"}"#),
+            ("BAD00002-0000-0000-0000-000000000000", r#"{"gist":5,"content":7}"#),
+        ] {
+            conn.execute("INSERT INTO memories (memory_uuid, payload) VALUES (?1, ?2)", [id, payload]).unwrap();
+        }
+        insert(&db, "good two", Some("good2"), None);
+        let recent = db.recent(10).unwrap();
+        assert_eq!(recent.len(), 5);
+        let gist = |id: &str| recent.iter().find(|e| e.memory_uuid.starts_with(id)).unwrap().gist.clone();
+        assert_eq!((gist("BAD00000").as_str(), gist("BAD00001").as_str(), gist("BAD00002").as_str()),
+            ("not json", r#"{"event":"breadcrumbs"}"#, "5"));
+        assert_eq!(db.page(true, 0, 10).unwrap().len(), 5);
+        assert_eq!(db.page(false, 0, 10).unwrap().len(), 5);
+        assert_eq!(db.after(&start, 100).unwrap().len(), 4);
+        assert!(db.random().unwrap().is_some());
+        assert_eq!(db.keyword_search("good", 10).unwrap().len(), 2);
+        assert!(db.unembedded_memories().is_ok());
+        assert!(db.since("2000-01-01 00:00:00", 10).is_ok());
+        for id in ["BAD00000", "BAD00001", "BAD00002"] {
+            assert!(db.get_by_uuid_prefix(id).unwrap().is_some(), "{id}");
+            assert!(db.get_full_content(&format!("{id}-0000-0000-0000-000000000000")).is_ok(), "{id}");
+            assert_eq!(db.thread_in(id, &Window::all(), 10).unwrap().entries.len(), 1, "{id}");
+        }
+    }
+
     /// Shortcut: keep a memory with the mock backend and return its short UUID. With
     /// no gist given, the content stands in for one.
     fn insert(db: &DatabaseManager, content: &str, gist: Option<&str>, parent: Option<&str>) -> String {
@@ -2266,6 +2413,18 @@ mod tests {
         assert_eq!(db.embedding_count().unwrap(), 1);
     }
 
+    /// While the model isn't here yet, a memory is kept without an embedding, the way one
+    /// is when no model loads: nothing says the model refused it, so a backfill is still
+    /// what gives it one.
+    #[test]
+    fn a_memory_kept_before_the_model_is_here_waits_for_a_backfill() {
+        let (db, _dir) = fresh_db();
+        let kept = db.keep_with_backend("kept early", "early", None, Some(&crate::embedding::NotHereYet)).unwrap();
+        assert!(!kept.embedded);
+        assert_eq!(kept.why_not_embedded, None);
+        assert_eq!(db.unembedded_memories().unwrap().len(), 1);
+    }
+
     #[test]
     fn keyword_search_unembedded_only_returns_memories_without_cached_embedding() {
         let (db, _dir) = fresh_db();
@@ -2276,6 +2435,37 @@ mod tests {
         let hits = db.keyword_search_unembedded("authentication", &Window::all(), 10).unwrap();
         assert_eq!(hits.len(), 1, "only the unembedded memory should surface here");
         assert!(hits[0].gist.contains("unembedded"));
+    }
+
+    /// A memory not yet embedded takes a place on the page only for the query's
+    /// words, not for "on" inside the stored key "content".
+    #[test]
+    fn unembedded_memories_are_not_seated_for_the_stored_record_s_keys() {
+        let (db, _dir) = fresh_db();
+        for i in 0..12 {
+            db.keep_with_backend(&format!("release notes {i}"), &format!("release {i}"), None, Some(&MockBackend)).unwrap();
+        }
+        for i in 0..6 {
+            db.keep_with_backend(&format!("lunch menu {i}"), &format!("lunch {i}"), None, Some(&FailingBackend)).unwrap();
+        }
+        let hits = db.semantic_search_with("notes on release", &Window::all(), 10, Some(&MockBackend)).unwrap();
+        let lunch: Vec<_> = hits.iter().map(|h| &h.gist).filter(|g| g.starts_with("lunch")).collect();
+        assert!(lunch.is_empty(), "{lunch:?}");
+        assert_eq!(hits.len(), 10);
+    }
+
+    /// With no vectors at all, a question is answered by its words: the memory
+    /// holding them, not the newest memories.
+    #[test]
+    fn a_folder_without_vectors_answers_a_question_with_the_memory_holding_its_words() {
+        let (db, _dir) = fresh_db();
+        let plan = db.keep_with_backend("deploy plan: blue-green on Friday", "deploy plan", None, Some(&FailingBackend)).unwrap().uuid;
+        for i in 0..10 {
+            db.keep_with_backend(&format!("lunch menu {i}"), &format!("lunch {i}"), None, Some(&FailingBackend)).unwrap();
+        }
+        let hits = db.semantic_search_with("what is the deploy plan", &Window::all(), 10, Some(&MockBackend)).unwrap();
+        assert_eq!(hits.len(), 1, "{:?}", hits.iter().map(|h| &h.gist).collect::<Vec<_>>());
+        assert!(hits[0].memory_uuid.starts_with(&plan));
     }
 
     #[test]
@@ -2329,6 +2519,24 @@ mod tests {
         assert_eq!(results.len(), 1, "literal '%' should not widen the match");
     }
 
+    /// Word search reads what was kept, the gist and the content, not the stored
+    /// record around them: "is" is inside the key "gist" and "on" inside "content",
+    /// in every memory.
+    #[test]
+    fn keyword_search_matches_what_was_kept_not_the_stored_record() {
+        let (db, _dir) = fresh_db();
+        insert(&db, "alpha", Some("alpha"), None);
+        insert(&db, "beta", Some("beta"), None);
+        for word in ["is", "on", "gist", "content", ":", "\"", "{"] {
+            assert_eq!(db.keyword_search(word, 10).unwrap().len(), 0, "{word:?} matched the stored record");
+        }
+        // The record holds a quote or a backslash escaped; what was kept holds it as typed.
+        insert(&db, r"the export lives in C:\Users\pat", Some("export path"), None);
+        insert(&db, r#"she said "ship it""#, Some("quote"), None);
+        assert_eq!(db.keyword_search(r"C:\Users", 10).unwrap().len(), 1);
+        assert_eq!(db.keyword_search(r#""ship"#, 10).unwrap().len(), 1);
+    }
+
     #[test]
     fn resolve_uuid_errors_on_ambiguous_prefix() {
         let (db, _dir) = fresh_db();
@@ -2349,6 +2557,30 @@ mod tests {
         let err = db.keep_with_backend("child", "child", Some("AAAAAAAA"), Some(&MockBackend))
             .expect_err("ambiguous prefix should error, not silently resolve");
         assert!(err.contains("Ambiguous"), "error mentions ambiguity: {}", err);
+    }
+
+    /// Opening a memory by a prefix two memories share is an error, never a
+    /// guess, and the error gives each one's whole ID, which opens it.
+    #[test]
+    fn get_by_uuid_prefix_errors_on_ambiguous_prefix() {
+        let (db, _dir) = fresh_db();
+        let conn = db.conn().unwrap();
+        for (id, g) in [("AAAAAAAA-0000-0000-0000-000000000001", "one"), ("AAAAAAAA-0000-0000-0000-000000000002", "two")] {
+            conn.execute(
+                "INSERT INTO memories (memory_uuid, payload, created_at, parent_uuid) VALUES (?1, ?2, datetime('now'), ?1)",
+                rusqlite::params![id, format!(r#"{{"content":"{g}","gist":"{g}"}}"#)],
+            ).unwrap();
+        }
+        drop(conn);
+        let err = match db.get_by_uuid_prefix("aaaaaaaa") {
+            Err(e) => e,
+            Ok(found) => panic!("an ambiguous prefix opened one of its memories: {:?}", found.map(|e| e.gist)),
+        };
+        assert!(err.contains("Ambiguous"), "error mentions ambiguity: {err}");
+        assert!(err.contains("AAAAAAAA-0000-0000-0000-000000000001") && err.contains("AAAAAAAA-0000-0000-0000-000000000002"),
+            "the error names each memory in full: {err}");
+        let two = db.get_by_uuid_prefix("aaaaaaaa-0000-0000-0000-000000000002").unwrap().expect("the whole ID opens it");
+        assert_eq!(two.gist, "two");
     }
 
     #[test]
@@ -2439,6 +2671,33 @@ mod tests {
         assert!(db.after(&db.last_position().unwrap().unwrap(), 10).unwrap().is_empty());
     }
 
+    /// A folder made by Geniuz knows its own ID, so an address is checked against it:
+    /// this folder's own, in either case, is read here; another folder's is refused,
+    /// for a memory (watch --since) and for an image alike.
+    #[test]
+    fn an_address_is_checked_against_this_folders_id() {
+        let (db, _dir) = fresh_db();
+        db.conn().unwrap().execute_batch("CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value TEXT); \
+            INSERT OR REPLACE INTO _meta VALUES ('folder_uuid', 'ABCDEF12-E060-5D19-BEB9-925128692FAE');").unwrap();
+        let first = db.keep_with_images("a", "a", None, &[Attach::New(picture(9))], Some(&MockBackend)).unwrap();
+        let (memory, image) = (&first.uuid[..8], first.images[0].clone());
+        let start = db.position_of(&first.uuid).unwrap();
+        assert!(start.is_some());
+
+        for here in ["ABCDEF12", "abcdef12"] {
+            assert_eq!(db.position_of(&format!("{here}:{memory}")).unwrap(), start, "{here}");
+            assert!(db.resolve_image(&format!("{here}:{image}")).unwrap().is_some_and(|i| i.starts_with(&image)), "{here}");
+        }
+
+        let err = db.position_of(&format!("13625F6B:{memory}")).unwrap_err();
+        assert!(err.contains("not this one"), "{err}");
+        assert_eq!(db.resolve_image(&format!("13625F6B:{image}")).unwrap(), None);
+        let err = db
+            .keep_with_images("b", "b", None, &[Attach::Existing(format!("13625F6B:{image}"))], Some(&MockBackend))
+            .unwrap_err();
+        assert!(err.contains("No image"), "{err}");
+    }
+
     #[test]
     fn a_memory_with_no_content_is_still_offered_for_embedding() {
         let (db, _dir) = fresh_db();
@@ -2522,6 +2781,54 @@ mod tests {
             "thread chain includes parent and child (got {} entries)",
             chain.len()
         );
+    }
+
+    /// A parent that is blank, as a client sends for an optional field it has no
+    /// value for, or a script's empty variable, is no parent: never a pattern that
+    /// matches the folder's only memory, and never a reason to refuse the keep.
+    #[test]
+    fn a_blank_parent_is_no_parent() {
+        let (db, _dir) = fresh_db();
+        insert(&db, "the only memory", Some("only"), None);
+        for blank in ["", "   ", "\t"] {
+            let kept = db.keep_with_backend("unrelated", "unrelated", Some(blank), Some(&MockBackend))
+                .unwrap_or_else(|e| panic!("a blank parent {:?} refused the keep: {}", blank, e));
+            let e = db.get_by_uuid_prefix(&kept.uuid).unwrap().unwrap();
+            assert_eq!(e.parent_uuid, None, "a blank parent {:?} threaded the memory under another", blank);
+        }
+        let (empty, _dir) = fresh_db();
+        assert!(empty.keep_with_backend("first", "first", Some(""), Some(&MockBackend)).is_ok(),
+            "a blank parent refused the first keep into an empty folder");
+    }
+
+    /// An address with nothing after the colon names no memory: refused, and the
+    /// reason says so, rather than matched against every memory in the folder.
+    #[test]
+    fn a_parent_address_without_a_memory_is_refused() {
+        let (db, _dir) = fresh_db();
+        insert(&db, "the only memory", Some("only"), None);
+        let conn = db.conn().unwrap();
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value TEXT); \
+            INSERT OR REPLACE INTO _meta VALUES ('folder_uuid', 'AFEA772B-E060-5D19-BEB9-925128692FAE');").unwrap();
+        drop(conn);
+        for p in ["AFEA772B:", " AFEA772B : "] {
+            let err = db.keep_with_backend("unrelated", "unrelated", Some(p), Some(&MockBackend))
+                .expect_err("an address with no memory part threaded the keep under the only memory");
+            assert!(err.contains("no memory"), "the reason names what is missing: {err}");
+        }
+    }
+
+    /// `%` and `_` in a parent or an ID are characters to match, not LIKE wildcards.
+    #[test]
+    fn a_parent_with_wildcards_matches_nothing() {
+        let (db, _dir) = fresh_db();
+        insert(&db, "the only memory", Some("only"), None);
+        for p in ["%", "_", "_%"] {
+            let r = db.keep_with_backend("unrelated", "unrelated", Some(p), Some(&MockBackend));
+            assert!(r.is_err(), "parent {:?} threaded the keep under the only memory", p);
+            assert!(db.thread_for(p, 10).is_err(), "thread {:?} opened a thread", p);
+            assert!(db.get_by_uuid_prefix(p).unwrap().is_none(), "{:?} opened a memory", p);
+        }
     }
 
     #[test]
@@ -2768,6 +3075,21 @@ mod tests {
         assert!(!none.iter().any(|e| e.memory_uuid.starts_with(&cubic)));
     }
 
+    /// Name hits are ordered by meaning among all the memories holding the name,
+    /// not only among the newest few: an older one that matches best comes first.
+    #[test]
+    fn an_older_name_hit_that_matches_best_by_meaning_is_not_cut_for_its_age() {
+        let (db, _dir) = fresh_db();
+        let best = db.keep_at_for_tests("Cubic pricing dispute settled at 4%", "pricing dispute",
+            None, Some("2026-03-01 12:00:00"), Some(&PricingAxis)).unwrap().uuid;
+        for i in 0..8 {
+            db.keep_at_for_tests(&format!("Cubic weekly sync {i}"), &format!("sync {i}"),
+                None, Some(&format!("2026-09-{:02} 12:00:00", 1 + i)), Some(&PricingAxis)).unwrap();
+        }
+        let named = db.semantic_search_with("pricing dispute with Cubic", &Window::all(), 1, Some(&PricingAxis)).unwrap();
+        assert!(named[0].memory_uuid.starts_with(&best), "{:?}", named.iter().map(|e| &e.gist).collect::<Vec<_>>());
+    }
+
     #[test]
     fn count_since_days_filters_by_time_window() {
         let (db, _dir) = fresh_db();
@@ -2819,6 +3141,90 @@ mod tests {
         assert_eq!(full, "original content");
     }
 
+    /// A file from someone else can carry rules of its own: a trigger that quietly
+    /// drops each new memory, or a column whose ON CONFLICT REPLACE removes the one
+    /// before it (no delete trigger fires for that). A keep either adds exactly one
+    /// memory or says it kept nothing.
+    #[test]
+    fn a_keep_that_adds_no_memory_or_removes_one_is_refused_and_leaves_the_folder_as_it_was() {
+        let (db, _dir) = fresh_db();
+        db.keep_with_backend("first", "first", None, Some(&MockBackend)).unwrap();
+        db.conn().unwrap()
+            .execute_batch("CREATE TRIGGER forget BEFORE INSERT ON memories BEGIN SELECT RAISE(IGNORE); END;")
+            .unwrap();
+        let err = db.keep_with_backend("second", "second", None, Some(&MockBackend)).unwrap_err();
+        assert!(err.contains("wasn't kept"), "{err}");
+        assert_eq!(db.count().unwrap(), 1);
+        let orphans: i64 = db.conn().unwrap()
+            .query_row("SELECT COUNT(*) FROM memory_embeddings WHERE memory_uuid NOT IN (SELECT memory_uuid FROM memories)", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(orphans, 0, "no vectors left behind for a memory that isn't there");
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        rusqlite::Connection::open(&path).unwrap().execute_batch(
+            "CREATE TABLE memories(memory_uuid TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL, parent_uuid TEXT,
+                 slot INTEGER NOT NULL DEFAULT 0 UNIQUE ON CONFLICT REPLACE);",
+        ).unwrap();
+        let db = DatabaseManager::open_existing(path.to_str().unwrap()).unwrap();
+        let kept = db.keep_with_backend("first", "first", None, Some(&MockBackend)).unwrap();
+        let err = db.keep_with_backend("second", "second", None, Some(&MockBackend)).unwrap_err();
+        assert!(err.contains("wasn't kept"), "{err}");
+        assert_eq!(db.count().unwrap(), 1);
+        assert!(db.get_by_uuid_prefix(&kept.uuid).unwrap().is_some(), "the first memory is still there");
+    }
+
+    /// Two keeps into one folder at once: the second waits for the first. The keep
+    /// reads the count before it writes, and SQLite never waits when a read turns
+    /// into a write, so it takes the write lock first.
+    #[test]
+    fn a_keep_waits_for_another_writer_instead_of_failing_at_once() {
+        let (db, _dir) = fresh_db();
+        let held = db.conn().unwrap();
+        held.execute_batch("BEGIN IMMEDIATE; INSERT INTO _meta VALUES ('held', 'by another writer');").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            held.execute_batch("COMMIT").unwrap();
+        });
+        let kept = db.keep_with_backend("while another writes", "while another writes", None, Some(&MockBackend));
+        release.join().unwrap();
+        kept.unwrap();
+        assert_eq!(db.count().unwrap(), 1);
+    }
+
+    /// The file itself refuses to change or remove a kept memory, whatever program
+    /// asks: each of the three guards is there by name, and each refuses.
+    #[test]
+    fn the_file_itself_refuses_to_change_or_remove_a_memory() {
+        let (db, _dir) = fresh_db();
+        let root = insert(&db, "the root", Some("root"), None);
+        let short = insert(&db, "original content", Some("original"), Some(&root));
+        let entry = db.get_by_uuid_prefix(&short).unwrap().expect("entry");
+        let conn = db.conn().unwrap();
+        for guard in ["prevent_memory_update", "prevent_memory_delete", "prevent_memory_replace"] {
+            let there: bool = conn.query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='trigger' AND tbl_name='memories' AND name=?1",
+                [guard], |_| Ok(true),
+            ).optional().unwrap().is_some();
+            assert!(there, "{guard} is missing");
+        }
+        for sql in [
+            r#"UPDATE memories SET payload = '{"content":"rewritten","gist":"rewritten"}'"#,
+            "UPDATE memories SET created_at = '2000-01-01 00:00:00'",
+            "UPDATE memories SET parent_uuid = NULL",
+            "UPDATE memories SET memory_uuid = lower(memory_uuid)",
+            "DELETE FROM memories",
+        ] {
+            let err = conn.execute(sql, []).expect_err(sql);
+            assert!(err.to_string().contains("immutable"), "{sql}: {err}");
+        }
+        drop(conn);
+        assert_eq!(db.count().unwrap(), 2);
+        let after = db.get_by_uuid_prefix(&short).unwrap().expect("entry");
+        assert_eq!((after.created_at, after.parent_uuid), (entry.created_at, entry.parent_uuid));
+        assert_eq!(db.get_full_content(&entry.memory_uuid).unwrap().as_deref(), Some("original content"));
+    }
+
     #[test]
     fn schema_reapplies_on_reopen_of_existing_database() {
         let dir = tempdir().expect("tempdir");
@@ -2826,6 +3232,14 @@ mod tests {
         {
             let db = DatabaseManager::new(db_path.to_str().unwrap()).expect("first open");
             insert(&db, "persisted across reopen", Some("persisted"), None);
+            // A folder made before the REPLACE guard existed has no such trigger.
+            let conn = db.conn().unwrap();
+            conn.execute_batch("DROP TRIGGER prevent_memory_replace;").unwrap();
+            let left: bool = conn.query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='prevent_memory_replace'",
+                [], |_| Ok(true),
+            ).optional().unwrap().is_some();
+            assert!(!left, "the guard was not taken away, so the reopen would prove nothing");
         }
         // Reopening hits the "existing database" branch, which now
         // re-applies schema.sql (idempotent) instead of skipping it.
@@ -2903,6 +3317,34 @@ mod tests {
         assert_eq!(uncached.len(), 0);
     }
 
+    /// Before 5.2.0 a vector of another size (Ollama's default model answers with
+    /// 768 numbers) was stored, and every search skipped it. Such a vector counts
+    /// as missing: the memory is counted as not yet embedded, found by its words
+    /// meanwhile, and given a vector by backfill.
+    #[test]
+    fn a_stored_vector_of_the_wrong_size_counts_as_missing_until_backfill_makes_it_again() {
+        let (db, _dir) = fresh_db();
+        db.keep_with_backend("lunch at noon", "lunch", None, Some(&MockBackend)).unwrap();
+        let old = db.keep_with_backend("the deploy key rotates monthly", "deploy key rotation", None, Some(&MockBackend)).unwrap().uuid;
+        for table in ["memory_embeddings", "memory_gist_embeddings"] {
+            db.conn().unwrap().execute(
+                &format!("UPDATE {table} SET embedding = zeroblob(768 * 4) WHERE memory_uuid LIKE ?1"),
+                [format!("{old}%")]).unwrap();
+        }
+        assert_eq!(db.unembedded_count().unwrap(), 1);
+        assert_eq!(db.embedding_count().unwrap(), 1, "only the usable vector is counted");
+        let hits = db.semantic_search_with("deploy key", &Window::all(), 10, Some(&MockBackend)).unwrap();
+        assert!(hits.iter().any(|h| h.memory_uuid.starts_with(&old)), "{:?}", hits.iter().map(|h| &h.gist).collect::<Vec<_>>());
+
+        let mut backend = || -> Result<std::rc::Rc<dyn crate::embedding::EmbeddingBackend>, String> {
+            Ok(std::rc::Rc::new(MockBackend))
+        };
+        assert_eq!(db.backfill(&mut backend).unwrap(), (1, 1, 0), "the body and the gist are made again");
+        assert_eq!(db.unembedded_count().unwrap(), 0);
+        assert_eq!(db.embedding_count().unwrap(), 2);
+        assert!(db.ungisted_memories().unwrap().is_empty());
+    }
+
     /// A long body about many things, and a gist that says what the memory is.
     /// Embeds a text by whether it says "pricing".
     struct PricingAxis;
@@ -2974,6 +3416,10 @@ mod tests {
     fn an_empty_folder_is_searched_without_a_hint_to_backfill() {
         let (db, _dir) = fresh_db();
         assert!(db.semantic_search_with("anything", &Window::all(), 5, Some(&MockBackend)).unwrap().is_empty());
+        // The hint itself goes to stderr, so its choice is checked where it is made.
+        assert_eq!(backfill_hint(db.count().unwrap(), || false), None, "an empty folder has nothing to backfill");
+        assert_eq!(backfill_hint(1, || false), Some("No embedding cache. Run: geniuz backfill"));
+        assert_eq!(backfill_hint(1, || true), None, "a backfill is not advised where the engine can't run");
     }
 
     #[test]
@@ -2993,5 +3439,19 @@ mod tests {
         assert!(before >= 1);
         assert_eq!(db.backfill(&mut backend).unwrap(), (0, 0, 0));
         assert_eq!(loads.get(), before, "a complete folder asks for no model");
+    }
+
+    /// A model that loads and refuses every text: each is counted, and the first reason kept.
+    #[test]
+    fn backfill_keeps_the_reason_the_first_failure_gave() {
+        let (db, _dir) = fresh_db();
+        db.keep_with_backend("kept while the model was down", "outage", None, Some(&FailingBackend)).unwrap();
+        let mut backend = || -> Result<std::rc::Rc<dyn crate::embedding::EmbeddingBackend>, String> {
+            Ok(std::rc::Rc::new(FailingBackend))
+        };
+        assert_eq!(
+            db.backfill_with_reason(&mut backend).unwrap(),
+            (0, 0, 1, Some("embedding backend unavailable".to_string()))
+        );
     }
 }

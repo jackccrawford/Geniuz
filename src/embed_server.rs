@@ -20,7 +20,9 @@ const EMBEDDING_BYTES: usize = 384 * 4;
 const CALLER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Fill `buf` from the caller, giving up when `deadline` passes.
-fn read_by(stream: &mut interprocess::local_socket::Stream, buf: &mut [u8], deadline: Instant) -> bool {
+fn read_by(stream: &interprocess::local_socket::Stream, buf: &mut [u8], deadline: Instant) -> bool {
+    // Reading works through a borrowed connection.
+    let mut stream = stream;
     let mut filled = 0;
     while filled < buf.len() {
         if Instant::now() >= deadline {
@@ -36,10 +38,69 @@ fn read_by(stream: &mut interprocess::local_socket::Stream, buf: &mut [u8], dead
     true
 }
 
+/// What a caller sent.
+enum Asked {
+    /// Nothing that can be answered: it stalled, hung up, or sent what is not text.
+    Nothing,
+    /// A length no note has. Answered with zeros, as before.
+    Unanswerable,
+    Text(String),
+}
+
+/// Read one request: a length, then that many bytes of text.
+fn request(stream: &interprocess::local_socket::Stream, deadline: Instant) -> Asked {
+    let mut len_buf = [0u8; 4];
+    if !read_by(stream, &mut len_buf, deadline) {
+        return Asked::Nothing;
+    }
+    let text_len = u32::from_le_bytes(len_buf) as usize;
+    if text_len == 0 || text_len > 1_000_000 {
+        return Asked::Unanswerable;
+    }
+    let mut text_buf = vec![0u8; text_len];
+    if !read_by(stream, &mut text_buf, deadline) {
+        return Asked::Nothing;
+    }
+    String::from_utf8(text_buf).map(Asked::Text).unwrap_or(Asked::Nothing)
+}
+
+/// What the helper says of itself. Geniuz's programs start it with no arguments.
+const HELP: &str = "\
+geniuz-embed keeps Geniuz's search model loaded, so that each keep and each search
+doesn't have to load it again.
+
+Geniuz's own programs start it when they want it, and reach it over a socket (a named
+pipe on Windows) that only your own programs can use. It takes no arguments, and ends
+by itself after five minutes with nothing to do.
+
+Environment:
+  GENIUZ_EMBED_IDLE   seconds with nothing to do before it ends (default 300)
+  GENIUZ_HOME         the data directory, as for geniuz";
+
 fn main() {
     geniuz::private::by_default();
     // In the throwaway copy that checks the search engine, this runs the check and exits.
     geniuz::engine::answer_check_if_asked();
+    // It takes no arguments. Asked for help or its version it answers and ends; given
+    // anything else it says so. It used to start serving whatever it was given, so
+    // `geniuz-embed --help` held the terminal until it was stopped.
+    if let Some(arg) = std::env::args().nth(1) {
+        match arg.as_str() {
+            "-h" | "--help" => println!("{}", HELP),
+            "-V" | "--version" => println!("geniuz-embed {}", env!("CARGO_PKG_VERSION")),
+            other => {
+                eprintln!("geniuz-embed takes no arguments (it was given {:?}). `geniuz-embed --help` says what it is.", other);
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+    // As in the command-line program: the models and the socket live in the data
+    // directory, which a GENIUZ_HOME that is not a full path would put anywhere.
+    if let Some(why) = geniuz::data_dir_refused() {
+        eprintln!("[geniuz-embed] {}", why);
+        std::process::exit(1);
+    }
     let idle_secs = std::env::var("GENIUZ_EMBED_IDLE")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -91,7 +152,7 @@ fn main() {
 
     loop {
         match listener.accept() {
-            Ok(mut stream) => {
+            Ok(stream) => {
                 // Only this user's own programs are served; anyone else is dropped unread.
                 if !embed_socket::may_serve(&stream) {
                     continue;
@@ -104,45 +165,43 @@ fn main() {
                     && stream.set_recv_timeout(Some(CALLER_TIMEOUT)).is_ok()
                     && stream.set_send_timeout(Some(CALLER_TIMEOUT)).is_ok();
                 // On Mac and Linux a caller that can't be given a limit is not served: it
-                // could hold the helper. (Windows pipes may not take these limits; there the
-                // pipe admits only this user, who would only be delaying themselves.)
+                // could hold the helper. (A Windows pipe takes none of these; there the
+                // limit is the watch inside `within`, below.)
                 if cfg!(unix) && !limited {
                     eprintln!("[geniuz-embed] Couldn't limit a caller's time; not served.");
                     continue;
                 }
                 // The limit above is per read. This one is for the whole request, so a
-                // caller sending a byte at a time can't hold the helper either.
-                let deadline = Instant::now() + CALLER_TIMEOUT * 3;
-
-                // Read u32 LE length prefix
-                let mut len_buf = [0u8; 4];
-                if !read_by(&mut stream, &mut len_buf, deadline) { continue; }
-                let text_len = u32::from_le_bytes(len_buf) as usize;
-
-                if text_len == 0 || text_len > 1_000_000 {
-                    let _ = stream.write_all(&[0u8; EMBEDDING_BYTES]);
+                // caller sending a byte at a time can't hold the helper either. On Windows,
+                // where a pipe takes no limit of its own, it is the only one: a caller that
+                // connected and sent nothing held the helper, and with it every search of
+                // this user, for as long as it stayed (measured on Windows by a reviewer, 10 Dec 2026).
+                let whole = CALLER_TIMEOUT * 3;
+                let deadline = Instant::now() + whole;
+                let Some(asked) = embed_socket::within(&stream, whole, |stream| request(stream, deadline)) else {
+                    eprintln!("[geniuz-embed] Couldn't limit a caller's time; not served.");
                     continue;
-                }
-
-                // Read text
-                let mut text_buf = vec![0u8; text_len];
-                if !read_by(&mut stream, &mut text_buf, deadline) { continue; }
-
-                let text = match String::from_utf8(text_buf) {
-                    Ok(t) => t,
-                    Err(_) => continue,
                 };
 
                 // Embed and respond
-                match backend.embed(&text) {
-                    Ok(emb) => {
-                        let _ = stream.write_all(&embedding::embedding_to_blob(&emb));
-                        served += 1;
-                    }
-                    Err(e) => {
-                        eprintln!("[geniuz-embed] Error: {}", e);
-                        let _ = stream.write_all(&[0u8; EMBEDDING_BYTES]);
-                    }
+                let answer = match asked {
+                    Asked::Nothing => continue,
+                    Asked::Unanswerable => vec![0u8; EMBEDDING_BYTES],
+                    Asked::Text(text) => match backend.embed(&text) {
+                        Ok(emb) => {
+                            served += 1;
+                            embedding::embedding_to_blob(&emb)
+                        }
+                        Err(e) => {
+                            eprintln!("[geniuz-embed] Error: {}", e);
+                            vec![0u8; EMBEDDING_BYTES]
+                        }
+                    },
+                };
+                let sent = embed_socket::within(&stream, CALLER_TIMEOUT, |mut stream| stream.write_all(&answer));
+                if !matches!(sent, Some(Ok(()))) {
+                    // The caller is not taking its answer. Closing must not wait for it to.
+                    embed_socket::abandon(&stream);
                 }
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {

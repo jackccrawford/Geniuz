@@ -30,13 +30,42 @@ pub enum Found {
     StillOpen(String),
 }
 
+/// The umask the program started with, before `by_default` replaced it; u32::MAX until then.
+#[cfg(unix)]
+static STARTED_WITH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
 /// Files and directories this program creates from here on belong to their owner alone.
 /// Call it first in every Geniuz program.
 pub fn by_default() {
     #[cfg(unix)]
     unsafe {
-        libc::umask(0o077);
+        let before = libc::umask(0o077);
+        // Kept from the first call only: a second one would find 077.
+        let _ = STARTED_WITH.compare_exchange(u32::MAX, before as u32,
+            std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
     }
+}
+
+/// A command Geniuz runs for the person, such as `watch --exec`, makes its files as it
+/// would from the person's own shell: with the umask Geniuz started with, not the one
+/// that keeps Geniuz's own files private. On Windows there is no umask, and the command
+/// is left as it is.
+pub fn as_the_person(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let before = STARTED_WITH.load(std::sync::atomic::Ordering::SeqCst);
+        if before != u32::MAX {
+            // umask is safe to call between fork and exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    libc::umask(before as libc::mode_t);
+                    Ok(())
+                });
+            }
+        }
+    }
+    cmd
 }
 
 /// Check the data directory, and close it if it is the default one and open to others.

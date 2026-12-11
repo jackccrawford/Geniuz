@@ -41,9 +41,11 @@ impl Terms {
     pub fn matching_lines(&self, text: &str) -> Vec<String> {
         text.lines()
             .filter_map(|line| {
+                // Trimmed first, so the match is found in the text that is cut.
+                let line = line.trim();
                 let l = line.to_lowercase();
                 let at = self.lower.iter().filter_map(|term| l.find(term.as_str())).min()?;
-                Some(clip(line.trim(), &l, at))
+                Some(clip(line, at))
             })
             .collect()
     }
@@ -279,8 +281,10 @@ impl Harvest {
             return self;
         }
         let folders = crate::folders::Registry::from_env().scan().folders;
+        // A pointer more than one memory shares is refused as ambiguous when it is
+        // opened, but it does lead somewhere.
         let in_db = |db: &crate::db::DatabaseManager, id: &str| {
-            db.get_by_uuid_prefix(&id.to_lowercase()).ok().flatten().is_some()
+            !matches!(db.get_by_uuid_prefix(&id.to_lowercase()), Ok(None))
         };
         let resolves = |p: &String| match p.split_once(':') {
             Some((folder, memory)) => folders
@@ -379,14 +383,22 @@ fn pointer(word: &str) -> Option<String> {
 }
 
 /// `line` cut to [`LINE_MAX`] characters, keeping the match at byte `at` of
-/// its lowercase form in view. Lowercasing can shift byte offsets, so the cut
-/// is made by characters on the original.
-fn clip(line: &str, lower: &str, at: usize) -> String {
+/// its lowercase form in view. Lowercasing can shift byte offsets, and turn one
+/// character into two (İ), so the cut is made by characters on the original.
+fn clip(line: &str, at: usize) -> String {
     let n = line.chars().count();
     if n <= LINE_MAX {
         return line.to_string();
     }
-    let at_char = lower[..at.min(lower.len())].chars().count().min(n);
+    // The original characters whose lowercase forms come before the match.
+    let mut lower_bytes = 0;
+    let at_char = line
+        .chars()
+        .take_while(|c| {
+            lower_bytes += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+            lower_bytes <= at
+        })
+        .count();
     let start = at_char.saturating_sub(LINE_MAX / 3);
     let end = (start + LINE_MAX).min(n);
     let start = end.saturating_sub(LINE_MAX);
@@ -463,6 +475,26 @@ mod tests {
         assert!(Harvest::of(&[], "", &[]).lines().is_empty());
     }
 
+    /// A pointer two memories share leads somewhere: it is not "not found", though
+    /// opening it by those eight characters is refused as ambiguous.
+    #[test]
+    fn a_pointer_two_memories_share_is_not_reported_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::DatabaseManager::new(dir.path().join("memory.db").to_str().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(&db.db_path).unwrap();
+        for id in ["AAAAAAAA-0000-0000-0000-000000000001", "AAAAAAAA-0000-0000-0000-000000000002"] {
+            conn.execute(
+                "INSERT INTO memories (memory_uuid, payload, created_at, parent_uuid) VALUES (?1, '{\"content\":\"x\"}', datetime('now'), ?1)",
+                [id],
+            ).unwrap();
+        }
+        drop(conn);
+        let h = Harvest { names: Vec::new(), pointers: vec!["AAAAAAAA".into(), "BBBBBBBB".into()], not_found: Vec::new() }
+            .resolving(&db);
+        assert_eq!(h.pointers, ["AAAAAAAA"]);
+        assert_eq!(h.not_found, ["BBBBBBBB"]);
+    }
+
     #[test]
     fn typed_terms_keep_quoted_phrases_whole() {
         assert_eq!(split_terms("Cubic \"pull request\"  PR"), ["Cubic", "pull request", "PR"]);
@@ -501,6 +533,18 @@ mod tests {
         let got = &t.matching_lines(&line)[0];
         assert!(got.contains("needle") && got.starts_with('…') && got.ends_with('…'), "{got}");
         assert!(got.chars().count() <= LINE_MAX + 2);
+    }
+
+    /// The line shown is trimmed: its indent, and letters whose lowercase is longer
+    /// (İ), don't move the cut past the match.
+    #[test]
+    fn a_deeply_indented_long_line_keeps_its_match_in_view() {
+        let t = Terms::parse(&["needle"]).unwrap();
+        for before in [" ".repeat(100), "\t".repeat(100), format!("{} ", "İ".repeat(100))] {
+            let line = format!("{before}needle {}", "x".repeat(500));
+            let got = &t.matching_lines(&line)[0];
+            assert!(got.contains("needle"), "{got}");
+        }
     }
 
     #[test]
