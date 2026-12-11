@@ -257,6 +257,13 @@ fn execute_keep(
             let Some(item) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                 return ("Error: each image is a file path or an image ID.".to_string(), true);
             };
+            // Refused before the file system is asked anything: see the function.
+            if cfg!(windows) && begins_with_two_separators(item) {
+                return (format!(
+                    "Error: {}: an image on another computer or a device isn't read. Copy the file to this computer and give its path here.",
+                    item
+                ), true);
+            }
             if std::path::Path::new(item).is_file() {
                 let prepared = std::fs::File::open(item)
                     .map_err(|e| format!("couldn't read it: {}", e))
@@ -601,6 +608,19 @@ fn recall_by_address(reg: &Registry, args: &Value) -> Option<(String, bool)> {
     let mut rewritten = args.clone();
     rewritten["thread"] = json!(memory);
     Some(execute_recall(&db, None, &rewritten))
+}
+
+/// Whether this text begins with two path separators, of either kind. On Windows such a
+/// path names a place on another computer, or a device: `\\host\share\x.png`,
+/// `//host/share/x.png`, `\\?\…`, `\\.\…`. Asking Windows so much as whether the file
+/// exists signs in to that computer as the person, which hands it something it can use
+/// to pose as them. An image path given to the keep tool is text from whatever the AI
+/// was reading, so on Windows one of this shape is refused before the file system is
+/// asked. Elsewhere two slashes are an ordinary path and nothing is refused.
+fn begins_with_two_separators(path: &str) -> bool {
+    let mut chars = path.chars();
+    let separator = |c: Option<char>| matches!(c, Some('\\') | Some('/'));
+    separator(chars.next()) && separator(chars.next())
 }
 
 /// What an all-folders listing found: (time, address, folder name, line, full ID), newest
@@ -1231,6 +1251,23 @@ mod tests {
         assert_eq!(got["content"][1]["mimeType"], "image/webp");
         assert!(got["content"][1]["data"].as_str().unwrap().starts_with("UklGR"), "WebP, as Base64");
         assert!(got["content"][0]["text"].as_str().unwrap().contains("320 x 200"));
+
+        // A path to another computer is refused on Windows before anything is asked of
+        // it, and keeps nothing; the shapes are told apart the same way everywhere.
+        for (path, remote) in [
+            (r"\\host.invalid\share\x.png", true), ("//host.invalid/share/x.png", true), (r"\\?\C:\x.png", true),
+            (r"\/host.invalid\share/x.png", true), (r"C:\Users\me\x.png", false), ("/home/me/x.png", false),
+            (r"pictures\x.png", false), ("x.png", false), ("", false), ("/", false),
+        ] {
+            assert_eq!(begins_with_two_separators(path), remote, "{path}");
+        }
+        #[cfg(windows)]
+        {
+            let (out, is_error) = call_tool(&reg, None, "keep", &json!({
+                "folder": "My memory", "content": "x", "gist": "x", "images": [r"\\host.invalid\share\x.png"]
+            }));
+            assert!(is_error && out.contains("another computer"), "{out}");
+        }
 
         // What isn't a file or an image here keeps nothing, and says why.
         let before = reg.find("My memory").unwrap().stats().unwrap().0;
