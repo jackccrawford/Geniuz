@@ -20,7 +20,7 @@
 --      out of that directory. A file with any other name keeps its name.
 --   6. Open it with Geniuz, which adds the current views and triggers. Give the file's
 --      own path, under the name it has now:
---        GENIUZ_DB=/path/to/memory.db geniuz status
+--        GENIUZ_DB=/path/to/that-file.db geniuz status
 --      then `geniuz recall -l 3` to see the newest memories are there. The count must be
 --      the number of memories you expect: a path that names no file makes a new, empty
 --      one, and 0 then means the path is wrong, not that the memories are gone.

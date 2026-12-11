@@ -1535,6 +1535,16 @@ mod tests {
         assert!(v["mcpServers"]["Geniuz"].is_object(), "{v}");
         assert_eq!(std::fs::read_to_string(&config).unwrap(), std::fs::read_to_string(kept.join("claude_desktop_config.json")).unwrap());
 
+        // A long chain of links to a file not yet there is followed to its end.
+        let chain = tmp.path().join("chain");
+        std::fs::create_dir_all(&chain).unwrap();
+        for n in 0..20 {
+            std::os::unix::fs::symlink(format!("{}.json", n + 1), chain.join(format!("{n}.json"))).unwrap();
+        }
+        install_to_path(&chain.join("0.json"), "/Applications/Geniuz.app/geniuz", &serde_json::Map::new()).unwrap();
+        assert!(std::fs::symlink_metadata(chain.join("0.json")).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(chain.join("20.json")).unwrap().is_file(), "the file is made at the end of the chain");
+
         // A ring of links leads to no file: the config's own path is written at, and the
         // other links of the ring are left as they were.
         let ring = tmp.path().join("ring");
@@ -1572,6 +1582,10 @@ mod tests {
         let env = parse_env_args(&[format!("GENIUZ_HOME={full}"), "OTHER=x".to_string()]).unwrap();
         assert_eq!(env["GENIUZ_HOME"], full);
         assert_eq!(env["OTHER"], "x");
+        // And there it is written under its one name, so two spellings can't both be.
+        let env = parse_env_args(&[format!("geniuz_home={full}"), format!("GENIUZ_HOME={full}")]).unwrap();
+        assert_eq!(env.len(), if cfg!(windows) { 1 } else { 2 }, "{env:?}");
+        assert_eq!(env["GENIUZ_HOME"], full);
     }
 
     #[test]
@@ -2197,7 +2211,10 @@ fn parse_env_args(env_args: &[String]) -> Result<serde_json::Map<String, serde_j
                     return Err(why);
                 }
             }
-            env_map.insert(k.to_string(), serde_json::Value::String(v.to_string()));
+            // Under its one name where the case doesn't matter, so that two spellings
+            // can't both be written and leave it to chance which one Geniuz is given.
+            let key = if names_home { "GENIUZ_HOME" } else { k };
+            env_map.insert(key.to_string(), serde_json::Value::String(v.to_string()));
         } else {
             eprintln!("[geniuz mcp install] Ignoring malformed --env (expected KEY=VALUE): {}", entry);
         }
@@ -2360,14 +2377,19 @@ fn config_target(config_file: &std::path::Path) -> std::path::PathBuf {
         return real;
     }
     let mut at = config_file.to_path_buf();
-    // Links to links, but not for ever.
-    for _ in 0..16 {
-        let Ok(to) = std::fs::read_link(&at) else { return at };
+    let mut been = vec![at.clone()];
+    // Links to links, until one leads to something that isn't a link.
+    while let Ok(to) = std::fs::read_link(&at) {
         at = at.parent().map(|dir| dir.join(&to)).unwrap_or(to);
+        // Back where it has been: a ring of links, which leads to no file. The config's
+        // own path is the one to write at, not whichever link the ring was entered by.
+        // (A chain longer than the system itself would follow is treated the same.)
+        if been.contains(&at) || been.len() > 64 {
+            return config_file.to_path_buf();
+        }
+        been.push(at.clone());
     }
-    // Still a link after all those: a ring of them, which leads to no file. The
-    // config's own path is the one to write at, not whichever link the count ended on.
-    config_file.to_path_buf()
+    at
 }
 
 pub fn status() -> Result<String, String> {

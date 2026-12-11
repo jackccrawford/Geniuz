@@ -161,16 +161,27 @@ begin
   Result := Copy(Buffer, 1, Size - 1);
 end;
 
+// A folder Geniuz can use is a full path: a drive and a root (C:\...), or a share
+// (\\server\...). Geniuz refuses any other GENIUZ_HOME when it starts.
+function IsFullPath(const S: String): Boolean;
+begin
+  Result := (Length(S) >= 3) and
+    (((S[2] = ':') and ((S[3] = '\') or (S[3] = '/'))) or (Copy(S, 1, 2) = '\\'));
+end;
+
 // The folder already chosen, or '' when nothing says. Own is this person's own
 // GENIUZ_HOME as the registry holds it: an earlier install wrote it there, and it is
 // current even when the installer is started from a session older than it. Session
 // is what this installer was started with, which also carries a value set for the
-// whole computer or for one command prompt.
+// whole computer or for one command prompt. One that is not a full path is passed
+// over: offered, it would be written back as the folder, and Geniuz would not start.
 function EarlierFolder(const Own, Session: String): String;
 begin
   Result := Trim(Expanded(Trim(Own)));
-  if Result = '' then
+  if not IsFullPath(Result) then
     Result := Trim(Session);
+  if not IsFullPath(Result) then
+    Result := '';
 end;
 // <<< earlier folder
 

@@ -43,7 +43,7 @@ Table `_meta` holds the folder's own facts: its ID, name, description and when i
 geniuz folder show Work --json
 ```
 
-gives `uuid`, `id` (its first eight characters), `name`, `description`, `face`, `created`, `created_utc`, `path`, `memories`, `last_written`, `images` and `in_use`. `memories` is `null` when they could not be counted, and `images` is `null` in a file from before images or when they could not be counted; `problem` is there only then, and says why.
+gives `uuid`, `id` (its first eight characters), `name`, `description`, `face`, `created`, `created_utc`, `path`, `memories`, `last_written`, `images` and `in_use`. `memories` is `null` when they could not be counted, and `images` is `null` in a file from before images or when they could not be counted; `problem` is there only when a count could not be read, and says why.
 
 ## The guards
 
@@ -54,7 +54,7 @@ geniuz folder check Work
 geniuz folder check --all
 ```
 
-runs SQLite's own integrity check, says whether every guard is there, and exits 0 only when every folder checked is sound and none was left unchecked. It reads each file and never changes it. Finding the folders is done as every command does it, before the check: that makes the first folder if there is none, and finishes or undoes a move that was interrupted.
+runs SQLite's own integrity check, says whether every guard is there, and exits 0 only when every folder checked is sound and none was left unchecked. It reads each file and never changes it. Finding the folders is done as every command does it, before the check: that makes the first folder if there is none, and finishes or undoes a move that was interrupted where that can be settled; one that can't be yet stays as it is, and is named.
 
 ## Questions people used to ask the file
 

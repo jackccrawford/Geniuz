@@ -111,7 +111,8 @@ check "$(has "$out" "installed:  reason: apt-get install failed")" "deb, apt fai
 # 6. The download is checked against its checksum, or nothing is installed.
 CHECKED=$(piece '# The download is checked' 'echo "  Checksum verified."')
 mkdir -p "$T/dl"; printf 'the tarball' > "$T/dl/geniuz.tar.gz"
-if command -v sha256sum > /dev/null 2>&1; then SUM=$(sha256sum "$T/dl/geniuz.tar.gz" | awk '{print $1}'); else SUM=$(shasum -a 256 "$T/dl/geniuz.tar.gz" | awk '{print $1}'); fi
+# The SHA-256 of those eleven bytes, written out so that this setup needs no tool of its own.
+SUM=9444287dee246d8a40b79422081a10430102ae982462a7c7e713e729b593d2d5
 # A curl that writes $1 where -o says, or fails when $1 is "fail".
 fetches() {
   rm -rf "$T/stub"

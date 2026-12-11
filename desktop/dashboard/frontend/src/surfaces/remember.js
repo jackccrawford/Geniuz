@@ -527,9 +527,11 @@ export async function mount(container) {
   updateSubmitState();
 
   function saveDraft() {
-    // A page that is held saves the words as sent: the keep that has them may finish
-    // without this page hearing of it, and they must not then read as never kept.
-    const mark = sending || (held ? 'sent' : false);
+    // A page that is held saves the words with the mark they carry now, which the
+    // keep that has them goes on bringing up to date: still being prepared (so that
+    // a reload before they are sent leaves a draft), or sent. Once that keep is done
+    // the mark is gone, and the words are saved as sent: they must not read as never kept.
+    const mark = sending || (held ? (readDraft().sending || 'sent') : false);
     writeDraft({ gist: gistInput.value, content: contentInput.value, folder: folderSelect?.value, replyTo: reply, ...(mark ? { sending: mark } : {}) });
   }
   gistInput.addEventListener('input', saveDraft);

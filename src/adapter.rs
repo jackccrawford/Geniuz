@@ -33,7 +33,7 @@ pub fn split_sections(content: &str) -> Vec<Section> {
     for line in content.lines() {
         match (fence, fence_on(line)) {
             (None, Some((mark, run, _))) => fence = Some((mark, run)),
-            (Some((mark, run)), Some((m, n, rest))) if m == mark && n >= run && rest.trim().is_empty() => fence = None,
+            (Some((mark, run)), Some((m, n, rest))) if m == mark && n >= run && rest.chars().all(|c| matches!(c, ' ' | '\t')) => fence = None,
             _ => {}
         }
         let heading = fence.is_none() && line.starts_with("## ");
@@ -92,6 +92,10 @@ mod tests {
             assert_eq!(headers, vec![Some("A"), Some("B")], "{text:?}");
             assert!(sections[0].content.contains(inside), "{text:?}");
         }
+        // Only spaces and tabs may follow a closing fence: a no-break space is text.
+        let sections = split_sections("## A\n```\n```\u{a0}\n## inside\n```\n## B\nx");
+        let headers: Vec<_> = sections.iter().map(|s| s.header.as_deref()).collect();
+        assert_eq!(headers, vec![Some("A"), Some("B")]);
         // Backticks after the run are code in a line of text, not a fence.
         let sections = split_sections("## A\n```not a fence```\n## B\nx");
         assert_eq!(sections.len(), 2);

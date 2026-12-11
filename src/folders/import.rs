@@ -235,7 +235,9 @@ impl Registry {
         let same_short = |u: &str| u.chars().take(SHORT_ID).collect::<String>().eq_ignore_ascii_case(&short);
         let named_for_it = scan.unreadable.iter().find_map(|(p, why)| {
             let name = p.is_dir().then(|| p.file_name())??.to_string_lossy().into_owned();
-            same_short(&name).then_some((same(&name), why))
+            // A directory with any other kind of name is not a folder's own, whatever
+            // its first eight characters happen to be.
+            (is_folder_id(&name) && same_short(&name)).then_some((same(&name), why))
         });
         if let Some((its_own, why)) = named_for_it {
             let why = why.trim_end_matches('.');

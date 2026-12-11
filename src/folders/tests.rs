@@ -2468,6 +2468,30 @@ fn the_reason_a_directory_was_not_searched_does_not_repeat_its_path() {
     assert_eq!(unreadable_reason(Path::new("/a/b"), "Couldn't read /a/b: disk I/O error"), "can't be read: disk I/O error");
 }
 
+/// An added directory that can't be listed stops no import, whatever its name begins
+/// with: only a directory named as Geniuz names a folder's own can hold a folder whose
+/// ID begins as the imported one's does. (Unix only, and not as root.)
+#[cfg(unix)]
+#[test]
+fn an_added_directory_that_cannot_be_listed_stops_no_import_whatever_its_name_begins_with() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, reg) = setup();
+    let (file, folder) = exported(&tmp, "Field notes", &[M1]);
+    let root = tmp.path().join(format!("{}-drive", &folder.uuid[..SHORT_ID]));
+    reg.create("Elsewhere", "", Some(&root)).unwrap();
+    let mode = |m: u32| std::fs::set_permissions(&root, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    if std::fs::read_dir(&root).is_ok() {
+        mode(0o755);
+        return;
+    }
+    let scan = reg.scan();
+    let got = reg.import(&file, None);
+    mode(0o755);
+    assert!(scan.unreadable.iter().any(|(p, _)| canonical(p) == canonical(&root)), "{:?}", scan.unreadable);
+    assert_eq!(got.map(|g| g.folder.name), Ok("Field notes".to_string()));
+}
+
 /// SQLite takes a table's name in either case, so one made as `Memories` is the table
 /// Geniuz writes to, and a rule of its own in it is looked for the same.
 #[test]
@@ -2833,7 +2857,8 @@ fn a_pipe_where_a_folders_log_would_be_does_not_stop_a_listing_that_remembers() 
     // Whatever happened, a reader left waiting on the pipe is let go.
     let _ = std::fs::OpenOptions::new().read(true).write(true).open(&pipe);
     let names = got.expect("the listing came back");
-    assert!(names.contains(&"My memory".to_string()), "{names:?}");
+    // The folder with the pipe beside it is still listed, with the first folder.
+    assert_eq!(names, ["My memory", "Work"]);
 }
 
 /// The desktop window lists the folders every 15 seconds. Opening a folder's file

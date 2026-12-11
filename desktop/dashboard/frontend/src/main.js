@@ -257,6 +257,9 @@ window.addEventListener('focus', async () => {
     const fresh = await refreshFolderCounts();
     // Don't reload away a draft. It's bound to the folder it names, so it stays right.
     if (getState().currentSurface === 'remember') return;
+    // Nor a page that says it is busy (Settings changed and not saved, an export
+    // under way): the reload follows once it no longer is.
+    if (document.querySelector('#main-host [data-busy]')) return;
     const shown = (getState().folders?.folders || []).find((f) => f.current)?.uuid;
     const now = fresh.folders.find((f) => f.current)?.uuid;
     if (shown && now && shown !== now) location.reload();

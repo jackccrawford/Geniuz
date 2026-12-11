@@ -18,7 +18,8 @@ file and the script disagree, the script is right; fix this file.
   offers the folder already chosen, so an upgrade keeps it: this user's own
   `GENIUZ_HOME` (an earlier install wrote it), with any `%NAME%` in it read as
   Windows reads it; without one, the `GENIUZ_HOME` the installer is started
-  with, which carries a value set for the whole computer. With neither,
+  with, which carries a value set for the whole computer. One that is not a
+  full path is passed over, as Geniuz itself refuses it. With neither,
   `%USERPROFILE%\.geniuz`. The folder is created in user context. A silent
   install takes what the page offers.
 - **Registry, all `HKCU`:** the install dir is appended to the user `Path`

@@ -42,7 +42,7 @@ Then keep talking. Your AI saves what matters as you go. Tomorrow, in a new chat
 
 ```bash
 geniuz keep -f Work -c "what happened" -g "category: short summary"
-geniuz keep -f Work -c @notes.md -g "session: review"
+geniuz keep -f Work -c "@notes.md" -g "session: review"
 echo "content" | geniuz keep -f Work -c - -g "piped: from a process"
 geniuz keep -f Work -c "follow-up" -g "update" -p 98672A90
 geniuz keep -f Work -c "On 21 Mar we decided ..." -g "decision, 21 Mar: pricing"
