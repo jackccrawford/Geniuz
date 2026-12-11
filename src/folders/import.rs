@@ -513,7 +513,10 @@ fn only_our_schema(conn: &Connection) -> Result<(), String> {
 /// The triggers and views in a file that Geniuz didn't write, by name. Every Geniuz
 /// from 4.0 on wrote each of its own in the same words, and a move writes its fence the
 /// same way each time, so anything else came from somewhere else: a trigger runs inside
-/// Geniuz whenever the folder is written to.
+/// Geniuz whenever the folder is written to. The words are compared, not the line
+/// endings: a Geniuz built on Windows from a checkout with Windows line endings (5.0.x
+/// was) wrote the same guards with a carriage return before each line break, and SQLite
+/// keeps a trigger's text as it was written.
 pub(super) fn triggers_and_views_of_its_own(conn: &Connection) -> Result<Vec<String>, String> {
     let fail = |e: rusqlite::Error| format!("its triggers and views couldn't be read ({})", e);
     let ours = Connection::open_in_memory().map_err(fail)?;
@@ -521,7 +524,7 @@ pub(super) fn triggers_and_views_of_its_own(conn: &Connection) -> Result<Vec<Str
     ours.execute_batch(&fence_sql(&ours)?).map_err(fail)?;
     let objects = |c: &Connection| -> Result<Vec<(String, Option<String>)>, rusqlite::Error> {
         let mut stmt = c.prepare("SELECT name, sql FROM sqlite_master WHERE type IN ('trigger', 'view')")?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.map(|sql| sql.replace("\r\n", "\n")))))?;
         rows.collect()
     };
     let expected = objects(&ours).map_err(fail)?;
