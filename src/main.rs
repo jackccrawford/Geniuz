@@ -1269,12 +1269,14 @@ fn run(cli: Cli) -> Result<String, String> {
                     } else {
                         "\n    echo \"content\" | geniuz remember -c - -g \"...\""
                     };
+                    // In double quotes on Windows: PowerShell refuses the file form unquoted.
+                    let from_a_file = if cfg!(windows) { "-c \"@path/to/file\"" } else { "-c @path/to/file" };
                     return Err(format!(
                         "No content on stdin.\n  \
                          Use one of:\n    \
                            -c \"inline content\"\n    \
-                           -c @path/to/file{}",
-                        through_the_pipe
+                           {}{}",
+                        from_a_file, through_the_pipe
                     ));
                 }
                 let mut buf = String::new();
@@ -1963,18 +1965,21 @@ fn run(cli: Cli) -> Result<String, String> {
 
         Command::Status { json } => {
             let db = get_db()?;
-            let memories = db.count()?;
-            let embeddings = db.embedding_count()?;
             let path = resolve_db_path()?.to_string_lossy().to_string();
             // Two data directories can each hold a "My memory": this says which one is in use.
             let home = geniuz::data_dir();
             let home = std::path::absolute(&home).unwrap_or(home);
             if json {
                 let facts = db.facts()?;
-                let v = status_json(std::path::Path::new(&path), embeddings, &home, &facts,
+                // Every vector in the file, asked for only where the facts couldn't count
+                // them; with no table to count in, none is searchable.
+                let vectors = if facts.by_meaning.is_none() { db.embedding_count().unwrap_or(0) } else { 0 };
+                let v = status_json(std::path::Path::new(&path), vectors, &home, &facts,
                     geniuz::embedding::meaning_cannot_run());
                 return Ok(serde_json::to_string_pretty(&v).unwrap());
             }
+            let memories = db.count()?;
+            let embeddings = db.embedding_count()?;
 
             let mut lines = vec![
                 format!("Folder: {}", path),

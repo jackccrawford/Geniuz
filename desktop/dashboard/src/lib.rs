@@ -1761,6 +1761,8 @@ mod tests {
         let reg = Registry::new(tmp.join("home"));
         let work = reg.create("Work", "", None).unwrap();
         reg.create("Play", "", None).unwrap();
+        // Used where the index is looked at, which is on Unix (below).
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let beside = |ext: &str| std::path::PathBuf::from(format!("{}{}", work.db_path.display(), ext));
         let names = |l: &FolderList| l.folders.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
         // A file written a moment ago is read again each time, by design: a minute passes.

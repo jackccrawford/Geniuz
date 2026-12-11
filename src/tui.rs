@@ -794,7 +794,8 @@ fn render_status(f: &mut Frame, app: &App, area: Rect) {
     // The status is where a failed command says why and a keep gives its address, and
     // the row is cut at the screen's edge. So a long name, or a file's whole path,
     // gives way to it: the label has what the status leaves, and never less than half
-    // the row, which a name of ordinary length fits in whatever the status says.
+    // of what the row has for the two of them, which a name of ordinary length fits in
+    // whatever the status says.
     let status = drawn(&app.status);
     let room = (area.width as usize).saturating_sub(" geniuz ".len() + 1 + 2);
     let most = room.saturating_sub(Line::raw(status.as_str()).width()).max(room / 2);

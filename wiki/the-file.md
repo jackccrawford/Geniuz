@@ -29,7 +29,7 @@ A time given to `--since` or `--until` without a zone is read as local time. `cr
 Tables `memory_embeddings` and `memory_gist_embeddings` hold one vector for a memory's words and one for its gist. Table `embedding_meta` holds notes about them.
 
 - An opened memory's `--json` says whether it has each: `embedded.words` and `embedded.gist`.
-- `geniuz status --json` counts them for the folder, under `index`: `by_meaning`, `not_yet` and `gists`. A count is `null` when its table is not in the file: `status` adds a missing table as it opens a folder, so that is an older file it cannot write to.
+- `geniuz status --json` counts them for the folder, under `index`: `by_meaning`, `not_yet` and `gists`. One that could not be counted, because its table is not in the file, is `null`, never 0.
 
 ## Images
 

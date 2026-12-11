@@ -183,10 +183,16 @@ fn list_text(reg: &Registry, scan: &Scan, using: &Option<PathBuf>) -> String {
 
 /// The lines of a list as they are printed. A list names paths and gives reasons, and a
 /// path is whatever a directory or a file was called: every line is shown as a folder's
-/// name is, with a placeholder where a terminal would act on a character. A reason that
-/// runs over several lines keeps them.
+/// name is, with a placeholder where a terminal would act on a character, and where a
+/// line separator in a path would start a line that reads as another entry. A reason
+/// that runs over several lines keeps them.
 fn as_listed(lines: &[String]) -> String {
-    lines.iter().flat_map(|l| l.split('\n')).map(crate::on_screen).collect::<Vec<_>>().join("\n")
+    lines
+        .iter()
+        .flat_map(|l| l.split('\n'))
+        .map(|l| crate::on_screen(l).replace(['\u{2028}', '\u{2029}'], "\u{FFFD}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The data directory as a whole path, for telling two of them apart.
@@ -883,7 +889,7 @@ mod export_tests {
         let home = dir.path().join("ho\u{1b}]0;title\u{7}me");
         std::fs::create_dir_all(&home).unwrap();
         let reg = Registry::new(&home);
-        let odd = dir.path().join("dri\u{1b}[2Jve");
+        let odd = dir.path().join("dri\u{1b}[2Jve\u{2028}? Not listed: made up");
         let scan = Scan {
             unavailable: vec![odd.clone()],
             unreadable: vec![(odd.join("x"), format!("Couldn't look in {}: denied", odd.join("x").display()))],
@@ -892,7 +898,8 @@ mod export_tests {
         };
         let text = list_text(&reg, &scan, &None);
         assert!(!text.contains('\u{1b}') && !text.contains('\u{7}'), "{text:?}");
-        assert!(text.contains("dri\u{FFFD}[2Jve") && text.contains("ho\u{FFFD}]0;title\u{FFFD}me (from GENIUZ_HOME)"), "{text:?}");
+        assert!(text.contains("dri\u{FFFD}[2Jve\u{FFFD}? Not listed: made up") && text.contains("ho\u{FFFD}]0;title\u{FFFD}me (from GENIUZ_HOME)"), "{text:?}");
+        assert!(!text.contains('\u{2028}'), "{text:?}");
         assert_eq!(text.lines().count(), 4, "one line each, as before: {text:?}");
     }
 }

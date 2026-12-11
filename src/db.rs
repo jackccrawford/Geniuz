@@ -85,11 +85,11 @@ fn words_of(text: &str) -> Vec<String> {
 /// The names Geniuz has written into a store's `product` field over time.
 pub const OWN_PRODUCTS: [&str; 3] = ["geniuz", "clawmark", "relay-for-claw"];
 
-/// Where a file from before Geniuz 4.0 can be brought forward.
 /// How the error begins when more than one memory shares the prefix asked for: the one
 /// failure to look a memory up that still says the prefix leads somewhere.
 pub const AMBIGUOUS_PREFIX: &str = "Ambiguous UUID prefix";
 
+/// Where a file from before Geniuz 4.0 can be brought forward.
 pub const MIGRATION_SCRIPT: &str = "schema/migrate-before-4.0.sql";
 
 /// The schema this version creates. Every statement is `IF NOT EXISTS` or `INSERT OR
@@ -1716,7 +1716,8 @@ pub struct Facts {
 /// Whether the file has this table. Older files lack the newer ones, and a read must
 /// not create them.
 fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
-    conn.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", [name], |_| Ok(()))
+    // In either case, as SQLite itself takes a table's name.
+    conn.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 COLLATE NOCASE", [name], |_| Ok(()))
         .optional()
         .map(|found| found.is_some())
 }

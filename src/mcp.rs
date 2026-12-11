@@ -260,7 +260,7 @@ fn execute_keep(
             // Refused before the file system is asked anything: see the function.
             if cfg!(windows) && begins_with_two_separators(item) {
                 return (format!(
-                    "Error: {}: a path that begins with two slashes isn't read: it names a share on another computer, or a device. \
+                    "Error: {}: a path that begins with two slashes or backslashes isn't read: it names a share on another computer, or a device. \
                      An image on this computer is read from its path beginning with the drive letter.",
                     item
                 ), true);
@@ -1267,7 +1267,7 @@ mod tests {
             let (out, is_error) = call_tool(&reg, None, "keep", &json!({
                 "folder": "My memory", "content": "x", "gist": "x", "images": [r"\\host.invalid\share\x.png"]
             }));
-            assert!(is_error && out.contains("begins with two slashes"), "{out}");
+            assert!(is_error && out.contains("begins with two slashes or backslashes"), "{out}");
             // The long way of writing a path on this computer begins the same, and is
             // told the same: nothing says the file is somewhere else.
             let (out, is_error) = call_tool(&reg, None, "keep", &json!({
@@ -1534,6 +1534,19 @@ mod tests {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(kept.join("claude_desktop_config.json")).unwrap()).unwrap();
         assert!(v["mcpServers"]["Geniuz"].is_object(), "{v}");
         assert_eq!(std::fs::read_to_string(&config).unwrap(), std::fs::read_to_string(kept.join("claude_desktop_config.json")).unwrap());
+
+        // A ring of links leads to no file: the config's own path is written at, and the
+        // other links of the ring are left as they were.
+        let ring = tmp.path().join("ring");
+        std::fs::create_dir_all(&ring).unwrap();
+        for (from, to) in [("a.json", "b.json"), ("b.json", "c.json"), ("c.json", "a.json")] {
+            std::os::unix::fs::symlink(to, ring.join(from)).unwrap();
+        }
+        install_to_path(&ring.join("a.json"), "/Applications/Geniuz.app/geniuz", &serde_json::Map::new()).unwrap();
+        assert!(std::fs::metadata(ring.join("a.json")).unwrap().is_file());
+        for other in ["b.json", "c.json"] {
+            assert!(std::fs::symlink_metadata(ring.join(other)).unwrap().file_type().is_symlink(), "{other}");
+        }
 
         let nowhere = tmp.path().join("other.json");
         std::os::unix::fs::symlink(tmp.path().join("unplugged").join("config.json"), &nowhere).unwrap();
@@ -2347,12 +2360,14 @@ fn config_target(config_file: &std::path::Path) -> std::path::PathBuf {
         return real;
     }
     let mut at = config_file.to_path_buf();
-    // Links to links, but not for ever: a ring of them ends here.
+    // Links to links, but not for ever.
     for _ in 0..16 {
-        let Ok(to) = std::fs::read_link(&at) else { break };
+        let Ok(to) = std::fs::read_link(&at) else { return at };
         at = at.parent().map(|dir| dir.join(&to)).unwrap_or(to);
     }
-    at
+    // Still a link after all those: a ring of them, which leads to no file. The
+    // config's own path is the one to write at, not whichever link the count ended on.
+    config_file.to_path_buf()
 }
 
 pub fn status() -> Result<String, String> {

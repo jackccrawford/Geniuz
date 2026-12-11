@@ -132,7 +132,13 @@ check "$(is "$code" 1)" "checksum file empty: exits 1"
 fetches "$SUM  geniuz.tar.gz"; out=$(checked) && code=0 || code=$?
 check "$(is "$code" 0)" "checksum matches: goes on"
 check "$(has "$out" "went on to install")" "checksum matches: the install follows"
+# Nor does an empty checksum pass for a tool that printed nothing.
+fetches ""; stub sha256sum 0
+out=$(checked) && code=0 || code=$?
+check "$(is "$code" 1)" "checksum file empty and the tool silent: exits 1"
+check "$(hasnt "$out" "went on to install")" "checksum file empty and the tool silent: nothing installed"
 # With no tool to compute one, nothing is installed either.
+fetches "$SUM  geniuz.tar.gz"
 ln -s "$(command -v awk)" "$T/stub/awk"
 out=$(checked "$T/stub") && code=0 || code=$?
 check "$(is "$code" 1)" "no sha256sum or shasum: exits 1"

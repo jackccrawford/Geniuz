@@ -115,7 +115,7 @@ impl Registry {
         let conn = open_untrusted(&copy)?;
         for table in ["memories", "_meta"] {
             let kind: Option<String> = conn
-                .query_row("SELECT type FROM sqlite_master WHERE name = ?1", [table], |r| r.get(0))
+                .query_row("SELECT type FROM sqlite_master WHERE name = ?1 COLLATE NOCASE", [table], |r| r.get(0))
                 .optional()
                 .map_err(|_| not_a_folder(source))?;
             match kind.as_deref() {

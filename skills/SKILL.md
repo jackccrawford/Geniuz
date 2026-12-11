@@ -236,6 +236,6 @@ There is no edit and no delete (an image is the one exception, above: its owner 
 
 ## How it works
 
-Memories live in a SQLite database. Search uses a local BERT model, or Ollama on this computer when that model can't load: no API calls, no cloud, fully offline. The model downloads once (about 127 MB) the first time Geniuz needs it, usually when a memory is first kept. Memories are then embedded as they are kept, their words and their gist each, when the model is available. When neither can embed it, the memory is kept anyway, and found by its words until `geniuz backfill` embeds it.
+Memories live in a SQLite database. Search uses a local BERT model, or Ollama when that model can't load (on this computer, unless `GENIUZ_EMBED_URL` names another): by default no API calls, no cloud, fully offline. The model downloads once (about 127 MB) the first time Geniuz needs it, usually when a memory is first kept. Memories are then embedded as they are kept, their words and their gist each, when the model is available. When neither can embed it, the memory is kept anyway, and found by its words until `geniuz backfill` embeds it.
 
 Search reads your query two ways together. By meaning: "authentication middleware" matches a memory about "token validation ordering" because the ideas overlap. By words: a name or a specific term in the query lifts the memories that hold it. A memory's gist counts as much as its body, so a gist that says plainly what the memory is makes it easy to find.

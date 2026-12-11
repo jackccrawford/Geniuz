@@ -58,6 +58,10 @@ let releasePreviews = null;
 // Counts the times Keep is opened. A keep goes on after its page is left, and
 // what it does to the draft afterwards must not undo a page opened since.
 let mounts = 0;
+// Keeps pressed and not yet settled, since the window last loaded. A draft marked
+// as being prepared for keeping means something only while such a keep is alive:
+// a reload ends the keep before anything was sent, and its words are a draft again.
+let unsettled = 0;
 
 export async function mount(container) {
   if (releasePreviews) { releasePreviews(); releasePreviews = null; }
@@ -180,11 +184,13 @@ export async function mount(container) {
 
   // True from the press of Keep until the keep is done or has failed.
   let keeping = false;
-  // True while the words have been handed over to be kept. The draft says so,
-  // so that a window reloaded meanwhile doesn't offer them as never kept.
+  // What the saved draft says of these words while a keep has them: 'preparing'
+  // from the press until they are handed over to be kept, then 'sent'; false when
+  // no keep has them. A window reloaded after 'sent' doesn't offer them as never
+  // kept; one reloaded before it does, because nothing was sent.
   let sending = false;
-  // True for a draft that was being kept when the window reloaded: it may be
-  // kept already, so Keep waits until the words are changed.
+  // True for a draft a keep had when this page opened: it may be kept already, or
+  // is about to be, so Keep waits until the words are changed.
   let held = false;
   // Keep needs both a gist and content (spaces alone don't count), and waits
   // while a keep is under way: a second press would keep a second memory.
@@ -508,17 +514,23 @@ export async function mount(container) {
   if (folderSelect && folders.some((f) => f.uuid === draft.folder)) folderSelect.value = draft.folder;
   setGistHint();
   if (draft.replyTo && draft.replyTo.folder === chosenFolder()) setReply(draft.replyTo);
-  // These words were being kept when the page was left or the window reloaded
-  // (a folder switch, a pin). The keep goes on without the page, so it has most
-  // likely happened.
-  if (draft.sending) {
+  // These words had been handed over to be kept when the page was left or the
+  // window reloaded (a folder switch, a pin): the keep goes on without the page, so
+  // it has most likely happened. Or a keep still alive in this window is preparing
+  // them, and will send them. A draft marked as being prepared with no keep alive
+  // is from before a reload, which ended that keep with nothing sent: it is offered
+  // as the draft it is.
+  if (draft.sending === 'preparing' ? unsettled > 0 : draft.sending) {
     held = true;
     status.textContent = 'These words were being kept when this page was left or the window reloaded, so they may be kept already. Look in Memories before keeping them again. Keep is available again once the words are changed.';
   }
   updateSubmitState();
 
   function saveDraft() {
-    writeDraft({ gist: gistInput.value, content: contentInput.value, folder: folderSelect?.value, replyTo: reply, ...(sending || held ? { sending: true } : {}) });
+    // A page that is held saves the words as sent: the keep that has them may finish
+    // without this page hearing of it, and they must not then read as never kept.
+    const mark = sending || (held ? 'sent' : false);
+    writeDraft({ gist: gistInput.value, content: contentInput.value, folder: folderSelect?.value, replyTo: reply, ...(mark ? { sending: mark } : {}) });
   }
   gistInput.addEventListener('input', saveDraft);
   contentInput.addEventListener('input', saveDraft);
@@ -547,11 +559,18 @@ export async function mount(container) {
     const content = contentInput.value.trim();
     if (keeping || !content || !gist) return;
     keeping = true;
-    // Marked as being kept before the first wait below: the page can be left during
-    // any of them (preparing images takes a while), and a Keep opened then must not
-    // offer these words as never kept. A keep that fails takes the mark off again.
-    sending = true;
+    // Marked before the first wait below: the page can be left during any of them
+    // (preparing images takes a while), and a Keep opened then must not offer these
+    // words as never kept. A keep that fails takes the mark off again.
+    sending = 'preparing';
+    unsettled += 1;
     saveDraft();
+    // The saved draft, if it is still the words this keep took and still marked as a
+    // keep's: nobody has opened Keep and changed them since.
+    const stillThese = () => {
+      const saved = readDraft();
+      return saved.sending && (saved.gist || '').trim() === gist && (saved.content || '').trim() === content ? saved : null;
+    };
     submitBtn.disabled = true;
     // The words are held as sent until the keep is done: an edit made now would
     // be in neither the memory kept nor the form afterwards.
@@ -582,15 +601,25 @@ export async function mount(container) {
       // added while this was keeping stays in the form for the next memory.
       const sent = picked.slice();
       const images = await Promise.all(sent.map((p) => asDataUrl(p.file)));
+      // Handed over from here on: the keep goes on even if the window reloads. If
+      // Keep has been opened again since, that page's draft is its own, and is
+      // marked only if it is still these words.
+      sending = 'sent';
+      if (mine === mounts) {
+        saveDraft();
+      } else {
+        const saved = stillThese();
+        if (saved) writeDraft({ ...saved, sending: 'sent' });
+      }
       const shortUuid = await api.rememberMemory(gist || null, content, chosen, parent, images);
       sending = false;
+      unsettled -= 1;
       if (mine !== mounts) {
         // Keep has been opened again since, and that page's fields and draft are its
         // own: words typed there are not these. The saved draft is done with only if
-        // it is still the words this keep sent, still marked as being kept. Nothing
-        // on screen is this page's to change, and the person is not sent anywhere.
-        const saved = readDraft();
-        if (saved.sending && (saved.gist || '').trim() === gist && (saved.content || '').trim() === content) clearDraft();
+        // it is still the words this keep sent, still marked. Nothing on screen is
+        // this page's to change, and the person is not sent anywhere.
+        if (stillThese()) clearDraft();
         return;
       }
       for (const p of sent) {
@@ -621,9 +650,21 @@ export async function mount(container) {
       setTimeout(() => { if (getState().currentSurface === 'remember') navigate('recent'); }, 300);
     } catch (err) {
       status.textContent = `Couldn't save: ${err?.message || err}`;
-      // Not kept, so the draft is an ordinary one again, unless Keep has been
-      // opened since and holds a draft of its own.
-      if (sending) { sending = false; if (mine === mounts) saveDraft(); }
+      // Not kept, so the draft is an ordinary one again. If Keep has been opened
+      // since, its draft is its own: the mark comes off only if it is still these words.
+      if (sending) {
+        sending = false;
+        unsettled -= 1;
+        if (mine === mounts) {
+          saveDraft();
+        } else {
+          const saved = stillThese();
+          if (saved) {
+            delete saved.sending;
+            writeDraft(saved);
+          }
+        }
+      }
       idle();
       submitBtn.disabled = false;
     }
