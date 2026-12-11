@@ -2,7 +2,7 @@
 
 Each folder is one SQLite file named `memory.db`. This page says what the file holds and which Geniuz command shows each part, so that nothing needs to be read from the file directly.
 
-The file's shape can change from one version to the next. What stays is the commands and the fields of their `--json` output: fields are added, and none is renamed or removed.
+The file's shape can change from one version to the next. What stays is the commands and the fields of their `--json` output: fields are added, and none is renamed or removed. A count that could not be read is `null`, never 0. Since 5.3.0 that holds for `memories` in `folder list` and `folder show` too, which gave 0 before.
 
 ## A memory
 
@@ -29,7 +29,7 @@ A time given to `--since` or `--until` without a zone is read as local time. `cr
 Tables `memory_embeddings` and `memory_gist_embeddings` hold one vector for a memory's words and one for its gist. Table `embedding_meta` holds notes about them.
 
 - An opened memory's `--json` says whether it has each: `embedded.words` and `embedded.gist`.
-- `geniuz status --json` counts them for the folder, under `index`: `by_meaning`, `not_yet` and `gists`.
+- `geniuz status --json` counts them for the folder, under `index`: `by_meaning`, `not_yet` and `gists`. A count is `null` when its table is not in the file: `status` adds a missing table as it opens a folder, so that is an older file it cannot write to.
 
 ## Images
 
@@ -43,18 +43,18 @@ Table `_meta` holds the folder's own facts: its ID, name, description and when i
 geniuz folder show Work --json
 ```
 
-gives `uuid`, `id` (its first eight characters), `name`, `description`, `created`, `created_utc`, `path`, `memories`, `last_written` and `images`.
+gives `uuid`, `id` (its first eight characters), `name`, `description`, `face`, `created`, `created_utc`, `path`, `memories`, `last_written`, `images` and `in_use`. `memories` is `null` when they could not be counted, and `images` is `null` in a file from before images or when they could not be counted; `problem` is there only then, and says why.
 
 ## The guards
 
-A memory is never edited, moved or removed. In the file that is kept by triggers which refuse an update, a delete or a replace on memories and images. A file without them is not sound for Geniuz, even when SQLite finds nothing wrong with it.
+A memory is never edited, moved or removed. In the file that is kept by triggers which refuse an update, a delete or a replace on memories, and on images too, except the owner's own withdrawal or replacement of one through `geniuz image admin`. A file without them is not sound for Geniuz, even when SQLite finds nothing wrong with it.
 
 ```
 geniuz folder check Work
 geniuz folder check --all
 ```
 
-runs SQLite's own integrity check, says whether every guard is there, and exits 0 only when every folder checked is sound and none was left unchecked. It reads the file and never changes it.
+runs SQLite's own integrity check, says whether every guard is there, and exits 0 only when every folder checked is sound and none was left unchecked. It reads each file and never changes it. Finding the folders is done as every command does it, before the check: that makes the first folder if there is none, and finishes or undoes a move that was interrupted.
 
 ## Questions people used to ask the file
 
