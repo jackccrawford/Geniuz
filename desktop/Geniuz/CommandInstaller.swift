@@ -48,10 +48,15 @@ struct CommandInstaller {
 
     /// The startup file every new Terminal window of this shell reads, or nil for
     /// a shell this doesn't know how to set up (fish, nushell and so on).
+    ///
+    /// A bash login shell reads only the first of these it can read, so the line goes
+    /// into that one: a new .bash_profile would stop .profile or .bash_login loading.
     var startupFile: String? {
         switch (shell as NSString).lastPathComponent {
         case "zsh": return "\(home)/.zshenv"
-        case "bash": return "\(home)/.bash_profile"
+        case "bash":
+            let files = [".bash_profile", ".bash_login", ".profile"].map { "\(home)/\($0)" }
+            return files.first { FileManager.default.isReadableFile(atPath: $0) } ?? files[0]
         default: return nil
         }
     }
@@ -106,6 +111,23 @@ struct CommandInstaller {
             return .notPossible
         }
         return .linkedAndPathAdded(dir: localBin, file: file)
+    }
+
+    /// The arguments for `osascript` that link `target` to `bundled` as root, after macOS
+    /// asks for a password. The shell checks again as root that `target` is a link or
+    /// nothing, in case a file appeared in between.
+    ///
+    /// The paths go in as arguments and are quoted by AppleScript, never written into
+    /// the script: an app kept in a folder with a quote or a backslash in its name would
+    /// otherwise break the command, or change it, after the password was given.
+    static func adminLinkArguments(bundled: String, target: String) -> [String] {
+        let dir = (target as NSString).deletingLastPathComponent
+        let command = "\"mkdir -p \" & d & \" && { [ ! -e \" & t & \" ] || [ -L \" & t & \" ]; } && ln -sfn \" & b & \" \" & t"
+        return ["-e", "on run argv",
+                "-e", "set {d, t, b} to {quoted form of (item 1 of argv), quoted form of (item 2 of argv), quoted form of (item 3 of argv)}",
+                "-e", "do shell script \(command) with administrator privileges",
+                "-e", "end run",
+                dir, target, bundled]
     }
 
     /// Our PATH line itself, not only the comment above it: a comment left behind
