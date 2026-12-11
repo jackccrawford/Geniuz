@@ -26,7 +26,7 @@ To build the dashboard as well: `cd desktop/dashboard && cargo tauri build`.
 
 ### Updates
 
-On a Mac, the menubar tells you when a newer Geniuz is out, and **Download** opens it. Install it the same way, by dragging it to Applications. In the dashboard's Settings, under **Updates**, you choose how often it checks (daily, weekly, or only when you ask) or check now. The dashboard's Status page shows the same answer. A check asks GitHub for the latest release and sends nothing from your folders.
+On a Mac, the menubar tells you when a newer Geniuz is out, and **Download** opens it. Install it the same way, by dragging it to Applications. On Windows and Linux the dashboard's tray icon does the same: when a newer Geniuz is out, a **Download** line at the top of its menu opens it. In the dashboard's Settings, under **Updates**, you choose how often it checks (daily, weekly, or only when you ask) or check now. The dashboard's Status page shows the same answer. A check asks GitHub for the latest release and sends nothing from your folders.
 
 ## Connect your AI
 
@@ -72,7 +72,7 @@ geniuz capture -f Docs ./docs/
 geniuz backfill
 geniuz status
 geniuz watch
-geniuz watch --since 13625F6B:9D778206 --exec "echo {uuid} {gist}"
+geniuz watch --since 13625F6B:9D778206 --exec 'echo "{uuid}" "{gist}"'
 geniuz watch --once --since 13625F6B:9D778206
 geniuz mcp install
 geniuz mcp status
@@ -80,11 +80,13 @@ geniuz mcp serve
 geniuz settings list
 ```
 
+On Windows, in cmd or Windows PowerShell 5.1, keep long text from a file with `-c @notes.md` in place of the pipe: cmd's `echo` keeps the quote marks, and that PowerShell passes only ASCII letters through a pipe.
+
 `keep` answers with the new memory's address, such as `Kept 13625F6B:F96D91B4`. Anyone can open it from any folder with `geniuz recall 13625F6B:F96D91B4`, so it's the thing to pass along.
 
 A memory is dated when it's kept. To record something that happened earlier, say when in the gist or content, as above.
 
-Every command takes `-f <folder>` (or `--in <folder>`), anywhere on the line, to use that folder for one command. `watch --since` takes an address and shows only what came after it. Give it the last address you saw and it continues where you stopped, even after a restart. `--once` checks a single time and exits with 0 if there's something new, which suits a script.
+Every command takes `-f <folder>` (or `--in <folder>`), anywhere on the line, to use that folder for one command. `watch --since` takes an address and shows only what came after it. Give it the last address you saw and it continues where you stopped, even after a restart. `--once` checks a single time and exits with 0 if there's something new, which suits a script. It exits with 1 if there is nothing new or if something went wrong. A command that `--exec` could not start for one of the new memories, or that starts and then fails, is reported on stderr (which names the memories), and the exit is still 0, because the commands for the others ran.
 
 `geniuz remember` still works as another name for `keep`, and `geniuz recent` for `recall` with no search.
 
@@ -114,11 +116,11 @@ geniuz folder unpin Clients
 
 In the dashboard, folders are in the sidebar and in the Folders menu. Each folder has a face. Its writer can choose one emoji for it (`geniuz folder face`, or the folders tool in a chat); without one it is a small mosaic of nine tiles laid out from the folder's ID, so every folder has its own and it stays the same when the folder is renamed. Hover a folder and click **···** to pin it to the top, edit its name and description, or copy its ID. The sidebar is one list: the folders you pinned, a thin line, then the rest. Click the word beside **Folders** to change the order: A–Z, Z–A, most memories first, or fewest first. Keep has a pulldown for choosing a folder, and Find can search any selection of them.
 
-To give a project its own folder for reading, put the folder's name or ID in a `.geniuz-folder` file in the project: `recall` run there, by you or an agent, reads that folder when none is named. Keeping still names its folder every time.
+To give a project its own folder for reading, put the folder's name or ID in a `.geniuz-folder` file in the project: `recall` run there, by you or an agent, reads that folder when none is named. Keeping on the command line still names its folder every time; the terminal app, `geniuz tui`, keeps in the folder it shows, which can be this one.
 
 ### Where a memory goes
 
-Wherever the writer says. Every keep names its folder: `-f Work` on the command line, the folder in the dashboard's Keep pulldown, or the folder your AI chooses with its folders tool. A keep that names no folder is refused; nothing is kept by guess. The easiest way to keep something is to ask your AI to save it: it knows your folders and picks the right one.
+Wherever the writer says. Every keep names its folder: `-f Work` on the command line, the folder in the dashboard's Keep pulldown, or the folder your AI chooses with its folders tool. On the command line and from your AI, a keep that names no folder is refused; nothing is kept by guess. The terminal app is the one exception: it keeps in the folder named on its top line, the one `-f` names, else the one `recall` would read. The easiest way to keep something is to ask your AI to save it: it knows your folders and picks the right one.
 
 Reading is more forgiving. `recall` with no folder reads the database `GENIUZ_DB` names, else the project's `.geniuz-folder`, else My memory, and `recall --all` reads every folder.
 
@@ -134,7 +136,7 @@ A memory can show up to five images: a screenshot, a chart, a photo of a whitebo
 
 **In the dashboard**, the Keep page has an Images row. Paste an image, drag one onto it, or choose a file. A memory that has images shows a small mark in the list, and the images themselves when you open it.
 
-**From the command line**, add `--image <file>` to `keep`, once per image, or `--image-id <ID>` to show an image that is already kept. One image can serve many memories. `geniuz image` lists a folder's images, and `geniuz image <ID> -o file.webp` takes one out.
+**From the command line**, add `--image <file>` to `keep`, once per image, or `--image-id <ID>` to show an image that is already kept. One image can serve many memories. `geniuz image -f <folder>` lists a folder's images, and `geniuz image -f <folder> <ID> -o file.webp` takes one out.
 
 **Through an AI tool**, `keep` takes `images` (file paths, or the IDs of images already kept), and `recall` takes `image` to hand one back to look at. A result line names a memory's images after the gist, such as `· image 1B2C3D4E`. The picture is only loaded when it is asked for by that ID, so recalling a memory costs nothing extra.
 
@@ -176,7 +178,7 @@ On Windows and Linux, use Ctrl in place of ⌘.
 
 ## Good to know
 
-**Note on `geniuz watch --exec`.** Your command runs through the shell with your own rights. `{gist}`, `{content}` and `{json}` reach it as shell variables, so put them in double quotes, not single. Shell syntax in a memory does not run.
+**Note on `geniuz watch --exec`.** Your command runs through the shell with your own rights, and makes its files as your own shell would. Every placeholder, `{uuid}`, `{gist}`, `{content}`, `{created_at}`, `{parent}` and `{json}`, reaches it as a shell variable, so the shell watch starts never reads its value as part of the command. A placeholder in double quotes gives its value as it is. Text in single quotes is often a command for a second program, as in `sh -c '...'`, `ssh host '...'` or `sqlite3 db '...'`, and that program reads whatever is put there as part of its command, so inside single quotes `{gist}`, `{content}` and `{json}` stay as the text `${GENIUZ_GIST}`, `${GENIUZ_CONTENT}` and `${GENIUZ_JSON}`, just as 5.2.0 left them. A shell your command runs, as in `sh -c 'echo "{gist}"'`, turns that text into the value; any other program gets the text, and watch says so on stderr when it starts. `{uuid}`, `{created_at}` and `{parent}` give their value inside single quotes, as they did in 5.2.0, even inside a longer string such as `'{"id":"{uuid}"}'`, but only a value that holds nothing but what a Geniuz ID or time holds: for any other, the command is not run for that memory, and watch says so on stderr. To tell where single quotes are, watch reads your command as the shell would in plain cases, comments included, but not inside a here-document, `$'...'`, or quotes nested within `$(...)`: there, write the variable itself, such as `"$GENIUZ_UUID"`, which your command always gets. A placeholder left outside quotes is split into words at each space, with wildcards such as `*` expanded, and a word that starts with `-` can be read by your program as an option, so quote every placeholder. Shell syntax in a memory, or in its ID or time, does not run in the shell watch starts. A program your command hands a value to as part of its own code, as in `sh -c "echo {gist}"`, reads it as code: hand it the variable instead, as in `sh -c 'echo "$GENIUZ_GIST"'`. A memory larger than about 128 KiB on Linux, or about half a MiB on macOS, is too large for a shell variable: a command that uses `{content}` or `{json}` cannot be run for it, and watch says so on stderr and goes on to the next memory. A command that uses neither still runs for it, with every variable except `GENIUZ_CONTENT` and `GENIUZ_JSON`, which hold the words, and watch says so on stderr. The command is run by `sh`: on Windows that means running Geniuz from a shell that has one, such as Git Bash, and where there is none `watch --exec` says so and stops.
 
 **Do not store secrets.** A memory cannot be removed through Geniuz. An image can be taken back (see Images above); the words kept with it cannot.
 
@@ -184,7 +186,7 @@ On Windows and Linux, use Ctrl in place of ⌘.
 
 Everything is under `~/.geniuz/` unless you moved it: `memory.db`, one directory per folder you made, `archive/`, `models/`, `settings.json` and `bin/`. A few small files hold your choices: `added-folders`, `pinned-folders` and `shortcuts.json`. A `current` file from before 5.0.8 is no longer read.
 
-**To back up**, use Export under Data & Export in the dashboard, which saves the folder on screen as one complete file, or `geniuz folder export Work ~/Backups/work.db` from the command line. `geniuz folder export --all ~/Backups/2026-11-17` writes one file per folder into that directory. From the command line an export never overwrites a file, so a nightly job gives each run a new directory, named for its date, and removes old ones itself. Time Machine and similar tools are fine too. A backup is a file to keep, not a folder to use: it holds the same permanent IDs, so Geniuz refuses it while the original is present.
+**To back up**, use Export under Data & Export in the dashboard, which saves the folder on screen as one complete file, or `geniuz folder export Work ~/Backups/work.db` from the command line. `geniuz folder export --all ~/Backups/2026-11-17` writes one file per folder into that directory. An export never overwrites a file, from the dashboard or the command line, so a nightly job gives each run a new directory, named for its date, and removes old ones itself. Time Machine and similar tools are fine too. A backup is a file to keep, not a folder to use: it holds the same permanent IDs, so Geniuz refuses it while the original is present.
 
 **To bring a folder to another computer**, export it there and import the file here: `geniuz folder import ~/Downloads/clients.db`. It arrives as the same folder: the same ID, and every memory with its own ID and its thread, so an address written anywhere still opens. The file you import from isn't changed. Good to know:
 
@@ -197,7 +199,7 @@ Everything is under `~/.geniuz/` unless you moved it: `memory.db`, one directory
 
 Read the schema freely, and write through Geniuz, which keeps embeddings and identity right.
 
-**A memory file from before Geniuz 4.0** isn't opened: Geniuz says so and names [`schema/migrate-before-4.0.sql`](../schema/migrate-before-4.0.sql), which brings it forward once, with a backup first. The steps are in the script, written so an AI agent can carry them out.
+**A memory file from before Geniuz 4.0** isn't opened: Geniuz says so and names [`schema/migrate-before-4.0.sql`](../schema/migrate-before-4.0.sql), which brings it forward once, with a backup first. The steps are in the script, written so an AI agent can carry them out. A `station.db` that a later Geniuz already used in place is in the current format, and needs only renaming to `memory.db`: Geniuz says that instead. One beside the first folder's `memory.db` is named too, with the way to import its memories.
 
 ## Settings
 
@@ -220,9 +222,9 @@ These variables are for unusual setups:
 | `GENIUZ_DB` | Use one specific memory file, for the CLI and MCP |
 | `GENIUZ_EMBED_SPAWN`, `GENIUZ_EMBED_IDLE` | Control the embed helper |
 | `GENIUZ_EMBED_SOCKET` | A name for the embed helper's socket. On Mac and Linux it is a file inside Geniuz's own private directory; on Windows it is part of a pipe name that only you may open. It cannot name a path |
-| `GENIUZ_EMBED_URL`, `GENIUZ_EMBED_MODEL` | The embedding service to try if the built-in model fails to load |
+| `GENIUZ_EMBED_URL`, `GENIUZ_EMBED_MODEL` | The embedding service to try if the built-in model fails to load, or isn't on this computer yet when the dashboard makes missing embeddings as it opens |
 | `GENIUZ_ENGINE_LIB` | Linux: the search engine's library file. If set, Geniuz uses this file instead of searching for one beside the program. See [Where the model can't run](how-it-works.md#where-the-model-cant-run) |
-| `GENIUZ_HOME` | Where Geniuz keeps its files |
+| `GENIUZ_HOME` | Where Geniuz keeps its files. It must be a full path: Geniuz refuses one like `~/.geniuz` that a shell left unexpanded, which would otherwise give each directory memories of its own. Empty counts as not set |
 | `GENIUZ_MODELS_PATH` | Where the model is stored |
 
 ## Known issues

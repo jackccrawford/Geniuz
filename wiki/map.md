@@ -32,9 +32,9 @@ Reached only when needed, and never with your memories by default.
 
 | Part | What it does | Guardrail | Source |
 |---|---|---|---|
-| GitHub | Where the Mac menubar checks for a newer release. | Sends nothing from your folders. Daily, weekly or only when you ask. | [`desktop/Geniuz`](../desktop/Geniuz) |
+| GitHub | Where the Mac menubar, and on Windows and Linux the dashboard's tray icon, check for a newer release. | Sends nothing from your folders. Daily, weekly or only when you ask. | [`desktop/Geniuz`](../desktop/Geniuz), [`desktop/dashboard`](../desktop/dashboard), [`src/update.rs`](../src/update.rs) |
 | Hugging Face | Where the model is downloaded from. | Once, then local. | [`src/embedding.rs`](../src/embedding.rs) |
-| Ollama | A second way to embed, by default on your own machine. | Used only if the built-in model fails to load. | [`src/embedding.rs`](../src/embedding.rs) |
+| Ollama | A second way to embed, by default on your own machine. | Used only if the built-in model fails to load, or isn't on this computer yet when the dashboard makes missing embeddings as it opens. | [`src/embedding.rs`](../src/embedding.rs) |
 
 ## Connections
 
@@ -43,6 +43,7 @@ Reached only when needed, and never with your memories by default.
 | CLI | Folders | finds the folder for each command |
 | CLI | Library | all commands |
 | Dashboard | Folders | lists, switches and pins |
+| Dashboard | GitHub | update check (the Windows and Linux tray; Check now) |
 | Dashboard | Library | app commands |
 | Embedding | Embed helper | socket first |
 | Embedding | Hugging Face | model download |
