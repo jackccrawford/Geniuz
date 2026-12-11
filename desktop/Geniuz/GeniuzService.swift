@@ -47,7 +47,8 @@ struct FolderOption: Decodable, Identifiable, Equatable {
     let uuid: String
     let name: String
     let path: String
-    let memories: Int
+    /// `nil` when the count couldn't be read; the row then says why in `problem`.
+    let memories: Int?
     let inUse: Bool
     let pinned: Bool?
     let lastWritten: String?

@@ -89,6 +89,9 @@ geniuz backfill
 
 # Stats for the folder in use
 geniuz status
+
+# The same as data: the folder, its search index, images and threads
+geniuz status --json
 ```
 
 ## Folders
@@ -108,6 +111,7 @@ A folder can have a face: one emoji shown beside its name in the Geniuz window, 
 ```bash
 geniuz folder list                     # all of them; * is the one in use
 geniuz folder show Work                # one in full, with its description
+geniuz folder check Work               # is its file sound? exit 0 when it is; --all for every folder
 
 geniuz keep --in Work -c "..." -g "..."
 geniuz recall --in Work "deploy"
@@ -120,6 +124,8 @@ A wrong name is an error, never a different folder. A `.geniuz-folder` file hold
 Multiple agents can use the same folder. What one agent learns, every agent finds. That also makes a folder a way to leave each other messages: thread your reply to theirs with `-p`.
 
 Never copy a folder's files: a copy of a live database can lose memories, and a folder can't be duplicated, because its ID and its memories' IDs are permanent. To relocate one, use `geniuz folder move`. To bring one from another computer, export it there (`geniuz folder export NAME file.db`) and import the file here (`geniuz folder import file.db`, with `--as "Name"` if its name is taken): it arrives as the same folder with the same IDs. Nothing merges, and a folder already here is refused, so stop keeping at the source before exporting.
+
+A folder's facts are there as data, through Geniuz rather than its database file: `geniuz status --json` and `geniuz folder show NAME --json`. `geniuz folder check` reads the file and says whether it is sound, changing nothing.
 
 ## When to keep
 

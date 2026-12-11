@@ -334,8 +334,11 @@ pub enum Command {
     },
 
     /// Show stats for the folder in use
+    #[command(
+        after_help = "With --json, as data: the folder (its ID, name, path and when it was made), its memories,\nthe search index (by_meaning, not_yet, gists), images (count, bytes, withdrawn), threads\n(started, replies, alone, parent_missing), and search_by_meaning: ready, partial, empty,\nor cannot_run with the reason.\n\n  geniuz status -f Work --json\n  geniuz folder check Work       Whether its file is sound"
+    )]
     Status {
-        /// Output as JSON
+        /// Output as JSON: the folder, its search index, images and threads
         #[arg(long)]
         json: bool,
     },
@@ -431,6 +434,22 @@ pub enum FolderCommand {
         /// The name to give it here, if not the one it carries
         #[arg(long = "as", value_name = "NAME")]
         name: Option<String>,
+    },
+
+    /// Check a folder's file for damage. Exit 0 when sound
+    #[command(
+        after_help = "Runs SQLite's own integrity check on the folder's file, and looks for the guards that\nkeep every memory as it was kept. A file without them is not sound, even when SQLite\nfinds nothing wrong. The file is only read: nothing is repaired or changed.\n\nExits 1 when a folder is not sound, or when one couldn't be checked.\n\n  geniuz folder check            The folder chosen for reading, as folder show\n  geniuz folder check Work\n  geniuz folder check --all      Every folder"
+    )]
+    Check {
+        /// Name or 8-character ID (without one: the folder chosen for reading)
+        #[arg(conflicts_with = "all")]
+        name: Option<String>,
+        /// Every folder
+        #[arg(long)]
+        all: bool,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Stop looking in an added directory. Its files aren't touched

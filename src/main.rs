@@ -1072,6 +1072,71 @@ fn backfill_folder(
     }
 }
 
+/// What search by meaning can do in a folder: `cannot_run` where the engine can't run
+/// on this computer, `empty` with nothing to search, `partial` while some memories
+/// have no vector yet, else `ready`.
+fn meaning_state(memories: usize, not_yet: Option<usize>, cannot_run: bool) -> &'static str {
+    if cannot_run {
+        "cannot_run"
+    } else if memories == 0 {
+        "empty"
+    } else if not_yet != Some(0) {
+        "partial"
+    } else {
+        "ready"
+    }
+}
+
+/// `status --json`: the fields it had (`memories`, `searchable_by_meaning`, `data_dir`),
+/// the folder itself, and its facts. `folder` is its identity and path; an explicit
+/// database file outside the folders has no identity, and gives nulls but the path.
+fn status_json(
+    path: &std::path::Path, memories: usize, embeddings: usize, home: &std::path::Path,
+    facts: &db::Facts, cannot_run: Option<String>,
+) -> serde_json::Value {
+    let me = geniuz::folders::identity_at(path);
+    let not_yet = facts.by_meaning.map(|n| memories.saturating_sub(n));
+    let mut v = serde_json::json!({
+        "folder": {
+            "id": me.as_ref().map(|f| f.short_id()),
+            "uuid": me.as_ref().map(|f| f.uuid.clone()),
+            "name": me.as_ref().map(|f| f.name.clone()),
+            "path": path,
+            "created": me.as_ref().map(|f| f.created.clone()).filter(|c| !c.is_empty()),
+        },
+        "memories": memories,
+        "searchable_by_meaning": embeddings,
+        "data_dir": home,
+        "index": { "by_meaning": facts.by_meaning, "not_yet": not_yet, "gists": facts.gists },
+        "images": { "count": facts.images, "bytes": facts.image_bytes, "withdrawn": facts.images_withdrawn },
+        "threads": {
+            "started": facts.started, "replies": facts.replies, "alone": facts.alone,
+            "parent_missing": facts.parent_missing,
+        },
+        "search_by_meaning": meaning_state(memories, not_yet, cannot_run.is_some()),
+    });
+    if let Some(why) = cannot_run {
+        v["reason"] = serde_json::json!(why);
+    }
+    v
+}
+
+/// The line `status` ends with: how the folder's memories fall into threads.
+fn threads_line(f: &db::Facts) -> String {
+    let mut line = format!(
+        "Threads: {} with replies, holding {}; {}",
+        f.started,
+        if f.replies == 1 { "1 reply".to_string() } else { format!("{} replies", f.replies) },
+        if f.alone == 1 { "1 memory stands alone".to_string() } else { format!("{} memories stand alone", f.alone) },
+    );
+    match f.parent_missing {
+        0 => {}
+        1 => line.push_str(" · 1 names a parent that is not here"),
+        n => line.push_str(&format!(" · {} name a parent that is not here", n)),
+    }
+    line
+}
+
 fn run(cli: Cli) -> Result<String, String> {
     let _ = IN_FOLDER.set(cli.in_folder.clone());
     match cli.command {
@@ -1900,12 +1965,10 @@ fn run(cli: Cli) -> Result<String, String> {
             let home = geniuz::data_dir();
             let home = std::path::absolute(&home).unwrap_or(home);
             if json {
-                return Ok(serde_json::to_string_pretty(&serde_json::json!({
-                    "folder": path,
-                    "memories": memories,
-                    "searchable_by_meaning": embeddings,
-                    "data_dir": home,
-                })).unwrap());
+                let facts = db.facts()?;
+                let v = status_json(std::path::Path::new(&path), memories, embeddings, &home, &facts,
+                    geniuz::embedding::meaning_cannot_run());
+                return Ok(serde_json::to_string_pretty(&v).unwrap());
             }
 
             let mut lines = vec![
@@ -1938,6 +2001,10 @@ fn run(cli: Cli) -> Result<String, String> {
                 lines.push("Search by meaning: ready".to_string());
             }
             lines.push(format!("Data directory: {}", home.display()));
+            match db.facts() {
+                Ok(facts) => lines.push(threads_line(&facts)),
+                Err(e) => eprintln!("[geniuz] Couldn't count this folder's threads: {}", e),
+            }
             Ok(lines.join("\n"))
         }
 
@@ -2449,6 +2516,45 @@ mod backfill_tests {
         for place in [&broken, &old, &staging] {
             assert!(out.contains(&format!("  {}: ", place.display())), "{out}");
         }
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::{meaning_state, status_json, threads_line};
+    use geniuz::db::Facts;
+
+    #[test]
+    fn search_by_meaning_is_said_in_one_of_four_words() {
+        assert_eq!(meaning_state(5, Some(0), true), "cannot_run");
+        assert_eq!(meaning_state(0, Some(0), false), "empty");
+        assert_eq!(meaning_state(5, Some(2), false), "partial");
+        assert_eq!(meaning_state(5, None, false), "partial");
+        assert_eq!(meaning_state(5, Some(0), false), "ready");
+    }
+
+    /// A parent that is not here is said only when there is one.
+    #[test]
+    fn the_threads_line_names_a_missing_parent_only_when_there_is_one() {
+        let f = Facts { memories: 4812, started: 611, replies: 2390, alone: 1811, ..Facts::default() };
+        assert_eq!(threads_line(&f), "Threads: 611 with replies, holding 2390 replies; 1811 memories stand alone");
+        let f = Facts { parent_missing: 3, ..f };
+        assert_eq!(threads_line(&f), "Threads: 611 with replies, holding 2390 replies; 1811 memories stand alone · 3 name a parent that is not here");
+    }
+
+    /// A database file named directly, outside the folders, has no identity: its folder
+    /// is its path, and the rest is null rather than made up.
+    #[test]
+    fn a_file_with_no_folder_identity_gives_its_path_and_nulls() {
+        crate::tests_use_their_own_home();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("loose.db");
+        let db = geniuz::db::DatabaseManager::new(&path.to_string_lossy()).unwrap();
+        let facts = db.facts().unwrap();
+        let v = status_json(&path, 0, 0, dir.path(), &facts, Some("It can't run here.".into()));
+        assert_eq!(v["folder"], serde_json::json!({ "id": null, "uuid": null, "name": null, "path": path, "created": null }));
+        assert_eq!((v["search_by_meaning"].as_str(), v["reason"].as_str()), (Some("cannot_run"), Some("It can't run here.")));
+        assert_eq!(v["threads"]["started"], 0);
     }
 }
 

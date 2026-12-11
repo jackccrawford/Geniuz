@@ -9,5 +9,6 @@ This wiki describes version 5.0.8. It lives in the repo beside the code.
 - [Map](map.md): the parts of Geniuz and how they connect.
 - [How it works](how-it-works.md): what happens when you keep and when you recall.
 - [Using it](using-it.md): install, connect your AI, folders, commands, shortcuts.
+- [What is in a folder's file](the-file.md): what the file holds, and the command that shows each part.
 - [Why it is built this way](why.md): the design decisions, and what each one costs.
 - [Glossary](glossary.md): the words Geniuz uses.

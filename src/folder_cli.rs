@@ -1,7 +1,7 @@
 //! `geniuz folder`: the command-line face of the folder registry.
 
 use crate::cli::FolderCommand;
-use geniuz::folders::{Folder, Registry, Scan};
+use geniuz::folders::{Checked, Folder, Registry, Scan};
 use std::path::PathBuf;
 
 const CLIPPED: usize = 200;
@@ -44,6 +44,7 @@ pub fn run(cmd: FolderCommand) -> Result<String, String> {
             ));
             Ok(out)
         }
+        FolderCommand::Check { name, all, json } => check(&reg, name.as_deref(), all, json),
         FolderCommand::Remove { path } => {
             reg.remove(&path)?;
             Ok(format!("Geniuz no longer looks in {}. Its files weren't touched.", path.display()))
@@ -127,10 +128,16 @@ fn list_text(reg: &Registry, scan: &Scan, using: &Option<PathBuf>) -> String {
     let mut lines = Vec::new();
     for f in &scan.folders {
         let mark = if is_in_use(f, using) { "*" } else { " " };
-        let (count, last) = f.stats().unwrap_or((0, None));
-        let last = last.map(|t| crate::on_screen(&crate::shorten_ts(&t))).unwrap_or_else(|| "never".to_string());
+        let held = match f.stats() {
+            Ok((count, last)) => {
+                let last = last.map(|t| crate::on_screen(&crate::shorten_ts(&t))).unwrap_or_else(|| "never".to_string());
+                format!("{} · {}", memories(count), last)
+            }
+            // Not a false 0: the reason the memories couldn't be counted.
+            Err(why) => why,
+        };
         let pin = if pinned.iter().any(|p| p.eq_ignore_ascii_case(&f.uuid)) { " · pinned" } else { "" };
-        let mut line = format!("{} {} | {} | {} · {}{}", mark, f.short_id(), f.name, memories(count), last, pin);
+        let mut line = format!("{} {} | {} | {}{}", mark, f.short_id(), f.name, held, pin);
         let summary = clip(&f.description);
         if !summary.is_empty() {
             line.push_str(&format!(" · {}", summary));
@@ -196,8 +203,8 @@ fn list_archived(reg: &Registry, json: bool) -> Result<String, String> {
     let lines: Vec<_> = archived
         .iter()
         .map(|f| {
-            let (count, _) = f.stats().unwrap_or((0, None));
-            format!("{} | {} | {} · {}", f.short_id(), f.name, memories(count), clip(&f.description))
+            let held = f.stats().map(|(count, _)| memories(count)).unwrap_or_else(|why| why);
+            format!("{} | {} | {} · {}", f.short_id(), f.name, held, clip(&f.description))
         })
         .collect();
     Ok(lines.join("\n"))
@@ -238,22 +245,47 @@ fn list_json(reg: &Registry, scan: &Scan, using: &Option<PathBuf>) -> Result<Str
 }
 
 fn folder_json(f: &Folder, using: bool) -> serde_json::Value {
-    let (count, last) = f.stats().unwrap_or((0, None));
-    serde_json::json!({
+    // A count that couldn't be read is null, with the reason: never a false 0. The
+    // reason is the first one met; images are null too in a file from before them.
+    let (count, last, mut problem) = match f.stats() {
+        Ok((count, last)) => (Some(count), last, None),
+        Err(e) => (None, None, Some(e)),
+    };
+    let images = f.images().unwrap_or_else(|e| {
+        problem.get_or_insert(e);
+        None
+    });
+    let mut row = serde_json::json!({
         "id": f.short_id(),
         "uuid": f.uuid,
         "name": f.name,
         "description": f.description,
         "face": f.face,
         "created": f.created,
+        "created_utc": created_utc(&f.created),
         "memories": count,
         "last_written": last,
+        "images": images,
         "path": f.db_path,
         "in_use": using,
-    })
+    });
+    if let Some(why) = problem {
+        row["problem"] = serde_json::json!(why);
+    }
+    row
 }
 
-fn show(reg: &Registry, name: Option<&str>, json: bool) -> Result<String, String> {
+/// A folder's creation time, stored as UTC to the second, in RFC 3339; `None` when
+/// it isn't known or isn't in that form.
+fn created_utc(created: &str) -> Option<String> {
+    chrono::NaiveDateTime::parse_from_str(created, "%Y-%m-%d %H:%M:%S")
+        .ok()
+        .map(|t| t.and_utc().to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
+/// The folder named, or without a name the one a read would use; and the path in
+/// use, for marking it.
+fn chosen(reg: &Registry, name: Option<&str>) -> Result<(Folder, Option<PathBuf>), String> {
     // Resolved once: the path in use, or the reason there isn't one.
     let resolved = crate::resolve_db_path().map(|p| std::fs::canonicalize(&p).unwrap_or(p));
     let using = resolved.as_ref().ok().cloned();
@@ -272,6 +304,11 @@ fn show(reg: &Registry, name: Option<&str>, json: bool) -> Result<String, String
                                 (GENIUZ_DB or GENIUZ_STATION) names a file outside them.".to_string())?
         }
     };
+    Ok((folder, using))
+}
+
+fn show(reg: &Registry, name: Option<&str>, json: bool) -> Result<String, String> {
+    let (folder, using) = chosen(reg, name)?;
     if json {
         return serde_json::to_string_pretty(&folder_json(&folder, is_in_use(&folder, &using)))
             .map_err(|e| e.to_string());
@@ -291,7 +328,104 @@ fn show(reg: &Registry, name: Option<&str>, json: bool) -> Result<String, String
         lines.push(String::new());
         lines.push(folder.description.clone());
     }
+    // Added after the lines it always had, the description included, so they keep
+    // their places; a blank line ends the description first.
+    let mut added = Vec::new();
+    if !folder.created.is_empty() {
+        added.push(crate::on_screen(&format!("Created: {}", crate::shorten_ts(&folder.created))));
+    }
+    match folder.images() {
+        Ok(Some(n)) if n > 0 => added.push(format!("Images: {}", n)),
+        Ok(_) => {}
+        // What was read is still shown; the images, with the reason they weren't.
+        Err(why) => added.push(crate::on_screen(&format!("Images: {}", why))),
+    }
+    if !folder.description.is_empty() && !added.is_empty() {
+        lines.push(String::new());
+    }
+    lines.extend(added);
     Ok(lines.join("\n"))
+}
+
+/// `folder check`: the folder named (or the one a read would use), or every folder.
+/// The report goes to standard output; when anything is not sound or couldn't be
+/// checked, the summary goes to standard error and the command exits 1.
+fn check(reg: &Registry, name: Option<&str>, all: bool, json: bool) -> Result<String, String> {
+    let (folders, mut not_checked) = if all {
+        let scan = reg.scan();
+        let left = geniuz::folders::not_checked(&scan);
+        (scan.folders, left)
+    } else {
+        (vec![chosen(reg, name)?.0], Vec::new())
+    };
+    // A file that couldn't be read wasn't checked: it is named with the places, not
+    // called damaged.
+    let mut checked: Vec<(Folder, Checked)> = Vec::new();
+    for f in folders {
+        match f.check() {
+            Ok(c) => checked.push((f, c)),
+            Err(why) => not_checked.push((f.db_path.display().to_string(), why)),
+        }
+    }
+    match check_report(&checked, &not_checked, all, json) {
+        (out, None) => Ok(out),
+        (out, Some(summary)) => {
+            println!("{}", out);
+            Err(summary)
+        }
+    }
+}
+
+/// The report, and the summary when not every folder was checked and found sound.
+fn check_report(checked: &[(Folder, Checked)], not_checked: &[(String, String)], all: bool, json: bool) -> (String, Option<String>) {
+    let bad = checked.iter().filter(|(_, c)| !c.sound()).count();
+    let ok = bad == 0 && not_checked.is_empty();
+    let mut summary = if bad == 0 {
+        format!("{} sound", plural(checked.len()))
+    } else {
+        format!("{} of {} not sound", bad, plural(checked.len()))
+    };
+    if !not_checked.is_empty() {
+        let places = if not_checked.len() == 1 { "1 place".to_string() } else { format!("{} places", not_checked.len()) };
+        summary.push_str(&format!("; {} not checked", places));
+    }
+    summary.push('.');
+    let out = if json {
+        let folders: Vec<_> = checked.iter().map(|(f, c)| serde_json::json!({
+            "id": f.short_id(), "uuid": f.uuid, "name": f.name, "path": f.db_path, "sound": c.sound(),
+            "integrity": c.integrity, "integrity_cut": c.integrity_cut, "guards_missing": c.guards_missing,
+            "tables_missing": c.tables_missing, "guards_changed": c.guards_changed,
+        })).collect();
+        let left: Vec<_> = not_checked.iter().map(|(path, why)| serde_json::json!({ "path": path, "reason": why })).collect();
+        serde_json::to_string_pretty(&serde_json::json!({
+            "ok": ok, "action": "check", "folders": folders, "not_checked": left,
+        })).unwrap_or_default()
+    } else {
+        let mut lines = Vec::new();
+        for (f, c) in checked {
+            lines.push(format!("{} ({}): {}", f.name, f.short_id(), if c.sound() { "sound" } else { "not sound" }));
+            // SQLite names the file's own tables and indexes, and a file written elsewhere chose them.
+            lines.extend(c.integrity.iter().map(|row| crate::on_screen(&format!("  integrity check: {}", row))));
+            if c.integrity_cut {
+                lines.push(format!("  integrity check: more problems than these {} were found", geniuz::folders::MOST_PROBLEMS));
+            }
+            if !c.tables_missing.is_empty() {
+                lines.push(format!("  tables missing: {}", c.tables_missing.join(", ")));
+            }
+            if !c.guards_missing.is_empty() {
+                lines.push(format!("  guards missing: {}", c.guards_missing.join(", ")));
+            }
+            if !c.guards_changed.is_empty() {
+                lines.push(format!("  guards changed: {}", c.guards_changed.join(", ")));
+            }
+        }
+        lines.extend(not_checked.iter().map(|(place, why)| crate::on_screen(&format!("? Not checked: {}: {}", place, why))));
+        if all && ok {
+            lines.push(summary.clone());
+        }
+        lines.join("\n")
+    };
+    (out, (!ok).then_some(summary))
 }
 
 fn display_dir(f: &Folder) -> String {
@@ -556,6 +690,150 @@ mod export_tests {
         assert!(list_text(&reg, &scan, &None).lines().any(|l| l == format!("? Not listed: {}", why)));
         let json: serde_json::Value = serde_json::from_str(&list_json(&reg, &scan, &None).unwrap()).unwrap();
         assert_eq!(json["unreadable"], serde_json::json!([{ "path": db, "reason": why }]));
+    }
+
+    /// A folder's row says its images and when it was made, in UTC; folder show says
+    /// both after the lines it had.
+    #[test]
+    fn a_folders_row_has_its_images_and_creation_and_no_false_zero() {
+        crate::tests_use_their_own_home();
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = Registry::new(tmp.path().join("home"));
+        let work = reg.create("Work", "", None).unwrap();
+        let db = geniuz::db::DatabaseManager::open_existing(&work.db_path.to_string_lossy()).unwrap();
+        db.keep_with_backend("kept", "kept", None, None).unwrap();
+        rusqlite::Connection::open(&work.db_path).unwrap().execute(
+            "INSERT INTO images (image_uuid, sha256, media_type, width, height, data) VALUES (?1, ?2, 'image/webp', 1, 1, x'00')",
+            ["1B2C3D4E-0000-4000-8000-000000000000".to_string(), "a".repeat(64)],
+        ).unwrap();
+        let row = folder_json(&work, false);
+        assert_eq!((row["memories"].as_i64(), row["images"].as_i64()), (Some(1), Some(1)), "{row}");
+        let utc = row["created_utc"].as_str().unwrap_or_else(|| panic!("{row}"));
+        assert_eq!(utc, format!("{}Z", work.created.replace(' ', "T")));
+        assert!(row.get("problem").is_none(), "{row}");
+        let shown = show(&reg, Some("Work"), false).unwrap();
+        let lines: Vec<_> = shown.lines().collect();
+        let at = lines.iter().position(|l| l.starts_with("Location: ")).unwrap();
+        assert_eq!(&lines[at + 1..], [format!("Created: {}", crate::shorten_ts(&work.created)), "Images: 1".to_string()], "{shown}");
+    }
+
+    /// Images that can't be read don't stop folder show, and aren't taken for a file
+    /// from before images: the reason is given.
+    #[test]
+    fn images_that_cannot_be_read_are_said_so_and_the_rest_is_shown() {
+        crate::tests_use_their_own_home();
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = Registry::new(tmp.path().join("home"));
+        let work = reg.create("Work", "", None).unwrap();
+        rusqlite::Connection::open(&work.db_path).unwrap().execute_batch(
+            "DROP VIEW image_info; DROP VIEW memory_image; DROP TABLE memory_images; DROP TABLE images;
+             CREATE TABLE images (x);").unwrap();
+        let row = folder_json(&work, false);
+        assert_eq!(row["memories"].as_i64(), Some(0), "{row}");
+        assert!(row["images"].is_null(), "{row}");
+        assert!(row["problem"].as_str().is_some_and(|p| p.contains("withdrawn_at")), "{row}");
+        let shown = show(&reg, Some("Work"), false).unwrap();
+        assert!(shown.lines().any(|l| l.starts_with("Images: Couldn't read ") && l.contains("withdrawn_at")), "{shown}");
+    }
+
+    /// A folder whose memories can't be counted is never said to hold none: null, and
+    /// the reason, in --json; the reason in the list.
+    #[test]
+    fn a_folder_whose_memories_cannot_be_counted_is_not_said_to_hold_none() {
+        crate::tests_use_their_own_home();
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = Registry::new(tmp.path().join("home"));
+        let work = reg.create("Work", "", None).unwrap();
+        rusqlite::Connection::open(&work.db_path).unwrap().execute_batch("DROP TABLE memories;").unwrap();
+        let row = folder_json(&work, false);
+        assert!(row["memories"].is_null(), "{row}");
+        assert!(row["problem"].as_str().is_some_and(|p| p.contains("no such table")), "{row}");
+        let line = list_text(&reg, &reg.scan(), &None).lines().find(|l| l.contains("| Work |")).unwrap().to_string();
+        assert!(!line.contains("0 memories") && line.contains("no such table"), "{line}");
+    }
+
+    /// The lines folder show always had keep their places, the description included:
+    /// when it was made, and its images, come after them.
+    #[test]
+    fn folder_show_keeps_the_description_where_it_was() {
+        crate::tests_use_their_own_home();
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = Registry::new(tmp.path().join("home"));
+        let work = reg.create("Work", "Client notes\nsecond line", None).unwrap();
+        let shown = show(&reg, Some("Work"), false).unwrap();
+        let lines: Vec<_> = shown.lines().collect();
+        let at = lines.iter().position(|l| l.starts_with("Location: ")).unwrap();
+        assert_eq!(lines[at + 1..], ["", "Client notes", "second line", "", &format!("Created: {}", crate::shorten_ts(&work.created))], "{shown}");
+    }
+
+    /// When a folder was made, what SQLite's check says of its file, and why a place
+    /// wasn't checked are text from the file or the disk: a file someone was sent can
+    /// carry control characters in them, and they are shown as U+FFFD.
+    #[test]
+    fn a_folders_creation_and_its_check_reach_the_terminal_with_their_control_characters_shown() {
+        crate::tests_use_their_own_home();
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = Registry::new(tmp.path().join("home"));
+        let work = reg.create("Work", "", None).unwrap();
+        rusqlite::Connection::open(&work.db_path).unwrap().execute(
+            "UPDATE _meta SET value = ?1 WHERE key = 'folder_created'",
+            ["\u{1b}]0;x\u{7}\u{1b}[2J"],
+        ).unwrap();
+        let shown = show(&reg, Some("Work"), false).unwrap();
+        assert!(shown.contains("Created: \u{FFFD}]0;x\u{FFFD}\u{FFFD}[2J"), "{shown:?}");
+
+        let work = reg.find("Work").unwrap();
+        let checked = vec![(work, Checked {
+            integrity: vec!["row 1 missing from index i\u{1b}[2J".to_string()],
+            integrity_cut: false,
+            guards_missing: Vec::new(),
+            guards_changed: Vec::new(),
+            tables_missing: Vec::new(),
+        })];
+        let left = vec![("/x/\u{1b}[2J/memory.db".to_string(), "Couldn't open \u{1b}]0;y\u{7}".to_string())];
+        let (text, _) = check_report(&checked, &left, true, false);
+        for c in ['\u{1b}', '\u{7}'] {
+            assert!(!shown.contains(c) && !text.contains(c), "{shown:?}\n{text:?}");
+        }
+        assert!(text.contains("  integrity check: row 1 missing from index i\u{FFFD}[2J"), "{text:?}");
+    }
+
+    /// `folder check --all`: each folder sound or not, with what was found, and every
+    /// place that couldn't be checked; exit 1 (an error) unless all were checked and sound.
+    #[test]
+    fn check_all_says_each_folder_and_fails_unless_every_one_was_checked_and_sound() {
+        crate::tests_use_their_own_home();
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = Registry::new(tmp.path().join("home"));
+        reg.ensure_default().unwrap();
+        let work = reg.create("Work", "", None).unwrap();
+        let first = check(&reg, None, true, false).unwrap();
+        assert_eq!(first.lines().last(), Some("2 folders sound."), "{first}");
+        assert!(first.lines().any(|l| l == format!("Work ({}): sound", work.short_id())), "{first}");
+
+        rusqlite::Connection::open(&work.db_path).unwrap().execute_batch("DROP TRIGGER prevent_memory_update;").unwrap();
+        std::fs::write(reg.home().join("added-folders"), format!("{}\n", tmp.path().join("gone").display())).unwrap();
+        let checked: Vec<_> = reg.scan().folders.into_iter().map(|f| { let c = f.check().unwrap(); (f, c) }).collect();
+        let left = geniuz::folders::not_checked(&reg.scan());
+        let (text, summary) = check_report(&checked, &left, true, false);
+        assert!(text.contains(&format!("Work ({}): not sound\n  guards missing: prevent_memory_update", work.short_id())), "{text}");
+        assert!(text.lines().any(|l| l == format!("? Not checked: {}: can't be reached right now", tmp.path().join("gone").display())), "{text}");
+        assert_eq!(summary.as_deref(), Some("1 of 2 folders not sound; 1 place not checked."));
+        assert_eq!(check(&reg, None, true, false).unwrap_err(), "1 of 2 folders not sound; 1 place not checked.");
+
+        let (json, _) = check_report(&checked, &left, true, true);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["action"], "check");
+        let w = v["folders"].as_array().unwrap().iter().find(|f| f["name"] == "Work").unwrap();
+        assert_eq!((w["id"].as_str(), w["sound"].as_bool()), (Some(work.short_id().as_str()), Some(false)));
+        assert_eq!(w["guards_missing"], serde_json::json!(["prevent_memory_update"]));
+        assert_eq!(w["tables_missing"], serde_json::json!([]));
+        assert_eq!(w["guards_changed"], serde_json::json!([]));
+        assert_eq!(w["integrity"], serde_json::json!([]));
+        assert_eq!(v["not_checked"][0]["reason"], "can't be reached right now");
+        // A folder named is checked alone: what can't be reached elsewhere is not its business.
+        assert!(check(&reg, Some("My memory"), false, false).unwrap().starts_with("My memory ("));
     }
 
     /// An unfinished move the text names is in --json too, where scripts read it.

@@ -24,7 +24,7 @@ Where memories are kept and found.
 | Embedding | Turns text into numbers that capture its meaning, with ONNX or Ollama. | Rejects stored embeddings of the wrong size when reading them. | [`src/embedding.rs`](../src/embedding.rs) |
 | Folders | Finds, moves, pins and archives folders, and decides which one a command uses. | A duplicate is refused, and nothing is ever deleted. | [`src/folders/`](../src/folders/) |
 | Library | Reads, writes and every kind of search. | An ambiguous ID prefix is an error, never a guess. | [`src/db.rs`](../src/db.rs), [`src/dig.rs`](../src/dig.rs), [`src/window.rs`](../src/window.rs) |
-| Store | One SQLite file per folder. Tables: `memories`, `memory_embeddings`, `embedding_meta`, `_meta`. View: `memory_chains`. | Triggers refuse update, delete and replace on memories. | [`schema/schema.sql`](../schema/schema.sql) |
+| Store | One SQLite file per folder. Tables: `memories`, `memory_embeddings`, `memory_gist_embeddings`, `embedding_meta`, `images`, `memory_images`, `_meta`. Views: `memory_full`, `memory_gist`, `memory_chains`, `image_info`, `memory_image`. [What each holds](the-file.md). | Triggers refuse update, delete and replace on memories and images. | [`schema/schema.sql`](../schema/schema.sql) |
 
 ## Outside
 
