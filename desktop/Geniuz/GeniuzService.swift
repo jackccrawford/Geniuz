@@ -29,13 +29,16 @@ struct GeniuzSettings: Codable, Equatable {
 
     init() {}
 
+    /// A field that is missing takes its default; one that is there with the wrong type
+    /// makes the file unreadable, as it does for the command line ("false" in quotes
+    /// must not read as updates on).
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.version = (try? c.decode(Int.self, forKey: .version)) ?? 1
-        self.launchAtLogin = (try? c.decode(Bool.self, forKey: .launchAtLogin)) ?? true
-        self.autoupdateEnabled = (try? c.decode(Bool.self, forKey: .autoupdateEnabled)) ?? true
-        self.updateCheckFrequency = (try? c.decode(String.self, forKey: .updateCheckFrequency)) ?? "daily"
-        self.recentMemoriesCount = (try? c.decode(Int.self, forKey: .recentMemoriesCount)) ?? 5
+        self.version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        self.launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? true
+        self.autoupdateEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoupdateEnabled) ?? true
+        self.updateCheckFrequency = try c.decodeIfPresent(String.self, forKey: .updateCheckFrequency) ?? "daily"
+        self.recentMemoriesCount = try c.decodeIfPresent(Int.self, forKey: .recentMemoriesCount) ?? 5
     }
 }
 
@@ -202,7 +205,9 @@ class GeniuzService: ObservableObject {
     }
 
     /// Geniuz data directory. Mirrors Rust's `geniuz::data_dir()` resolution:
-    /// GENIUZ_HOME env var if set, otherwise ~/.geniuz.
+    /// GENIUZ_HOME env var if set and not empty, otherwise ~/.geniuz. Unlike the
+    /// Rust programs, which refuse to start with a GENIUZ_HOME that is not a full
+    /// path, this takes such a value as it is.
     var dataDir: String {
         if let env = ProcessInfo.processInfo.environment["GENIUZ_HOME"], !env.isEmpty {
             return env
@@ -380,6 +385,13 @@ class GeniuzService: ObservableObject {
                 self.claudeCodeConnected = claudeCode
                 self.cliOnPath = onPath
                 self.cliChecked = true
+                // A file that is there but can't be read says nothing about the person's
+                // choices: the settings known so far stay, launch at login is left as it
+                // is, and nothing is asked of GitHub until the file can be read again.
+                guard let s = s else {
+                    self.onStateChange?()
+                    return
+                }
                 // Launch at login is set in the dashboard's Settings now, which only
                 // writes the file: macOS has to be told here, when the file changes.
                 // Only from a file that is there: with none, `s` holds the defaults, and
@@ -399,6 +411,8 @@ class GeniuzService: ObservableObject {
     private let lastUpdateCheckKey = "geniuz.lastUpdateCheck"
     /// After a failed check: try again at this time, whatever the cadence.
     private let updateRetryKey = "geniuz.updateRetryAt"
+    /// The app version whose check failed: its wait holds even before it has had an answer.
+    private let updateRetryByKey = "geniuz.updateRetryBy"
     private let updateCheckedByKey = "geniuz.updateCheckedBy"
 
     var appVersion: String {
@@ -420,16 +434,24 @@ class GeniuzService: ObservableObject {
         default: return
         }
         let now = Date()
+        // A failed check waits its hour (a clock set back can't stretch it).
+        var waiting = false
+        if let retry = UserDefaults.standard.object(forKey: updateRetryKey) as? Date,
+           retry > now, retry.timeIntervalSince(now) <= 3600 {
+            waiting = true
+        }
+        // This version's own failed check waits too, even before it has had an answer:
+        // otherwise a new install that can't reach GitHub asks on every refresh.
+        if waiting && UserDefaults.standard.string(forKey: updateRetryByKey) == appVersion {
+            return
+        }
         // An answer from before an upgrade was worked out against the older app,
-        // so the first run of a new version asks again, even inside a retry's wait.
+        // so the first run of a new version asks again, even inside another version's wait.
         if UserDefaults.standard.string(forKey: updateCheckedByKey) != appVersion {
             checkForUpdate(userAsked: false)
             return
         }
-        if let retry = UserDefaults.standard.object(forKey: updateRetryKey) as? Date,
-           retry > now, retry.timeIntervalSince(now) <= 3600 {
-            return  // a failed check waits its hour (a clock set back can't stretch it)
-        }
+        if waiting { return }
         let last = UserDefaults.standard.object(forKey: lastUpdateCheckKey) as? Date ?? .distantPast
         // A clock set back must not stop checks for good.
         guard now.timeIntervalSince(last) >= interval || last > now else { return }
@@ -457,6 +479,7 @@ class GeniuzService: ObservableObject {
                     // A failed check doesn't count as a check: try again in an hour,
                     // not every 10 seconds and not a whole day later.
                     UserDefaults.standard.set(Date().addingTimeInterval(3600), forKey: self.updateRetryKey)
+                    UserDefaults.standard.set(self.appVersion, forKey: self.updateRetryByKey)
                     if userAsked {
                         self.updateCheckMessage = status == 0
                             ? "Couldn't reach GitHub to check. Try again later."
@@ -470,6 +493,7 @@ class GeniuzService: ObservableObject {
                 UserDefaults.standard.set(Date(), forKey: self.lastUpdateCheckKey)
                 UserDefaults.standard.set(self.appVersion, forKey: self.updateCheckedByKey)
                 UserDefaults.standard.removeObject(forKey: self.updateRetryKey)
+                UserDefaults.standard.removeObject(forKey: self.updateRetryByKey)
                 let latest = String(release.tagName.drop(while: { $0 == "v" || $0 == "V" }))
                 // Download opens GitHub's own "latest" address, which always resolves to
                 // the newest release: this answer can be a day old, and a second release
@@ -530,9 +554,10 @@ class GeniuzService: ObservableObject {
 
     // MARK: - Settings load/save
 
-    /// Read settings.json from disk. Returns defaults on missing/corrupt file —
-    /// settings should never block app startup or popover render.
-    func loadSettings() -> GeniuzSettings {
+    /// Read settings.json from disk. Returns defaults when there is no file, and nil
+    /// when there is one that can't be read as settings: its defaults would pass for
+    /// the person's choices (updates on, launch at login on).
+    func loadSettings() -> GeniuzSettings? {
         let path = settingsPath
         guard let data = FileManager.default.contents(atPath: path) else {
             return GeniuzSettings()
@@ -540,9 +565,9 @@ class GeniuzService: ObservableObject {
         do {
             return try JSONDecoder().decode(GeniuzSettings.self, from: data)
         } catch {
-            NSLog("[geniuz-app] settings parse failed at %@: %@ — using defaults",
+            NSLog("[geniuz-app] settings parse failed at %@: %@ — keeping the settings known so far",
                   path, error.localizedDescription)
-            return GeniuzSettings()
+            return nil
         }
     }
 
@@ -569,8 +594,11 @@ class GeniuzService: ObservableObject {
         // or a newer Geniuz): only the ones it does know are replaced.
         // A file that exists but can't be read as settings is left alone, as the
         // command line does: saving over it would lose what's in it.
+        // "Can't be read" means what it means for loadSettings: a field of the wrong type
+        // counts too, or the copy in memory would be saved over the person's own values.
         if let existing = FileManager.default.contents(atPath: path) {
-            guard let old = (try? JSONSerialization.jsonObject(with: existing)) as? [String: Any] else {
+            guard let old = (try? JSONSerialization.jsonObject(with: existing)) as? [String: Any],
+                  (try? JSONDecoder().decode(GeniuzSettings.self, from: existing)) != nil else {
                 return refuse("Not saved: \(path) can't be read as settings, and saving over it would lose what's in it. Fix it, or move it aside.")
             }
             merged = old.merging(merged) { _, mine in mine }
@@ -616,9 +644,9 @@ class GeniuzService: ObservableObject {
     /// the user's login-shell PATH doesn't include. That hid the affordance from
     /// users who still needed it — false positive.
     func checkCliOnPath() -> Bool {
-        // The Copy Install Command only ever symlinks to one of these two
-        // locations, so these are the only paths worth checking for "did the
-        // install work." A `which geniuz` spawn would match shell semantics
+        // The app links the command into ~/.local/bin or Homebrew's folder, and an earlier
+        // install may have linked it into /usr/local/bin, so these are the only paths worth
+        // checking for "did the install work." A `which geniuz` spawn would match shell semantics
         // more broadly but won't inherit the user's login PATH under sandbox.
         // A link in ~/.local/bin only counts if that folder is on the PATH, or our
         // line adding it is in the shell's startup file (CommandInstaller).
@@ -677,10 +705,9 @@ class GeniuzService: ObservableObject {
             return false
         }
         // The shell checks again as root, in case the file appeared in between.
-        let command = "mkdir -p /usr/local/bin && { [ ! -e \(target) ] || [ -L \(target) ]; } && ln -sfn '\(bundled)' \(target)"
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", "do shell script \"\(command)\" with administrator privileges"]
+        process.arguments = CommandInstaller.adminLinkArguments(bundled: bundled, target: target)
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         guard (try? process.run()) != nil else { return false }
@@ -772,10 +799,11 @@ class GeniuzService: ObservableObject {
         var db: OpaquePointer?
         for mode in ["mode=ro", "mode=ro&immutable=1"] {
             if db != nil { sqlite3_close(db); db = nil }
-            let uri = "file:\(path)?\(mode)"
+            let uri = FolderURI.uri(path, query: mode)
             let rc = sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_URI, nil)
             NSLog("[geniuz-app] sqlite3_open rc=%d path=%@", rc, uri)
-            guard rc == SQLITE_OK else { continue }
+            // A failed open still hands back a handle: close it, or it passes for an open folder.
+            guard rc == SQLITE_OK else { sqlite3_close(db); db = nil; continue }
             if sqlite3_exec(db, "SELECT 1 FROM memories LIMIT 1", nil, nil, nil) == SQLITE_OK { break }
         }
         guard db != nil else { return info }
@@ -839,21 +867,6 @@ class GeniuzService: ObservableObject {
         FileManager.default.createFile(atPath: path, contents: Data())
     }
 
-    private func answers(_ command: String) -> Bool {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: command)
-        process.arguments = ["--version"]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            process.waitUntilExit()
-            return process.terminationStatus == 0
-        } catch {
-            return false
-        }
-    }
-
     /// An entry isn't a connection: Claude can't start a program that's gone.
     private func readClaudeEntry(runIt: Bool) -> ClaudeEntry {
         guard let data = FileManager.default.contents(atPath: claudeConfigPath) else { return .absent }
@@ -864,8 +877,7 @@ class GeniuzService: ObservableObject {
         }
         let command = entry["command"] as? String ?? ""
         guard command.hasPrefix("/") else { return .healthy }
-        guard FileManager.default.isExecutableFile(atPath: command) else { return .broken }
-        return !runIt || answers(command) ? .healthy : .broken
+        return ClaudeCommand.works(command, probe: runIt) ? .healthy : .broken
     }
 
     /// Connect without asking, repair without asking, and leave alone anything the
@@ -987,18 +999,31 @@ class GeniuzService: ObservableObject {
     /// A menubar app shows nothing when it opens, so the first launch opens the dashboard.
     func welcomeOnFirstLaunch() {
         guard !runningFromTemporaryLocation else { return }
+        // From the file, not the copy in memory: this runs at launch, before the first
+        // refresh has read the file, so that copy still holds the defaults. A file that
+        // is there but can't be read (nil) is left alone, and so is launch at login.
+        let current = loadSettings()
         guard !FileManager.default.fileExists(atPath: welcomedMarker) else {
             // Say what's true: someone may have turned this off in System Settings.
+            // Only that one field is written, into the file as it stands, so every
+            // other choice in it stays as the person left it.
+            guard current != nil else { return }
             let enabled = SMAppService.mainApp.status == .enabled
-            if settings.launchAtLogin != enabled {
-                var next = settings
-                next.launchAtLogin = enabled
+            if let existing = FileManager.default.contents(atPath: settingsPath) {
+                if let data = SettingsFile.settingLaunchAtLogin(enabled, in: existing) {
+                    try? data.write(to: URL(fileURLWithPath: settingsPath), options: .atomic)
+                }
+            } else if !enabled {
+                var next = GeniuzSettings()
+                next.launchAtLogin = false
                 saveSettings(next)
             }
             return
         }
         writeMarker(welcomedMarker)
-        applyLaunchAtLogin(settings.launchAtLogin)
+        if let current = current {
+            applyLaunchAtLogin(current.launchAtLogin)
+        }
         openDashboard()
     }
 
