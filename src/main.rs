@@ -9,14 +9,49 @@ use cli::{Cli, Command};
 use geniuz::db;
 use std::path::PathBuf;
 
+/// The first eight characters of an ID. Characters, not bytes: an ID read from a
+/// file someone else wrote can hold anything, and a cut inside a character panics.
+fn short8(id: &str) -> &str {
+    id.char_indices().nth(8).map_or(id, |(i, _)| &id[..i])
+}
+
+/// Text from a folder's file, as a terminal is given it: a memory's words, its ID or
+/// its time. Whoever wrote the file chose them, and a control character among them
+/// would act on the terminal: an escape sequence can rewrite lines already shown, set
+/// the window's title or fill the clipboard. Each is shown as U+FFFD, as in a folder's
+/// name, and so is a mark that reverses the text; a tab is left as it is, and so are the
+/// marks that set the direction of a run of Hebrew or Arabic text (U+200E, U+200F,
+/// U+061C), which people writing those languages type and which move nothing beyond
+/// their own line. One line at a time, whether or not the output is a terminal. Never
+/// for --json, which escapes them, or for what the MCP server returns.
+fn on_screen(line: &str) -> String {
+    geniuz::folders::as_shown(line, &['\t', '\u{200E}', '\u{200F}', '\u{061C}'])
+}
+
 /// The command `watch --exec` runs for one memory, and the variables it runs
-/// with. A memory's words are data: they reach the shell as environment
-/// variables, never as part of the command it parses, so an apostrophe cannot
-/// break the command and shell syntax in a memory cannot run. Every byte
-/// arrives intact.
-fn watch_exec_command(template: &str, e: &geniuz::db::MemoryEntry) -> (String, Vec<(&'static str, String)>) {
-    let uuid_short = &e.memory_uuid[..8.min(e.memory_uuid.len())];
-    let parent_short = e.parent_uuid.as_deref().map(|p| &p[..8.min(p.len())]).unwrap_or("");
+/// with. A memory's words, and its ID, time and parent, are data: they reach the
+/// shell as environment variables, never as part of the command it parses, so an
+/// apostrophe cannot break the command and shell syntax in a memory cannot run.
+/// The ID and time count too, because whoever can write the folder's file chooses
+/// them. Every byte arrives intact, as long as the memory fits the system's limit on
+/// a command's environment (see run_watch_exec).
+///
+/// A placeholder becomes `${GENIUZ_...}`, which the shell expands without parsing the
+/// value. Text inside single quotes is often a command of its own for a second
+/// program, as in `sh -c '...'`, `ssh host '...'`, `osascript -e '...'` or
+/// `sqlite3 db '...'`, and that program parses whatever is in it. So a value is put
+/// there only when it cannot be read as code:
+/// - {gist}, {content} and {json} stay `${GENIUZ_...}` inside single quotes, just
+///   as 5.2.0 left them. A shell run by the command expands it; any other program
+///   gets that text.
+/// - {uuid}, {parent} and {created_at}, which 5.2.0 pasted in as text, become
+///   `'"${GENIUZ_...}"'` there: the quote is closed, the variable given in double
+///   quotes and the quote opened again, so `'{"id":"{uuid}"}'` still gives the value.
+///   This is done only for a value that holds nothing but what a Geniuz ID or time
+///   holds. Any other value is an error, and the command is not run for that memory.
+fn watch_exec_command(template: &str, e: &geniuz::db::MemoryEntry) -> Result<(String, Vec<(&'static str, String)>), String> {
+    let uuid_short = short8(&e.memory_uuid);
+    let parent_short = e.parent_uuid.as_deref().map(short8).unwrap_or("");
     let content = e.content.as_deref().unwrap_or("");
     let json = serde_json::json!({
         "uuid": uuid_short,
@@ -25,19 +60,141 @@ fn watch_exec_command(template: &str, e: &geniuz::db::MemoryEntry) -> (String, V
         "created_at": &e.created_at,
         "parent": parent_short,
     });
-    let cmd = template
-        .replace("{uuid}", uuid_short)
-        .replace("{created_at}", &e.created_at)
-        .replace("{parent}", parent_short)
-        .replace("{gist}", "${GENIUZ_GIST}")
-        .replace("{content}", "${GENIUZ_CONTENT}")
-        .replace("{json}", "${GENIUZ_JSON}");
     let vars = vec![
         ("GENIUZ_GIST", e.gist.clone()),
         ("GENIUZ_CONTENT", content.to_string()),
         ("GENIUZ_JSON", json.to_string()),
+        ("GENIUZ_UUID", uuid_short.to_string()),
+        ("GENIUZ_CREATED_AT", e.created_at.clone()),
+        ("GENIUZ_PARENT", parent_short.to_string()),
     ];
-    (cmd, vars)
+    let cmd = expand_exec_template(template, |p, var, single| {
+        if !single || !EXEC_IDS_AND_TIMES.contains(&var) {
+            return Ok(format!("${{{var}}}"));
+        }
+        let value = vars.iter().find(|(k, _)| *k == var).map_or("", |(_, v)| v.as_str());
+        if value.chars().all(|c| c.is_ascii_hexdigit() || "-:. TZ+".contains(c)) {
+            Ok(format!("'\"${{{var}}}\"'"))
+        } else {
+            Err(format!(
+                "the command was not run for memory {}: its {p} holds characters that no Geniuz ID or time has, and inside single quotes they would become part of what a program reads as its command",
+                short8(&e.memory_uuid)
+            ))
+        }
+    })?;
+    Ok((cmd, vars))
+}
+
+/// The placeholders whose values 5.2.0 pasted into the command as text.
+const EXEC_IDS_AND_TIMES: [&str; 3] = ["GENIUZ_UUID", "GENIUZ_CREATED_AT", "GENIUZ_PARENT"];
+
+/// Reads an `--exec` template quote by quote and puts `each(placeholder, variable,
+/// inside_single_quotes)` in place of each placeholder. Inside single quotes only the
+/// closing quote counts. Outside them a backslash escapes the next character, and
+/// inside double quotes a single quote is an ordinary character. A '#' that starts a
+/// word outside quotes begins a comment, which runs to the end of the line.
+///
+/// This is not a whole shell parser. It does not know here-documents, `$'...'`, or
+/// quotes nested inside `$(...)` or backquotes within double quotes, so a quote in
+/// one of those can make it read the rest of the template the wrong way round. Only
+/// {uuid}, {created_at} and {parent} depend on what it reads, and their values are
+/// given in single quotes only when they hold what a Geniuz ID or time holds, so a
+/// misreading can put stray quotes around such a value, or leave the variable's name
+/// in its place, but never runs it.
+fn expand_exec_template(
+    template: &str,
+    mut each: impl FnMut(&'static str, &'static str, bool) -> Result<String, String>,
+) -> Result<String, String> {
+    const PLACEHOLDERS: [(&str, &str); 6] = [
+        ("{uuid}", "GENIUZ_UUID"),
+        ("{created_at}", "GENIUZ_CREATED_AT"),
+        ("{parent}", "GENIUZ_PARENT"),
+        ("{gist}", "GENIUZ_GIST"),
+        ("{content}", "GENIUZ_CONTENT"),
+        ("{json}", "GENIUZ_JSON"),
+    ];
+    let mut cmd = String::with_capacity(template.len());
+    let (mut single, mut double, mut escaped, mut comment) = (false, false, false, false);
+    // Whether the last character ended a word, so that a '#' here starts a comment.
+    let mut word_start = true;
+    let mut rest = template;
+    while let Some(c) = rest.chars().next() {
+        if let Some((p, var)) = PLACEHOLDERS.iter().find(|(p, _)| rest.starts_with(p)) {
+            cmd.push_str(&each(p, var, single)?);
+            escaped = false;
+            word_start = false;
+            rest = &rest[p.len()..];
+            continue;
+        }
+        let plain = !single && !double && !escaped;
+        if comment {
+            comment = c != '\n';
+        } else if single {
+            single = c != '\'';
+        } else if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            double = !double;
+        } else if c == '\'' && !double {
+            single = true;
+        } else if c == '#' && !double && word_start {
+            comment = true;
+        }
+        word_start = plain && " \t\n;&|()<>".contains(c);
+        cmd.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    Ok(cmd)
+}
+
+/// Run `watch --exec` for one memory. Every variable is set, as it always was. If
+/// the command cannot start because a large memory passed the system's limit on a
+/// command's environment (its content is in it twice, once in the JSON), it is tried
+/// once more without GENIUZ_CONTENT and GENIUZ_JSON, the two that hold the words,
+/// unless the command names them; every other variable is kept, whether the command
+/// names it or not, and stderr says which were left out. A command that never started
+/// has not run, so it is not run twice. One that could not start for any other reason
+/// is not tried again: a script that reads GENIUZ_JSON without naming it would
+/// otherwise run with no memory at all.
+///
+/// A command that names {content} or {json} cannot be given a memory past that limit
+/// (about 128 KiB on Linux, about half a MiB on macOS): it is reported on stderr,
+/// and watch goes on to the next memory.
+fn run_watch_exec(template: &str, e: &geniuz::db::MemoryEntry) -> std::io::Result<std::process::ExitStatus> {
+    let (cmd, vars) = watch_exec_command(template, e)
+        .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+    let run = |vars: &[(&str, String)]| {
+        let mut sh = std::process::Command::new("sh");
+        sh.arg("-c").arg(&cmd).envs(vars.iter().map(|(k, v)| (*k, v)));
+        geniuz::private::as_the_person(&mut sh).status()
+    };
+    const WORDS: [&str; 2] = ["GENIUZ_CONTENT", "GENIUZ_JSON"];
+    match run(&vars) {
+        Err(err) if err.kind() == std::io::ErrorKind::ArgumentListTooLong && WORDS.iter().any(|k| !cmd.contains(k)) => {
+            let (kept, left_out): (Vec<_>, Vec<_>) = vars.into_iter().partition(|(k, _)| !WORDS.contains(k) || cmd.contains(k));
+            let left_out: Vec<_> = left_out.iter().map(|(k, _)| *k).collect();
+            eprintln!("[watch] Memory {} is too large to pass whole: the command runs without its words ({})", short8(&e.memory_uuid), left_out.join(" and "));
+            run(&kept)
+        }
+        r => r,
+    }
+}
+
+/// Where `watch --since` starts: after the memory it names. recall and recent take a
+/// time with --since, and "7d" is also the start of some memories' IDs, so a time is
+/// refused here rather than matched against IDs. Eight or more hex digits are an ID
+/// even when they could be read as a time.
+fn watch_start(db: &db::DatabaseManager, id: &str) -> Result<(String, i64), String> {
+    let could_be_an_id = id.len() >= 8 && id.chars().all(|c| c.is_ascii_hexdigit());
+    if !could_be_an_id && geniuz::window::Window::parse(Some(id), None).is_ok() {
+        return Err(format!(
+            "watch --since takes a memory, the last one you saw (a UUID or an address such as 13625F6B:9D778206), not a time: \"{}\" reads as a time. recall and recent take a time with --since.",
+            id
+        ));
+    }
+    db.position_of(id)?.ok_or_else(|| format!("Memory not found: {}", id))
 }
 
 fn main() {
@@ -48,6 +205,13 @@ fn main() {
 
     let cli = Cli::from_arg_matches(&Cli::build().get_matches())
         .expect("Failed to parse arguments");
+
+    // Before the data directory is looked at: a GENIUZ_HOME that is not a full path
+    // would put it under whatever directory this started in.
+    if let Some(why) = geniuz::data_dir_refused() {
+        eprintln!("{}", why);
+        std::process::exit(1);
+    }
 
     // A data directory left open by an earlier version is closed. This comes after the
     // arguments are read, so `--version` and `--help`, which answer and exit above, change
@@ -63,7 +227,9 @@ fn main() {
             if !output.is_empty() { println!("{}", output); }
         }
         Err(e) => {
-            eprintln!("{}", e);
+            // An error can carry what a folder's file holds, such as the IDs an
+            // ambiguous prefix matches.
+            eprintln!("{}", e.split('\n').map(on_screen).collect::<Vec<_>>().join("\n"));
             std::process::exit(1);
         }
     }
@@ -119,7 +285,7 @@ fn launch_dashboard() -> Result<(), String> {
                 return Ok(());
             }
         }
-        return Err("Geniuz Dashboard not found. Install the .deb/.rpm/.AppImage from https://geniuz.life".into());
+        return Err("Geniuz Dashboard not found. Install the .deb or the AppImage from https://geniuz.life".into());
     }
     #[cfg(target_os = "windows")]
     {
@@ -236,7 +402,7 @@ fn recall_grep(
     let (pool, count) = match thread {
         Some(id) => {
             let t = db.thread_in(id, window, 1)?;
-            let label = format!("thread {} · root {}", id.trim().to_uppercase(), &t.root[..8.min(t.root.len())]);
+            let label = format!("thread {} · root {}", id.trim().to_uppercase(), short8(&t.root));
             (Some(label), Some(t.total))
         }
         None => (None, db.count_in(window).ok()),
@@ -247,7 +413,7 @@ fn recall_grep(
     };
     if json {
         let hits: Vec<serde_json::Value> = dig.hits.iter().map(|h| serde_json::json!({
-            "uuid": &h.memory_uuid[..8.min(h.memory_uuid.len())], "created_at": h.created_at, "line": h.line,
+            "uuid": short8(&h.memory_uuid), "created_at": h.created_at, "line": h.line,
         })).collect();
         return Ok(serde_json::to_string_pretty(&serde_json::json!({
             "ok": true, "action": "grep", "lines": dig.lines, "memories": dig.memories,
@@ -255,15 +421,15 @@ fn recall_grep(
         })).unwrap());
     }
     if dig.hits.is_empty() {
-        return Ok(format!("No lines found.\n{scope}"));
+        return Ok(format!("No lines found.\n{}", on_screen(&scope)));
     }
-    let mut lines: Vec<String> = dig.hits.iter().map(|h| format!(
-        "{} · {} · {}", &h.memory_uuid[..8.min(h.memory_uuid.len())], shorten_ts(&h.created_at), h.line,
-    )).collect();
+    let mut lines: Vec<String> = dig.hits.iter().map(|h| on_screen(&format!(
+        "{} · {} · {}", short8(&h.memory_uuid), shorten_ts(&h.created_at), h.line,
+    ))).collect();
     let found: Vec<&str> = dig.hits.iter().map(|h| h.line.as_str()).collect();
     let own: Vec<String> = dig.hits.iter().map(|h| h.memory_uuid.clone()).collect();
     lines.extend(geniuz::dig::Harvest::of(&found, &terms.describe(), &own).resolving(db).lines());
-    lines.push(scope);
+    lines.push(on_screen(&scope));
     Ok(lines.join("\n"))
 }
 
@@ -280,25 +446,26 @@ fn recall_thread(
         }
     }
     db.mark_images(&mut thread.entries);
-    let label = format!("thread {} · root {}", id.trim().to_uppercase(), &thread.root[..8.min(thread.root.len())]);
+    let label = format!("thread {} · root {}", id.trim().to_uppercase(), short8(&thread.root));
     let shown = if thread.entries.len() < thread.total {
         format!("oldest {} shown", thread.entries.len())
     } else {
         "oldest first".to_string()
     };
-    let scope = geniuz::window::scope_line(Some(&label), thread.total, window, &shown);
+    // The root's ID comes from the folder's file, so this line is shown as the others are.
+    let scope = on_screen(&geniuz::window::scope_line(Some(&label), thread.total, window, &shown));
 
     if json {
         let data: Vec<serde_json::Value> = thread.entries.iter().map(|e| {
-            let mut v = serde_json::json!({ "uuid": &e.memory_uuid[..8], "gist": e.gist, "created_at": e.created_at });
-            if let Some(ref p) = e.parent_uuid { v["parent"] = serde_json::json!(&p[..8.min(p.len())]); }
+            let mut v = serde_json::json!({ "uuid": short8(&e.memory_uuid), "gist": e.gist, "created_at": e.created_at });
+            if let Some(ref p) = e.parent_uuid { v["parent"] = serde_json::json!(short8(p)); }
             if let Some(ref c) = e.content { v["content"] = serde_json::json!(c); }
                     if e.images_unavailable > 0 && e.content.is_some() { v["images_unavailable"] = serde_json::json!(e.images_unavailable); }
             if !e.images.is_empty() { v["images"] = serde_json::json!(e.images); }
             v
         }).collect();
         return Ok(serde_json::to_string_pretty(&serde_json::json!({
-            "ok": true, "action": "thread", "root": &thread.root[..8.min(thread.root.len())],
+            "ok": true, "action": "thread", "root": short8(&thread.root),
             "total": thread.total, "count": data.len(), "memories": data,
             "searched": { "thread": id, "since": window.since_label, "until": window.until_label },
         })).unwrap());
@@ -310,12 +477,12 @@ fn recall_thread(
     let mut lines = Vec::new();
     for e in &thread.entries {
         let parent = e.parent_uuid.as_deref()
-            .map(|p| format!(" <- {}", &p[..8.min(p.len())])).unwrap_or_default();
+            .map(|p| format!(" <- {}", short8(p))).unwrap_or_default();
         let mark = if e.content.is_some() { e.image_mark_opened() } else { e.image_mark() };
-        lines.push(format!("{} | {} | {}{}{}", &e.memory_uuid[..8], shorten_ts(&e.created_at), e.gist, parent, mark));
+        lines.push(on_screen(&format!("{} | {} | {}{}{}", short8(&e.memory_uuid), shorten_ts(&e.created_at), geniuz::gist::one_line(&e.gist), parent, mark)));
         if let Some(ref content) = e.content {
             for line in content.lines() {
-                lines.push(format!("           {}", line));
+                lines.push(format!("           {}", on_screen(line)));
             }
             lines.push(String::new());
         }
@@ -345,18 +512,18 @@ fn scope_json(db: &db::DatabaseManager, window: &geniuz::window::Window, mode: &
 
 /// `recall --all`: every folder, merged, each result labelled with its address.
 fn recall_all(
-    query: Option<&str>, keyword: bool, full: bool,
+    query: Option<&str>, full: bool,
     window: &geniuz::window::Window, limit: usize, json: bool,
 ) -> Result<String, String> {
     use geniuz::folders::{search_across, Registry, Search};
     let reg = Registry::from_env();
     let backend = match query {
-        Some(_) if !keyword => geniuz::embedding::create_backend().ok(),
+        Some(q) => geniuz::embedding::search_backend(q).ok(),
         _ => None,
     };
     let (search, mode) = match query {
         None => (Search::Recent, "recent".to_string()),
-        Some(q) if keyword || backend.is_none() => (Search::Keyword(q), format!("keyword \"{q}\"")),
+        Some(q) if backend.is_none() => (Search::Keyword(q), format!("keyword \"{q}\"")),
         Some(q) => (Search::Semantic(q, backend.as_deref()), geniuz::dig::semantic_mode(q)),
     };
     let found = search_across(&reg, &search, window, limit);
@@ -382,8 +549,9 @@ fn recall_all(
         }).collect();
         return serde_json::to_string_pretty(&serde_json::json!({
             "ok": true, "action": "recall", "count": data.len(), "memories": data,
-            "searched": { "folders": found.searched, "memories": found.memories, "mode": mode },
+            "searched": { "folders": found.searched, "memories": found.memories, "mode": mode, "since": window.since_label, "until": window.until_label },
             "skipped": found.skipped,
+            "folders_not_searched": found.not_searched.iter().map(|(folder, reason)| serde_json::json!({ "folder": folder, "reason": reason })).collect::<Vec<_>>(),
         })).map_err(|e| e.to_string());
     }
 
@@ -392,9 +560,9 @@ fn recall_all(
         let score = h.entry.score.map(|s| format!(" ({:.3})", s)).unwrap_or_default();
         let words = content(h);
         let mark = if words.is_some() { h.entry.image_mark_opened() } else { h.entry.image_mark() };
-        lines.push(format!("{} | {} | {} | {}{}{}", h.address(), h.folder.name, shorten_ts(&h.entry.created_at), h.entry.gist, score, mark));
+        lines.push(on_screen(&format!("{} | {} | {} | {}{}{}", h.address(), h.folder.name, shorten_ts(&h.entry.created_at), geniuz::gist::one_line(&h.entry.gist), score, mark)));
         if let Some(c) = words {
-            lines.extend(c.lines().map(|l| format!("           {}", l)));
+            lines.extend(c.lines().map(|l| format!("           {}", on_screen(l))));
             lines.push(String::new());
         }
     }
@@ -404,7 +572,16 @@ fn recall_all(
     if !found.skipped.is_empty() {
         lines.push(format!("Couldn't read: {}", found.skipped.join(", ")));
     }
-    lines.push(format!("searched: {} · {} · {}", geniuz::dig::count(found.searched, "folder", "folders"), geniuz::dig::count(found.memories, "memory", "memories"), mode));
+    // A path comes from a directory's name, which whoever made it chose, as --grep's
+    // lines are shown.
+    lines.extend(mcp::not_searched_lines(&found.not_searched).iter().map(|l| on_screen(l)));
+    let mut scope = format!("searched: {} · {} · {}", geniuz::dig::count(found.searched, "folder", "folders"), geniuz::dig::count(found.memories, "memory", "memories"), mode);
+    // A window goes at the end, where a script that reads this line's parts by
+    // position doesn't meet it, so a bounded listing doesn't read as one of all time.
+    if !window.is_all() {
+        scope.push_str(&format!(" · {}", window.describe()));
+    }
+    lines.push(scope);
     Ok(lines.join("\n"))
 }
 
@@ -418,14 +595,329 @@ pub fn shorten_ts(ts: &str) -> String {
         let utc: DateTime<Utc> = DateTime::from_naive_utc_and_offset(naive, Utc);
         return utc.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string();
     }
-    // Fallback: no timezone conversion possible; keep the old truncation behavior.
-    if ts.len() >= 16 { ts[..16].to_string() } else { ts.to_string() }
+    // Fallback: no timezone conversion possible; keep the old truncation behavior,
+    // by characters: a time read from a file written elsewhere can hold anything.
+    ts.chars().take(16).collect()
+}
+
+/// The `-f` a printed command needs to reach the same folder again. None when no
+/// folder was named, since the same lookup finds it again; the name as typed when
+/// every shell reads it as one plain word; otherwise the folder's 8-character ID.
+fn folder_flag_for(named: Option<&str>, short_id: impl FnOnce() -> Option<String>) -> String {
+    let Some(name) = named else { return String::new() };
+    let plain = name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    if plain {
+        return format!("-f {name} ");
+    }
+    format!("-f {} ", short_id().unwrap_or_else(|| "<folder>".to_string()))
+}
+
+/// A file's path as a printed command needs it: as typed when every shell reads it as
+/// one plain word; in double quotes when it holds nothing that a POSIX shell, cmd.exe or
+/// PowerShell reads differently there (a space or an apostrophe is fine); otherwise
+/// `<file>`, to be put in by hand.
+fn file_word_for(path: &str) -> String {
+    let plain = path.starts_with(|c: char| c.is_ascii_alphanumeric() || "._/".contains(c))
+        && path.chars().all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c));
+    if plain {
+        return path.to_string();
+    }
+    let quotable = path.starts_with(|c: char| c != '-')
+        && !path.ends_with('\\')
+        && !path.contains("\\\\")
+        && !path.contains(['"', '$', '`', '%', '!'])
+        && on_screen(path) == path;
+    if quotable { format!("\"{path}\"") } else { "<file>".to_string() }
 }
 
 /// The skill, carrying the version of the binary that prints it, so an agent can tell
 /// when its instructions are older than its tool. Stamped here, never typed by hand.
 fn skill_text() -> String {
     include_str!("../skills/SKILL.md").replace("{{GENIUZ_VERSION}}", env!("CARGO_PKG_VERSION"))
+}
+
+// Prose-format allowlist. Non-prose files (CSS, HTML, JS, binaries) produce
+// noisy embeddings that pollute semantic recall across the whole store.
+// The embedding model is trained on paraphrase similarity for natural language,
+// not content-type classification — so our only honest gate is extension-based.
+// --force bypasses the check for users who know what they're doing.
+const PROSE_EXTENSIONS: &[&str] = &["md", "markdown", "txt", "rst", "org"];
+fn is_prose_ext(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| PROSE_EXTENSIONS.iter().any(|p| p.eq_ignore_ascii_case(e)))
+        .unwrap_or(false)
+}
+
+/// What `capture` finds among the paths it was given.
+#[derive(Default)]
+struct CaptureFound {
+    /// The files it reads.
+    files: Vec<PathBuf>,
+    /// Files it refuses, for their extension.
+    rejected: Vec<PathBuf>,
+    /// Subfolders it does not read.
+    subdirs: Vec<PathBuf>,
+    /// Links found in a directory, which it does not follow.
+    links: Vec<PathBuf>,
+    /// Paths given that it could not find or read, or that were named and refused for
+    /// their extension, each with why.
+    missing: Vec<(PathBuf, String)>,
+}
+
+/// The files `capture` reads from the paths it was given, and what it leaves out.
+fn capture_find(paths: &[String], force: bool) -> CaptureFound {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut rejected: Vec<PathBuf> = Vec::new();
+    // A directory is read one level deep: memories can't be removed, so a whole
+    // tree is never taken in by accident. Subfolders are named, not passed over,
+    // except hidden ones (.git, .obsidian), which are tool state, not documents.
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    let mut missing: Vec<(PathBuf, String)> = Vec::new();
+    let mut links: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        let path = PathBuf::from(p);
+        if path.is_dir() {
+            match std::fs::read_dir(&path) {
+                Ok(entries) => {
+                    for entry in entries.flatten() {
+                        let ep = entry.path();
+                        // A link is not followed: it can lead out of the directory (a
+                        // cloned repository can hold one to a file of secrets), and what
+                        // is kept can't be removed. Named on its own, it is read.
+                        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
+                            links.push(ep);
+                        } else if ep.is_dir() {
+                            if !entry.file_name().to_string_lossy().starts_with('.') {
+                                subdirs.push(ep);
+                            }
+                        } else if ep.is_file() {
+                            if force || is_prose_ext(&ep) {
+                                files.push(ep);
+                            } else {
+                                rejected.push(ep);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[capture] Failed to read directory {}: {}", path.display(), e);
+                    missing.push((path, format!("couldn't read the directory: {}", e)));
+                }
+            }
+        } else if path.is_file() {
+            if force || is_prose_ext(&path) {
+                files.push(path);
+            } else {
+                // Named on its own, it was asked for: not capturing it fails the
+                // capture, as a path not found does.
+                missing.push((path.clone(), "refused for its extension (--force captures it)".to_string()));
+                rejected.push(path);
+            }
+        } else {
+            eprintln!("[capture] Not found: {}", path.display());
+            missing.push((path, "not found".to_string()));
+        }
+    }
+    // A file named and also found in its directory is kept once, whichever way each
+    // was spelled (./a.md and a.md, or a full path and a relative one).
+    files.sort();
+    files.dedup();
+    let mut seen = std::collections::HashSet::new();
+    files.retain(|f| seen.insert(std::fs::canonicalize(f).unwrap_or_else(|_| f.clone())));
+    subdirs.sort();
+    links.sort();
+    CaptureFound { files, rejected, subdirs, links, missing }
+}
+
+/// Stands in for a search model that couldn't load: each memory is kept without its
+/// meaning, as keep keeps it, and found by its words.
+struct WithoutMeaning(String);
+impl geniuz::embedding::EmbeddingBackend for WithoutMeaning {
+    fn embed(&self, _text: &str) -> Result<Vec<f32>, String> { Err(self.0.clone()) }
+    fn name(&self) -> &str { "none" }
+}
+
+/// Keep each file in `db`, as `capture` does once the files are found, with the
+/// search model `load` gives. `missing` are the paths given that weren't found.
+/// Anything not kept fails the capture, so a script notices, and is named: what was
+/// kept stays kept, so only those files are to be captured again.
+fn capture_files(
+    db: &db::DatabaseManager, files: &[PathBuf], missing: &[(PathBuf, String)], split: bool, prefix: &str,
+    load: fn() -> Result<Box<dyn geniuz::embedding::EmbeddingBackend>, String>,
+) -> Result<String, String> {
+    // A write never fails just because the search model is unavailable: keep says so
+    // and keeps, and so does capture, once rather than for every file.
+    let (backend, loaded): (Box<dyn geniuz::embedding::EmbeddingBackend>, bool) = match load() {
+        Ok(b) => (b, true),
+        Err(e) => {
+            eprintln!("[capture] {}. Each file is still kept, and found by its words.", e);
+            (Box::new(WithoutMeaning(e)), false)
+        }
+    };
+    let mut created = 0usize;
+    // Kept without their meaning, for whatever reason: only then is a backfill of use,
+    // and not when a model that loaded refused them, since it would refuse it too.
+    let mut unembedded = 0usize;
+    let mut refused: Option<String> = None;
+    let mut note = |r: &db::KeepResult| if !r.embedded {
+        unembedded += 1;
+        if loaded && refused.is_none() { refused = r.why_not_embedded.clone(); }
+    };
+    let mut errors = 0usize;
+    let mut not_captured: Vec<(PathBuf, String)> = missing.to_vec();
+    // A file kept whole whose sections were not all kept: how many weren't, of how many, and why.
+    let mut in_part: Vec<(PathBuf, usize, usize, String)> = Vec::new();
+
+    for file_path in files {
+        let content = match std::fs::read_to_string(file_path) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[capture] Failed to read {}: {}", file_path.display(), e);
+                errors += 1;
+                not_captured.push((file_path.clone(), e.to_string()));
+                continue;
+            }
+        };
+        let content = content.trim();
+        if content.is_empty() {
+            eprintln!("[capture] Nothing to keep in {}: it is empty", file_path.display());
+            continue;
+        }
+
+        let filename = file_path.file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+
+        if split {
+            let mut sections = adapter::split_sections(content);
+            // One section or none is the whole file again: it is kept once, not twice.
+            if sections.len() < 2 {
+                eprintln!("[capture] {} has no sections to split: kept whole", file_path.display());
+                sections.clear();
+            }
+            let root_gist = format!("{}capture: {}", prefix, filename);
+            let root_uuid = match db.keep_with_backend(content, &root_gist, None, Some(backend.as_ref())) {
+                Ok(result) => {
+                    created += 1;
+                    note(&result);
+                    result.uuid
+                }
+                Err(e) => {
+                    eprintln!("[capture] Failed to keep {}: {}", file_path.display(), e);
+                    errors += 1;
+                    not_captured.push((file_path.clone(), e));
+                    continue;
+                }
+            };
+            let mut sections_failed: Vec<String> = Vec::new();
+            for (i, section) in sections.iter().enumerate() {
+                let gist = match &section.header {
+                    Some(h) => format!("{}capture: {}: {}", prefix, filename, h),
+                    None => format!("{}capture: {} (section {})", prefix, filename, i + 1),
+                };
+                match db.keep_with_backend(&section.content, &gist, Some(&root_uuid), Some(backend.as_ref())) {
+                    Ok(r) => { created += 1; note(&r); }
+                    Err(e) => {
+                        eprintln!("[capture] Failed to keep {}, section {}: {}", file_path.display(), i + 1, e);
+                        errors += 1;
+                        sections_failed.push(e);
+                    }
+                }
+            }
+            if let Some(why) = sections_failed.first() {
+                in_part.push((file_path.clone(), sections_failed.len(), sections.len(), why.clone()));
+            }
+        } else {
+            let gist = format!("{}capture: {}", prefix, filename);
+            match db.keep_with_backend(content, &gist, None, Some(backend.as_ref())) {
+                Ok(r) => { created += 1; note(&r); }
+                Err(e) => {
+                    eprintln!("[capture] Failed to keep {}: {}", file_path.display(), e);
+                    errors += 1;
+                    not_captured.push((file_path.clone(), e));
+                }
+            }
+        }
+    }
+
+    let complete = not_captured.is_empty() && in_part.is_empty();
+    let mut lines = vec![
+        format!("\n{} Captured: {} memories from {} file(s)", if complete { "✅" } else { "⚠️ " }, created, files.len()),
+    ];
+    if errors > 0 {
+        lines.push(format!("⚠️  {} errors (see above)", errors));
+    }
+    // No backfill is advised where the engine can't run it, as keep says.
+    if unembedded > 0 {
+        lines.push(match (&refused, geniuz::embedding::meaning_cannot_run()) {
+            (Some(why), _) => format!("Found by their words: the search model didn't embed them: {}.", why),
+            (None, Some(_)) => "Found by their words: the built-in search model isn't running on this computer ('geniuz status' says why).".to_string(),
+            (None, None) => "Run 'geniuz backfill' to enable semantic search.".to_string(),
+        });
+    }
+    if complete {
+        return Ok(lines.join("\n"));
+    }
+    if !not_captured.is_empty() {
+        lines.push("Not captured:".to_string());
+        lines.extend(not_captured.iter().map(|(p, why)| format!("  {}: {}", p.display(), why)));
+    }
+    if !in_part.is_empty() {
+        lines.push("Captured in part:".to_string());
+        lines.extend(in_part.iter().map(|(p, failed, of, why)| format!("  {}: {} of {} sections not kept ({})", p.display(), failed, of, why)));
+    }
+    Err(lines.join("\n"))
+}
+
+/// What `backfill --all` says of what it did.
+fn backfill_all_text(report: geniuz::folders::BackfillReport) -> Result<String, String> {
+    let mut lines: Vec<String> = report.done.iter().map(|d| format!(
+        "[backfill] {}: {} memories, {} gists{}", d.name, d.bodies, d.gists,
+        if d.failed > 0 { format!(", {} failed", d.failed) } else { String::new() }
+    )).collect();
+    // A folder whose memories failed is not done either, and is said with its reason.
+    let failed: Vec<String> = report.done.iter().filter(|d| d.failed > 0).map(|d| format!(
+        "  {}: {} failed: {}", d.name, d.failed, d.why.as_deref().unwrap_or("no reason was given")
+    )).collect();
+    if report.skipped.is_empty() && failed.is_empty() {
+        if lines.is_empty() {
+            return Ok("All memories cached.".to_string());
+        }
+        return Ok(lines.join("\n"));
+    }
+    // Some folders were not read or not finished: never "all cached", and an error,
+    // so a script notices.
+    lines.push("[backfill] Not done:".to_string());
+    lines.extend(report.skipped.iter().map(|(name, why)| format!("  {}: {}", name, why)));
+    lines.extend(failed);
+    Err(lines.join("\n"))
+}
+
+/// `backfill` in one folder, with the search model `load` gives.
+fn backfill_folder(
+    db: &db::DatabaseManager, load: fn() -> Result<Box<dyn geniuz::embedding::EmbeddingBackend>, String>,
+) -> Result<String, String> {
+    let todo = db.unembedded_memories()?.len() + db.ungisted_memories()?.len();
+    if todo == 0 {
+        return Ok("All memories cached.".to_string());
+    }
+    println!("[backfill] {} to embed...", todo);
+    let mut loaded: Option<std::rc::Rc<dyn geniuz::embedding::EmbeddingBackend>> = None;
+    let mut backend = || -> Result<std::rc::Rc<dyn geniuz::embedding::EmbeddingBackend>, String> {
+        if let Some(b) = &loaded { return Ok(b.clone()); }
+        let b: std::rc::Rc<dyn geniuz::embedding::EmbeddingBackend> = std::rc::Rc::from(load()?);
+        loaded = Some(b.clone());
+        Ok(b)
+    };
+    let (bodies, gists, failed, why) = db.backfill_with_reason(&mut backend)?;
+    let done = format!("[backfill] Done. {} memories and {} gists cached, {} failed.", bodies, gists, failed);
+    // Anything not made fails the backfill, so a script notices, with the reason.
+    match why {
+        Some(why) if failed > 0 => Err(format!("{}\n[backfill] Why the first one failed: {}", done, why)),
+        _ => Ok(done),
+    }
 }
 
 fn run(cli: Cli) -> Result<String, String> {
@@ -484,64 +976,19 @@ fn run(cli: Cli) -> Result<String, String> {
                 return Err("No files specified. Use 'geniuz capture <files...>'.".to_string());
             }
 
-            // Prose-format allowlist. Non-prose files (CSS, HTML, JS, binaries) produce
-            // noisy embeddings that pollute semantic recall across the whole store.
-            // The embedding model is trained on paraphrase similarity for natural language,
-            // not content-type classification — so our only honest gate is extension-based.
-            // --force bypasses the check for users who know what they're doing.
-            const PROSE_EXTENSIONS: &[&str] = &["md", "markdown", "txt", "rst", "org"];
-            fn is_prose_ext(path: &std::path::Path) -> bool {
-                path.extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| PROSE_EXTENSIONS.iter().any(|p| p.eq_ignore_ascii_case(e)))
-                    .unwrap_or(false)
-            }
-
-            let mut files: Vec<PathBuf> = Vec::new();
-            let mut rejected: Vec<PathBuf> = Vec::new();
-            // A directory is read one level deep: memories can't be removed, so a whole
-            // tree is never taken in by accident. Subfolders are named, not passed over,
-            // except hidden ones (.git, .obsidian), which are tool state, not documents.
-            let mut subdirs: Vec<PathBuf> = Vec::new();
-            for p in &paths {
-                let path = PathBuf::from(p);
-                if path.is_dir() {
-                    match std::fs::read_dir(&path) {
-                        Ok(entries) => {
-                            for entry in entries.flatten() {
-                                let ep = entry.path();
-                                if ep.is_dir() {
-                                    if !entry.file_name().to_string_lossy().starts_with('.') {
-                                        subdirs.push(ep);
-                                    }
-                                } else if ep.is_file() {
-                                    if force || is_prose_ext(&ep) {
-                                        files.push(ep);
-                                    } else {
-                                        rejected.push(ep);
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => eprintln!("[capture] Failed to read directory {}: {}", path.display(), e),
-                    }
-                } else if path.is_file() {
-                    if force || is_prose_ext(&path) {
-                        files.push(path);
-                    } else {
-                        rejected.push(path);
-                    }
-                } else {
-                    eprintln!("[capture] Not found: {}", path.display());
-                }
-            }
-            files.sort();
-            subdirs.sort();
+            let CaptureFound { files, rejected, subdirs, links, missing } = capture_find(&paths, force);
 
             if !subdirs.is_empty() {
                 eprintln!("[capture] {} subfolder(s) not read (capture reads one level; name a subfolder to include it):", subdirs.len());
                 for d in &subdirs {
                     eprintln!("  not read: {}/", d.display());
+                }
+            }
+
+            if !links.is_empty() {
+                eprintln!("[capture] {} link(s) not followed (a link in a directory can lead outside it; name the file itself to include it):", links.len());
+                for l in &links {
+                    eprintln!("  not followed: {}", l.display());
                 }
             }
 
@@ -567,77 +1014,16 @@ fn run(cli: Cli) -> Result<String, String> {
             let db = get_db_to_keep()?;
             if dry_run {
                 println!("\n--dry-run: no changes made.");
+                // A path the real run would not find fails the dry run too.
+                if !missing.is_empty() {
+                    let mut lines = vec!["Not captured:".to_string()];
+                    lines.extend(missing.iter().map(|(p, why)| format!("  {}: {}", p.display(), why)));
+                    return Err(lines.join("\n"));
+                }
                 return Ok(String::new());
             }
 
-            let backend = geniuz::embedding::create_backend()?;
-            let prefix = gist_prefix.as_deref().unwrap_or("");
-            let mut created = 0usize;
-            let mut errors = 0usize;
-
-            for file_path in &files {
-                let content = match std::fs::read_to_string(file_path) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        eprintln!("[capture] Failed to read {}: {}", file_path.display(), e);
-                        errors += 1;
-                        continue;
-                    }
-                };
-                let content = content.trim();
-                if content.is_empty() { continue; }
-
-                let filename = file_path.file_name()
-                    .map(|f| f.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "unknown".to_string());
-
-                if split {
-                    let sections = adapter::split_sections(content);
-                    let root_gist = format!("{}capture: {}", prefix, filename);
-                    let root_uuid = match db.keep_with_backend(content, &root_gist, None, Some(backend.as_ref())) {
-                        Ok(result) => {
-                            created += 1;
-                            result.uuid
-                        }
-                        Err(e) => {
-                            eprintln!("[capture] Failed: {}", e);
-                            errors += 1;
-                            continue;
-                        }
-                    };
-                    for (i, section) in sections.iter().enumerate() {
-                        let gist = match &section.header {
-                            Some(h) => format!("{}capture: {}: {}", prefix, filename, h),
-                            None => format!("{}capture: {} (section {})", prefix, filename, i + 1),
-                        };
-                        match db.keep_with_backend(&section.content, &gist, Some(&root_uuid), Some(backend.as_ref())) {
-                            Ok(_) => { created += 1; }
-                            Err(e) => {
-                                eprintln!("[capture] Failed: {}", e);
-                                errors += 1;
-                            }
-                        }
-                    }
-                } else {
-                    let gist = format!("{}capture: {}", prefix, filename);
-                    match db.keep_with_backend(content, &gist, None, Some(backend.as_ref())) {
-                        Ok(_) => { created += 1; }
-                        Err(e) => {
-                            eprintln!("[capture] Failed: {}", e);
-                            errors += 1;
-                        }
-                    }
-                }
-            }
-
-            let mut lines = vec![
-                format!("\n✅ Captured: {} memories from {} file(s)", created, files.len()),
-            ];
-            if errors > 0 {
-                lines.push(format!("⚠️  {} errors (see above)", errors));
-            }
-            lines.push("Run 'geniuz backfill' to enable semantic search.".to_string());
-            Ok(lines.join("\n"))
+            capture_files(&db, &files, &missing, split, gist_prefix.as_deref().unwrap_or(""), geniuz::embedding::create_backend)
         }
 
         Command::Keep { content, gist, parent, image, image_id, json } => {
@@ -647,28 +1033,54 @@ fn run(cli: Cli) -> Result<String, String> {
                 return Err("Only one thing can come from the pipe: the content (-c -) or one image (--image -). Give the others as files.".to_string());
             }
             // Resolve content: @file or stdin
+            let mut from_file = None;
             let resolved = if content == "-" {
                 use std::io::{IsTerminal, Read};
                 // Fail fast if stdin is an interactive terminal — otherwise read_to_string
                 // blocks indefinitely waiting for input, which is the silent-hang case when
                 // someone types `geniuz remember -c -` without piping or redirecting stdin.
                 if std::io::stdin().is_terminal() {
-                    return Err(
+                    // The pipe is not offered on Windows, for the reasons given where
+                    // words that begin with @ are refused, below.
+                    let through_the_pipe = if cfg!(windows) {
+                        ""
+                    } else {
+                        "\n    echo \"content\" | geniuz remember -c - -g \"...\""
+                    };
+                    return Err(format!(
                         "No content on stdin.\n  \
                          Use one of:\n    \
                            -c \"inline content\"\n    \
-                           -c @path/to/file\n    \
-                           echo \"content\" | geniuz remember -c - -g \"...\""
-                            .to_string()
-                    );
+                           -c @path/to/file{}",
+                        through_the_pipe
+                    ));
                 }
                 let mut buf = String::new();
                 std::io::stdin().read_to_string(&mut buf)
                     .map_err(|e| format!("Failed to read stdin: {}", e))?;
                 buf
             } else if let Some(path) = content.strip_prefix('@') {
-                std::fs::read_to_string(path)
-                    .map_err(|e| format!("Failed to read '{}': {}", path, e))?
+                // Words that begin with @ name a file. Said in the refusal, with the way
+                // to keep such words, and on stderr when a file was read. The first way
+                // given works in every shell: a space before the @, which keep trims.
+                // The pipe is for a POSIX shell, and is not offered on Windows: cmd.exe's
+                // echo keeps the quote marks, and Windows PowerShell 5.1 turns letters
+                // outside ASCII into question marks on the way through (both measured on
+                // Windows by a reviewer, 10 Dec 2026).
+                let through_the_pipe = if cfg!(windows) {
+                    ""
+                } else {
+                    "\n  or, in a shell such as bash or zsh, send them through the pipe:\n    \
+                     echo \"@...\" | geniuz keep -f <folder> -c - -g \"...\""
+                };
+                let words = std::fs::read_to_string(path).map_err(|e| format!(
+                    "Failed to read '{}': {}\n  \
+                     A leading @ in -c names a file to read. To keep words that begin with @, start them with a space, which is not kept:\n    \
+                     geniuz keep -f <folder> -c \" @...\" -g \"...\"{}",
+                    path, e, through_the_pipe
+                ))?;
+                from_file = Some(path.to_string());
+                words
             } else {
                 content
             };
@@ -697,26 +1109,37 @@ fn run(cli: Cli) -> Result<String, String> {
                 if !result.images.is_empty() {
                     out["images"] = serde_json::json!(result.images);
                 }
+                if let Some(path) = &from_file {
+                    out["content_file"] = serde_json::json!(path);
+                }
                 // Said in the JSON too, so a script knows the fix; absent when there's none.
                 if !result.embedded {
-                    out["note"] = match geniuz::embedding::meaning_cannot_run() {
-                        Some(_) => "Found by its words: the built-in search model isn't running on this computer ('geniuz status' says why).".into(),
-                        None => "Found by keywords only for now: run 'geniuz backfill' later to make it searchable by meaning.".into(),
+                    out["note"] = match (&result.why_not_embedded, geniuz::embedding::meaning_cannot_run()) {
+                        (Some(why), _) => format!("Found by its words: the search model didn't embed it: {}.", why).into(),
+                        (None, Some(_)) => "Found by its words: the built-in search model isn't running on this computer ('geniuz status' says why).".into(),
+                        (None, None) => "Found by keywords only for now: run 'geniuz backfill' later to make it searchable by meaning.".into(),
                     };
                 }
                 Ok(serde_json::to_string_pretty(&out).unwrap())
             } else {
-                let with = match result.images.len() {
+                // An image already in the folder keeps the ID its file gave it.
+                let with = on_screen(&match result.images.len() {
                     0 => String::new(),
                     1 => format!(", with image {}", result.images[0]),
                     n => format!(", with {} images: {}", n, result.images.join(" ")),
-                };
+                });
+                // On stderr, so stdout stays the one Kept line 5.2.0 printed, which
+                // scripts take the address from.
+                if let Some(path) = &from_file {
+                    eprintln!("The words came from the file: {}", path);
+                }
                 if result.embedded {
                     Ok(format!("✅ Kept {}{}", address, with))
                 } else {
-                    let how = match geniuz::embedding::meaning_cannot_run() {
-                        Some(_) => "found by its words: the built-in search model isn't running on this computer",
-                        None => "found by keywords only for now: run 'geniuz backfill' later",
+                    let how = match (&result.why_not_embedded, geniuz::embedding::meaning_cannot_run()) {
+                        (Some(why), _) => format!("found by its words: the search model didn't embed it: {}", why),
+                        (None, Some(_)) => "found by its words: the built-in search model isn't running on this computer".to_string(),
+                        (None, None) => "found by keywords only for now: run 'geniuz backfill' later".to_string(),
                     };
                     Ok(format!(
                         "✅ Kept {}{} ({})",
@@ -741,7 +1164,7 @@ fn run(cli: Cli) -> Result<String, String> {
             let Some((info, _)) = db.image(id)? else {
                 return Err(format!("No image {} in this folder. `geniuz image -f <folder>` lists them.", id.to_uppercase()));
             };
-            let short = info.image_uuid[..8].to_string();
+            let short = short8(&info.image_uuid).to_string();
             if info.unavailable {
                 return Err(format!("Image {short} is already unavailable, and stays that way: keep a new image in a reply instead."));
             }
@@ -756,16 +1179,21 @@ fn run(cli: Cli) -> Result<String, String> {
             // shown it; the second must carry the image's whole ID, which no list line
             // prints, so it can't be done in one step from a short ID alone.
             let Some(confirm) = confirm else {
-                let folder = IN_FOLDER.get().and_then(|f| f.clone()).unwrap_or_default();
-                let tail = match file { Some(f) => format!(" {f}"), None => String::new() };
+                // The line is run as printed, so it must reach the same folder and file
+                // from any shell, as the image show hint does.
+                let named = IN_FOLDER.get().and_then(|f| f.as_deref());
+                let folder = folder_flag_for(named, || {
+                    named.and_then(|f| geniuz::folders::Registry::from_env().find(f).ok()).map(|f| f.short_id())
+                });
+                let tail = match file { Some(f) => format!(" {}", file_word_for(f)), None => String::new() };
                 return Ok(format!(
                     "Nothing was changed. This would {doing} image {short} ({} x {}, kept {}), shown in {} {}: {}\n  \
                      Every one of them changes. An agent that looked at it before may still hold the old image.\n  \
                      It can't be undone, and it doesn't reach backups, exports, or what was already written about the image.\n\
                      To go ahead, once the folder's owner has seen this:\n  \
-                     geniuz image -f {folder} admin {doing} {short}{tail} --confirm {}",
-                    info.width, info.height, shorten_ts(&info.created_at), shown_in.len(),
-                    if shown_in.len() == 1 { "memory" } else { "memories" }, shown_in.join(" "), info.image_uuid
+                     geniuz image {folder}admin {doing} {short}{tail} --confirm {}",
+                    info.width, info.height, on_screen(&shorten_ts(&info.created_at)), shown_in.len(),
+                    if shown_in.len() == 1 { "memory" } else { "memories" }, on_screen(&shown_in.join(" ")), on_screen(&info.image_uuid)
                 ));
             };
             if !confirm.trim().eq_ignore_ascii_case(&info.image_uuid) {
@@ -805,11 +1233,11 @@ fn run(cli: Cli) -> Result<String, String> {
                         Some(at) => format!("  replaced {}", shorten_ts(at)),
                         None => String::new(),
                     };
-                    lines.push(format!(
+                    lines.push(on_screen(&format!(
                         "{}  {} x {}  {}  {}  in {} {}{}",
-                        &i.image_uuid[..8], i.width, i.height, kb(i.bytes), shorten_ts(&i.created_at),
+                        short8(&i.image_uuid), i.width, i.height, kb(i.bytes), shorten_ts(&i.created_at),
                         i.used_by, if i.used_by == 1 { "memory" } else { "memories" }, state
-                    ));
+                    )));
                 }
                 return Ok(lines.join("\n"));
             };
@@ -821,7 +1249,7 @@ fn run(cli: Cli) -> Result<String, String> {
                 if json {
                     return Ok(serde_json::to_string_pretty(&serde_json::json!({ "image_uuid": info.image_uuid, "unavailable": true })).unwrap());
                 }
-                let said = format!("Image {} is unavailable.", &info.image_uuid[..8]);
+                let said = format!("Image {} is unavailable.", short8(&info.image_uuid));
                 return if base64 || out.is_some() { Err(said) } else { Ok(said) };
             }
             let shown_in = db.memories_showing(&info.image_uuid)?;
@@ -865,25 +1293,39 @@ fn run(cli: Cli) -> Result<String, String> {
                 return Ok(serde_json::to_string_pretty(&v).unwrap());
             }
             let replaced = info.replaced_at.as_deref()
-                .map(|at| format!("\n  Replaced {} by the folder's owner: it may differ from what an earlier reader saw.", shorten_ts(at)))
+                .map(|at| format!("\n  Replaced {} by the folder's owner: it may differ from what an earlier reader saw.", on_screen(&shorten_ts(at))))
                 .unwrap_or_default();
+            let named = IN_FOLDER.get().and_then(|f| f.as_deref());
+            let folder = folder_flag_for(named, || {
+                named.and_then(|f| geniuz::folders::Registry::from_env().find(f).ok()).map(|f| f.short_id())
+            });
             Ok(format!(
-                "Image {}\n  {} x {}, {}, {}\n  A model spends about {} tokens to look at it.\n  Kept {}{}\n  Shown in: {}\n  To take it out: geniuz image {} -o <file>.webp",
-                &info.image_uuid[..8], info.width, info.height, kb(info.bytes), info.media_type, info.tokens,
-                shorten_ts(&info.created_at), replaced, shown_in.join(" "), &info.image_uuid[..8]
+                "Image {}\n  {} x {}, {}, {}\n  A model spends about {} tokens to look at it.\n  Kept {}{}\n  Shown in: {}\n  To take it out: geniuz image {}{} -o <file>.webp",
+                short8(&info.image_uuid), info.width, info.height, kb(info.bytes), on_screen(&info.media_type), info.tokens,
+                on_screen(&shorten_ts(&info.created_at)), replaced, on_screen(&shown_in.join(" ")), folder, short8(&info.image_uuid)
             ))
         }
 
         Command::Recall { query, all, thread, grep, random, keyword: _, full, limit, since, until, json } => {
             // --keyword is still accepted so older scripts run, and does nothing: one
             // search reads a query by meaning and by its words together (5.1.6).
-            let keyword = false;
-            if query.as_deref() == Some("help") {
+            // `recall help` on its own shows recall's help. With anything else given it
+            // is a search for the word, so a script's --json still gets JSON.
+            let alone = !(all || random || full || json || since.is_some() || until.is_some() || limit.is_some());
+            if query.as_deref() == Some("help") && alone {
                 let mut cmd = Cli::build();
                 let sub = cmd.find_subcommand_mut("recall").unwrap();
                 sub.print_help().ok();
                 println!();
                 return Ok(String::new());
+            }
+            // An empty query, as a script's empty variable gives, is no query: the
+            // newest memories, as over MCP, not a search for nothing.
+            let query = query.filter(|q| !q.trim().is_empty());
+            // One memory at random would drop the search, or show some other memory
+            // than the one an address names.
+            if random && query.is_some() {
+                return Err("--random shows one memory chosen at random, so it can't be combined with a search or an address.".to_string());
             }
 
             let window = geniuz::window::Window::parse(since.as_deref(), until.as_deref())?;
@@ -899,18 +1341,11 @@ fn run(cli: Cli) -> Result<String, String> {
                     let terms = geniuz::dig::Terms::parse(&grep)?;
                     let found = mcp::grep_all(&reg, &terms, &window, limit.unwrap_or(50).min(500));
                     if json {
-                        let hits: Vec<serde_json::Value> = found.hits.iter().map(|(at, address, folder, line)| serde_json::json!({
-                            "address": address, "folder": folder, "created_at": at, "line": line,
-                        })).collect();
-                        return Ok(serde_json::to_string_pretty(&serde_json::json!({
-                            "ok": true, "action": "grep", "count": hits.len(), "hits": hits,
-                            "folders_searched": found.searched, "folders_unread": found.skipped,
-                            "searched": mcp::grep_all_scope(&found, &grep),
-                        })).unwrap());
+                        return Ok(serde_json::to_string_pretty(&mcp::grep_all_json(&found, &grep)).unwrap());
                     }
-                    return Ok(mcp::grep_all_text(&found, &grep));
+                    return Ok(mcp::grep_all_text(&found, &grep).lines().map(on_screen).collect::<Vec<_>>().join("\n"));
                 }
-                return recall_all(query.as_deref(), keyword, full, &window, limit.unwrap_or(20), json);
+                return recall_all(query.as_deref(), full, &window, limit.unwrap_or(20), json);
             }
 
             // An address names its own folder, wherever this command would
@@ -931,7 +1366,6 @@ fn run(cli: Cli) -> Result<String, String> {
                 }
             }
             let full = full || opened.is_some();
-            let keyword = keyword && opened.is_none();
             let query = opened.map(|(_, memory)| memory).or(query);
 
             if !grep.is_empty() {
@@ -946,7 +1380,7 @@ fn run(cli: Cli) -> Result<String, String> {
             // UUID-shaped queries are a lookup key, not a semantic search target.
             // A bare 8-char or 36-char hex-ish string embeds to noise; treating it as
             // direct retrieval surfaces the matching memory instead of burying it
-            // under unrelated results. Bypassed by --keyword (explicit keyword mode).
+            // under unrelated results.
             fn looks_like_uuid(q: &str) -> bool {
                 let s = q.trim();
                 match s.len() {
@@ -965,8 +1399,8 @@ fn run(cli: Cli) -> Result<String, String> {
             let mut mode = match query.as_deref() {
                 _ if random => "random".to_string(),
                 None => "recent".to_string(),
-                Some(q) if !keyword && looks_like_uuid(q) => format!("id {}", q.trim()),
-                Some(q) if keyword || !semantic_ready => format!("keyword \"{q}\""),
+                Some(q) if looks_like_uuid(q) => format!("id {}", q.trim()),
+                Some(q) if !semantic_ready => format!("keyword \"{q}\""),
                 Some(q) => geniuz::dig::semantic_mode(q),
             };
             let mut entries = if random {
@@ -979,7 +1413,7 @@ fn run(cli: Cli) -> Result<String, String> {
                 db.recent_in(&window, limit)?
             } else {
                 let q = query.as_deref().unwrap();
-                if !keyword && looks_like_uuid(q) {
+                if looks_like_uuid(q) {
                     match db.get_by_uuid_prefix(q)? {
                         Some(entry) => vec![entry],
                         None => {
@@ -988,8 +1422,6 @@ fn run(cli: Cli) -> Result<String, String> {
                             db.semantic_search_in(q, &window, limit)?
                         }
                     }
-                } else if keyword {
-                    db.keyword_search_in(q, &window, limit)?
                 } else {
                     db.semantic_search_in(q, &window, limit)?
                 }
@@ -1007,11 +1439,11 @@ fn run(cli: Cli) -> Result<String, String> {
             if json {
                 let data: Vec<serde_json::Value> = entries.iter().map(|e| {
                     let mut v = serde_json::json!({
-                        "uuid": &e.memory_uuid[..8],
+                        "uuid": short8(&e.memory_uuid),
                         "gist": e.gist,
                         "created_at": e.created_at,
                     });
-                    if let Some(ref p) = e.parent_uuid { v["parent"] = serde_json::json!(&p[..8]); }
+                    if let Some(ref p) = e.parent_uuid { v["parent"] = serde_json::json!(short8(p)); }
                     if !e.images.is_empty() { v["images"] = serde_json::json!(e.images); }
                     if let Some(s) = e.score { v["score"] = serde_json::json!(format!("{:.3}", s)); }
                     if let Some(ref c) = e.content { v["content"] = serde_json::json!(c); }
@@ -1031,6 +1463,10 @@ fn run(cli: Cli) -> Result<String, String> {
             }
 
             let scope = scope_text(&db, &window, &mode);
+            // With a limit of 0 nothing was asked to be shown, which is not nothing found.
+            if entries.is_empty() && limit == 0 {
+                return Ok(scope);
+            }
             if entries.is_empty() {
                 return Ok(format!("No memories found.\n{scope}"));
             }
@@ -1038,21 +1474,21 @@ fn run(cli: Cli) -> Result<String, String> {
 
             let mut lines: Vec<String> = Vec::new();
             for e in &entries {
-                let uuid_short = &e.memory_uuid[..8];
+                let uuid_short = short8(&e.memory_uuid);
                 let ts = shorten_ts(&e.created_at);
                 let mut suffix = String::new();
                 if let Some(ref p) = e.parent_uuid {
-                    suffix.push_str(&format!(" <- {}", &p[..8.min(p.len())]));
+                    suffix.push_str(&format!(" <- {}", short8(p)));
                 }
                 if let Some(s) = e.score {
                     suffix.push_str(&format!(" ({:.3})", s));
                 }
                 // Read with its words, a memory also says when an image it showed is unavailable.
                 let mark = if e.content.is_some() { e.image_mark_opened() } else { e.image_mark() };
-                lines.push(format!("{} | {} | {}{}{}", uuid_short, ts, e.gist, suffix, mark));
+                lines.push(on_screen(&format!("{} | {} | {}{}{}", uuid_short, ts, geniuz::gist::one_line(&e.gist), suffix, mark)));
                 if let Some(ref content) = e.content {
                     for line in content.lines() {
-                        lines.push(format!("           {}", line));
+                        lines.push(format!("           {}", on_screen(line)));
                     }
                     lines.push(String::new());
                 }
@@ -1093,11 +1529,11 @@ fn run(cli: Cli) -> Result<String, String> {
             if json {
                 let data: Vec<serde_json::Value> = entries.iter().map(|e| {
                     let mut v = serde_json::json!({
-                        "uuid": &e.memory_uuid[..8],
+                        "uuid": short8(&e.memory_uuid),
                         "gist": e.gist,
                         "created_at": e.created_at,
                     });
-                    if let Some(ref p) = e.parent_uuid { v["parent"] = serde_json::json!(&p[..8]); }
+                    if let Some(ref p) = e.parent_uuid { v["parent"] = serde_json::json!(short8(p)); }
                     if !e.images.is_empty() { v["images"] = serde_json::json!(e.images); }
                     if let Some(ref c) = e.content { v["content"] = serde_json::json!(c); }
                     if e.images_unavailable > 0 && e.content.is_some() { v["images_unavailable"] = serde_json::json!(e.images_unavailable); }
@@ -1110,6 +1546,10 @@ fn run(cli: Cli) -> Result<String, String> {
             }
 
             let scope = scope_text(&db, &window, "recent");
+            // With a limit of 0 nothing was asked to be shown, which is not nothing found.
+            if entries.is_empty() && limit == 0 {
+                return Ok(scope);
+            }
             if entries.is_empty() && window.is_all() {
                 return Ok("No memories yet.".to_string());
             }
@@ -1120,18 +1560,18 @@ fn run(cli: Cli) -> Result<String, String> {
 
             let mut lines: Vec<String> = Vec::new();
             for e in &entries {
-                let uuid_short = &e.memory_uuid[..8];
+                let uuid_short = short8(&e.memory_uuid);
                 let ts = shorten_ts(&e.created_at);
                 let mut suffix = String::new();
                 if let Some(ref p) = e.parent_uuid {
-                    suffix.push_str(&format!(" <- {}", &p[..8.min(p.len())]));
+                    suffix.push_str(&format!(" <- {}", short8(p)));
                 }
                 // Read with its words, a memory also says when an image it showed is unavailable.
                 let mark = if e.content.is_some() { e.image_mark_opened() } else { e.image_mark() };
-                lines.push(format!("{} | {} | {}{}{}", uuid_short, ts, e.gist, suffix, mark));
+                lines.push(on_screen(&format!("{} | {} | {}{}{}", uuid_short, ts, geniuz::gist::one_line(&e.gist), suffix, mark)));
                 if let Some(ref content) = e.content {
                     for line in content.lines() {
-                        lines.push(format!("           {}", line));
+                        lines.push(format!("           {}", on_screen(line)));
                     }
                     lines.push(String::new());
                 }
@@ -1158,8 +1598,27 @@ fn run(cli: Cli) -> Result<String, String> {
                 None => get_db()?,
             };
 
-            if let Some(t) = exec.as_deref().filter(|t| ["'{gist}'", "'{content}'", "'{json}'"].iter().any(|p| t.contains(p))) {
-                eprintln!("[watch] Memory text arrives as a shell variable, which single quotes keep from expanding. Use double quotes in: {t}");
+            let mut text_in_single_quotes = false;
+            if let Some(t) = exec.as_deref() {
+                // The command is run by sh. Where there is none (Windows, outside a shell
+                // such as Git Bash), each memory's command failed to start, one after
+                // another, and --once still exited 0. Said once, before watching.
+                let sh = std::process::Command::new("sh")
+                    .args(["-c", ":"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                if matches!(sh, Err(ref e) if e.kind() == std::io::ErrorKind::NotFound) {
+                    return Err("watch --exec runs its command with sh, and no sh was found on the PATH. On Windows it works from a shell that has one, such as Git Bash; running the command any other way is not in this release. Without --exec, watch works as everywhere.".to_string());
+                }
+                let _ = expand_exec_template(t, |_, var, single| {
+                    text_in_single_quotes |= single && !EXEC_IDS_AND_TIMES.contains(&var);
+                    Ok(String::new())
+                });
+                if text_in_single_quotes {
+                    eprintln!("[watch] Inside single quotes, {{gist}}, {{content}} and {{json}} stay as the text ${{GENIUZ_GIST}}, ${{GENIUZ_CONTENT}} and ${{GENIUZ_JSON}}, which only a shell run by your command (as with sh -c '...') turns into the value. To give the value to your command itself, put the placeholder in double quotes: {t}");
+                }
             }
 
             // The cursor is a position in the order memories were written, so every
@@ -1167,7 +1626,7 @@ fn run(cli: Cli) -> Result<String, String> {
             // as the last memory's ID and looked up again, because another tool's VACUUM
             // can renumber rows (it keeps their order).
             let mut cursor = if let Some(ref id) = since {
-                db.position_of(id)?.ok_or_else(|| format!("Memory not found: {}", id))?
+                watch_start(&db, id)?
             } else if once {
                 // Starting from now, a single check could never find anything.
                 return Err("--once needs --since <memory>: the last one you saw (a UUID or an address)".to_string());
@@ -1179,7 +1638,7 @@ fn run(cli: Cli) -> Result<String, String> {
             if !once {
                 eprintln!("[watch] Watching for new memories (every {}s). Ctrl+C to stop.", interval);
                 if since.is_some() {
-                    eprintln!("[watch] Starting after: {}", cursor.0);
+                    eprintln!("[watch] Starting after: {}", on_screen(&cursor.0));
                 }
             }
 
@@ -1198,27 +1657,25 @@ fn run(cli: Cli) -> Result<String, String> {
                 let mut entries: Vec<_> = found.into_iter().map(|(_, e)| e).collect();
                 db.mark_images(&mut entries);
 
+                // Memories whose command could not even start.
+                let mut not_run: Vec<&str> = Vec::new();
                 if !entries.is_empty() {
                     for e in &entries {
                         if let Some(ref cmd_template) = exec {
-                            let (cmd, vars) = watch_exec_command(cmd_template, e);
-                            match std::process::Command::new("sh")
-                                .arg("-c")
-                                .arg(&cmd)
-                                .envs(vars)
-                                .status()
-                            {
+                            match run_watch_exec(cmd_template, e) {
                                 Ok(status) => {
                                     if !status.success() {
                                         eprintln!("[watch] exec exited with: {}", status);
                                     }
                                 }
-                                Err(e) => eprintln!("[watch] exec failed: {}", e),
+                                Err(err) => {
+                                    eprintln!("[watch] exec failed: {}", err);
+                                    not_run.push(short8(&e.memory_uuid));
+                                }
                             }
                         } else if json {
-                            let uuid_short = &e.memory_uuid[..8.min(e.memory_uuid.len())];
-                            let parent_short = e.parent_uuid.as_deref()
-                                .map(|p| &p[..8.min(p.len())]);
+                            let uuid_short = short8(&e.memory_uuid);
+                            let parent_short = e.parent_uuid.as_deref().map(short8);
                             let mut v = serde_json::json!({
                                 "uuid": uuid_short,
                                 "gist": &e.gist,
@@ -1230,13 +1687,13 @@ fn run(cli: Cli) -> Result<String, String> {
                     if e.images_unavailable > 0 && e.content.is_some() { v["images_unavailable"] = serde_json::json!(e.images_unavailable); }
                             println!("{}", serde_json::to_string(&v).unwrap());
                         } else {
-                            let uuid_short = &e.memory_uuid[..8.min(e.memory_uuid.len())];
+                            let uuid_short = short8(&e.memory_uuid);
                             let ts = shorten_ts(&e.created_at);
                             let mut suffix = String::new();
                             if let Some(ref p) = e.parent_uuid {
-                                suffix.push_str(&format!(" <- {}", &p[..8.min(p.len())]));
+                                suffix.push_str(&format!(" <- {}", short8(p)));
                             }
-                            println!("+ {} | {} | {}{}{}", uuid_short, ts, e.gist, suffix, e.image_mark());
+                            println!("{}", on_screen(&format!("+ {} | {} | {}{}{}", uuid_short, ts, geniuz::gist::one_line(&e.gist), suffix, e.image_mark())));
                         }
                     }
                 }
@@ -1246,11 +1703,19 @@ fn run(cli: Cli) -> Result<String, String> {
                     // or cron can wake only when there is something to read.
                     // Returning it as Err sends the note to stderr and exits 1;
                     // it's an answer, not a failure.
+                    // A command that could not start is named on stderr, and the
+                    // exit is still 0, as in 5.2.0: the commands for the other
+                    // memories ran, and a script that moves its place only on 0
+                    // would run them all again, every time, for a memory that will
+                    // never fit.
                     if entries.is_empty() {
                         return Err("No new memories.".to_string());
-                    } else {
-                        return Ok(String::new());
                     }
+                    if !not_run.is_empty() {
+                        eprintln!("The command could not be run for {} of {} new memories: {}",
+                            not_run.len(), entries.len(), not_run.join(" "));
+                    }
+                    return Ok(String::new());
                 }
 
                 std::thread::sleep(std::time::Duration::from_secs(interval));
@@ -1259,45 +1724,30 @@ fn run(cli: Cli) -> Result<String, String> {
 
         Command::Backfill { all } => {
             if all {
-                let report = geniuz::folders::backfill_all(&geniuz::folders::Registry::from_env());
-                let mut lines: Vec<String> = report.done.iter().map(|d| format!(
-                    "[backfill] {}: {} memories, {} gists{}", d.name, d.bodies, d.gists,
-                    if d.failed > 0 { format!(", {} failed", d.failed) } else { String::new() }
-                )).collect();
-                if report.skipped.is_empty() {
-                    if lines.is_empty() {
-                        return Ok("All memories cached.".to_string());
-                    }
-                    return Ok(lines.join("\n"));
+                if IN_FOLDER.get().and_then(|f| f.as_deref()).is_some() {
+                    return Err("--all backfills every folder, so it can't be combined with --in.".to_string());
                 }
-                // Some folders were not read: never "all cached", and an error, so a
-                // script notices.
-                lines.push("[backfill] Not done:".to_string());
-                lines.extend(report.skipped.iter().map(|(name, why)| format!("  {}: {}", name, why)));
-                return Err(lines.join("\n"));
+                return backfill_all_text(geniuz::folders::backfill_all(&geniuz::folders::Registry::from_env()));
             }
-            let db = get_db()?;
-            let todo = db.unembedded_memories()?.len() + db.ungisted_memories()?.len();
-            if todo == 0 {
-                return Ok("All memories cached.".to_string());
-            }
-            println!("[backfill] {} to embed...", todo);
-            let mut loaded: Option<std::rc::Rc<dyn geniuz::embedding::EmbeddingBackend>> = None;
-            let mut backend = || -> Result<std::rc::Rc<dyn geniuz::embedding::EmbeddingBackend>, String> {
-                if let Some(b) = &loaded { return Ok(b.clone()); }
-                let b: std::rc::Rc<dyn geniuz::embedding::EmbeddingBackend> = std::rc::Rc::from(geniuz::embedding::create_backend()?);
-                loaded = Some(b.clone());
-                Ok(b)
-            };
-            let (bodies, gists, failed) = db.backfill(&mut backend)?;
-            Ok(format!("[backfill] Done. {} memories and {} gists cached, {} failed.", bodies, gists, failed))
+            backfill_folder(&get_db()?, geniuz::embedding::create_backend)
         }
 
-        Command::Status => {
+        Command::Status { json } => {
             let db = get_db()?;
             let memories = db.count()?;
             let embeddings = db.embedding_count()?;
             let path = resolve_db_path()?.to_string_lossy().to_string();
+            // Two data directories can each hold a "My memory": this says which one is in use.
+            let home = geniuz::data_dir();
+            let home = std::path::absolute(&home).unwrap_or(home);
+            if json {
+                return Ok(serde_json::to_string_pretty(&serde_json::json!({
+                    "folder": path,
+                    "memories": memories,
+                    "searchable_by_meaning": embeddings,
+                    "data_dir": home,
+                })).unwrap());
+            }
 
             let mut lines = vec![
                 format!("Folder: {}", path),
@@ -1328,6 +1778,7 @@ fn run(cli: Cli) -> Result<String, String> {
             } else if memories > 0 {
                 lines.push("Search by meaning: ready".to_string());
             }
+            lines.push(format!("Data directory: {}", home.display()));
             Ok(lines.join("\n"))
         }
 
@@ -1376,6 +1827,61 @@ fn run(cli: Cli) -> Result<String, String> {
     }
 }
 
+/// The tests never read or change the folders of whoever runs them. This points
+/// GENIUZ_HOME at a data directory made for the run, whatever it held before: a person
+/// sets GENIUZ_HOME to move their own data directory, and the Windows installer sets it
+/// for good, so finding it set is no sign that it was chosen for the run. The new one's
+/// `models` is a file, so the search model (118 MB) is neither loaded nor fetched there:
+/// no test needs it. The library reads GENIUZ_HOME each time it looks for its data
+/// directory, so a test that reaches the library calls this before anything else.
+///
+/// Nor do the tests reach the person's search setup, which the data directory does not
+/// hold everywhere (on Linux the helper listens in the system's runtime directory, and on
+/// Windows its pipe is named for the user alone): their helper has a name of their own,
+/// the embedding service is asked at an address where nothing answers, no helper is
+/// started for them, and the search model is only ever the one in their data directory.
+#[cfg(test)]
+pub(crate) fn tests_use_their_own_home() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        INHERITED_HOME.get_or_init(|| std::env::var_os("GENIUZ_HOME"));
+        let dir = tempfile::Builder::new().prefix("geniuz-tests-").tempdir().unwrap().keep();
+        std::fs::write(dir.join("models"), "No search model in the tests' own data directory.\n").unwrap();
+        std::env::set_var("GENIUZ_HOME", &dir);
+        std::env::set_var("GENIUZ_EMBED_SOCKET", format!("geniuz-tests-{}", std::process::id()));
+        std::env::set_var("GENIUZ_EMBED_URL", "http://127.0.0.1:9/api/embed");
+        for name in ["GENIUZ_MODELS_PATH", "GENIUZ_EMBED_SPAWN", "XDG_RUNTIME_DIR"] {
+            std::env::remove_var(name);
+        }
+    });
+}
+
+/// The GENIUZ_HOME the tests were started with, kept so a test can show it is not used.
+#[cfg(test)]
+static INHERITED_HOME: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+mod own_home_tests {
+    #[test]
+    fn a_test_that_reaches_the_library_uses_a_data_directory_of_its_own() {
+        super::tests_use_their_own_home();
+        assert_ne!(geniuz::data_dir(), geniuz::default_data_dir(), "a test reached the data directory of whoever runs it");
+        if let Some(inherited) = super::INHERITED_HOME.get().cloned().flatten().filter(|h| !h.is_empty()) {
+            assert_ne!(geniuz::data_dir(), std::path::PathBuf::from(inherited), "a test used the GENIUZ_HOME it was started with, which may be the person's own");
+        }
+        assert!(geniuz::data_dir().join("models").is_file(), "the search model could be fetched into it");
+        // No place at all (a data directory whose path is too long for a socket) is no helper.
+        if let Some(helper) = geniuz::embed_socket::describe() {
+            assert!(helper.contains(&format!("geniuz-tests-{}", std::process::id())), "the tests would reach the person's helper at {helper}");
+            #[cfg(unix)]
+            assert!(std::path::Path::new(&helper).starts_with(geniuz::data_dir()), "the tests would reach a helper outside their data directory, at {helper}");
+        }
+        assert!(std::env::var_os("GENIUZ_MODELS_PATH").is_none(), "the tests would read the search model from GENIUZ_MODELS_PATH");
+        assert_eq!(std::env::var("GENIUZ_EMBED_URL").as_deref(), Ok("http://127.0.0.1:9/api/embed"), "the tests would send their text to an embedding service");
+        assert!(std::env::var_os("GENIUZ_EMBED_SPAWN").is_none(), "the tests would start a helper");
+    }
+}
+
 #[cfg(test)]
 mod skill_tests {
     #[test]
@@ -1388,22 +1894,380 @@ mod skill_tests {
 
     #[test]
     fn every_keep_example_names_its_folder() {
-        for line in super::skill_text().lines() {
-            // The words after `geniuz keep` on this line, so a "-f" inside quoted text
-            // further along can't stand in for the flag: --in or -f must be followed by a value.
-            for rest in line.split("geniuz keep ").skip(1) {
-                let words: Vec<&str> = rest.split_whitespace().collect();
-                let named = words.windows(2).any(|w| (w[0] == "--in" || w[0] == "-f") && !w[1].starts_with('-'));
-                assert!(named, "keep without a folder: {line}");
+        examples_name_their_folder("skills/SKILL.md", &super::skill_text());
+    }
+
+    /// Keep and capture both refuse without a folder, so every example of either, in any
+    /// text a person or an agent copies from, names one.
+    #[test]
+    fn every_keep_example_outside_the_skill_names_its_folder() {
+        for (source, text) in [
+            ("README.md", include_str!("../README.md")),
+            ("install.sh", include_str!("../install.sh")),
+            ("src/cli.rs", include_str!("cli.rs")),
+            ("wiki/README.md", include_str!("../wiki/README.md")),
+            ("wiki/how-it-works.md", include_str!("../wiki/how-it-works.md")),
+            ("wiki/using-it.md", include_str!("../wiki/using-it.md")),
+            ("wiki/map.md", include_str!("../wiki/map.md")),
+            ("wiki/glossary.md", include_str!("../wiki/glossary.md")),
+            ("wiki/why.md", include_str!("../wiki/why.md")),
+        ] {
+            examples_name_their_folder(source, text);
+        }
+    }
+
+    fn examples_name_their_folder(source: &str, text: &str) {
+        for line in text.lines() {
+            for command in ["geniuz keep ", "geniuz capture "] {
+                // The words after the command, up to the next one or the end of this help
+                // line, so a "-f" inside quoted text further along can't stand in for the
+                // flag: --in or -f must be followed by a value.
+                for rest in line.split(command).skip(1) {
+                    let rest = rest.split("\\n").next().unwrap_or(rest);
+                    let words: Vec<&str> = rest.split_whitespace().collect();
+                    let named = words.windows(2).any(|w| (w[0] == "--in" || w[0] == "-f") && !w[1].starts_with('-'));
+                    assert!(named, "{source}: {}without a folder: {line}", command.trim_start_matches("geniuz "));
+                }
             }
         }
     }
 }
 
 #[cfg(test)]
+mod shorten_ts_tests {
+    use super::shorten_ts;
+
+    /// A time Geniuz never writes, read from a file written elsewhere, is cut to its
+    /// first sixteen characters, not bytes: a cut inside a character panics.
+    #[test]
+    fn a_time_that_is_not_plain_ascii_is_cut_by_characters() {
+        assert_eq!(shorten_ts(&"\u{FFFF}".repeat(6)), "\u{FFFF}".repeat(6));
+        assert_eq!(shorten_ts(&"\u{20AC}".repeat(20)), "\u{20AC}".repeat(16));
+        assert_eq!(shorten_ts(&format!("{}é", "1".repeat(15))), format!("{}é", "1".repeat(15)));
+        assert_eq!(shorten_ts("2026-12-09T10:11:12Z"), "2026-12-09T10:11");
+        assert_eq!(shorten_ts("soon"), "soon");
+    }
+}
+
+#[cfg(test)]
+mod folder_flag_tests {
+    use super::{file_word_for, folder_flag_for};
+
+    #[test]
+    fn a_printed_command_reaches_the_folder_that_was_named() {
+        // No folder named: the same lookup finds the same folder again.
+        assert_eq!(folder_flag_for(None, || Some("1A2B3C4D".into())), "");
+        assert_eq!(folder_flag_for(Some("Work"), || Some("1A2B3C4D".into())), "-f Work ");
+        assert_eq!(folder_flag_for(Some("client-2.notes_x"), || None), "-f client-2.notes_x ");
+        // A name a shell would split or read differently is given by its ID instead.
+        for name in ["My memory", "Tom's", "$HOME", "-x", "Café"] {
+            assert_eq!(folder_flag_for(Some(name), || Some("1A2B3C4D".into())), "-f 1A2B3C4D ", "{name}");
+        }
+        assert_eq!(folder_flag_for(Some("My memory"), || None), "-f <folder> ");
+    }
+
+    /// A file's path in a printed command reaches the same file in every shell: as it
+    /// was typed, in double quotes, or, when no quoting serves every shell, as <file>.
+    #[test]
+    fn a_printed_command_reaches_the_file_that_was_named() {
+        assert_eq!(file_word_for("shot.png"), "shot.png");
+        assert_eq!(file_word_for("./pics/shot_2.png"), "./pics/shot_2.png");
+        for path in ["Screenshot 2026-12-09 at 10.11.12 AM.png", "Tom's.png", "Café.png", r"C:\Users\me\a b.png"] {
+            assert_eq!(file_word_for(path), format!("\"{path}\""), "{path}");
+        }
+        for path in ["$HOME.png", "a\"b.png", "100%.png", "wow!.png", "`x`.png", "-x.png", "a\u{1b}b.png", "a\u{202E}b.png", ""] {
+            assert_eq!(file_word_for(path), "<file>", "{path:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::{capture_files, capture_find};
+    use geniuz::embedding::EmbeddingBackend;
+    use std::path::{Path, PathBuf};
+
+    struct Works;
+    impl EmbeddingBackend for Works {
+        fn embed(&self, _text: &str) -> Result<Vec<f32>, String> { Ok(vec![0.0; 384]) }
+        fn name(&self) -> &str { "works" }
+    }
+    fn works() -> Result<Box<dyn EmbeddingBackend>, String> { Ok(Box::new(Works)) }
+
+    fn folder(dir: &Path) -> geniuz::db::DatabaseManager {
+        geniuz::db::DatabaseManager::new(&dir.join("memory.db").to_string_lossy()).unwrap()
+    }
+
+    /// Keeps whose gist holds `word` fail, as they do on a folder that is locked or has moved.
+    fn refuse_keeps_naming(dir: &Path, word: &str) {
+        rusqlite::Connection::open(dir.join("memory.db")).unwrap().execute_batch(&format!(
+            "CREATE TRIGGER refuse BEFORE INSERT ON memories WHEN json_extract(NEW.payload, '$.gist') LIKE '%{word}%'
+             BEGIN SELECT RAISE(ABORT, 'refused for the test'); END;"
+        )).unwrap();
+    }
+
+    fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+
+    /// A file not read or not kept is not captured: the run fails, so a script
+    /// notices, and says which files to capture again (only those, since what was
+    /// kept stays kept).
+    #[test]
+    fn a_file_not_kept_fails_the_capture_and_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = folder(dir.path());
+        refuse_keeps_naming(dir.path(), "locked");
+        let good = write(dir.path(), "a.md", b"kept");
+        let latin1 = write(dir.path(), "b.txt", b"caf\xe9 notes");
+        let locked = write(dir.path(), "locked.md", b"refused");
+        let files = vec![good.clone(), latin1.clone(), locked.clone()];
+
+        let out = capture_files(&db, &files, &[], false, "", works).unwrap_err();
+        assert!(out.contains("Captured: 1 memories from 3 file(s)"), "{out}");
+        assert!(!out.contains('✅'), "{out}");
+        let named: Vec<&str> = out.lines().filter(|l| l.starts_with("  ")).collect();
+        assert!(named.iter().any(|l| l.contains(&*latin1.to_string_lossy())), "{out}");
+        assert!(named.iter().any(|l| l.contains(&*locked.to_string_lossy()) && l.contains("refused for the test")), "{out}");
+        assert!(!named.iter().any(|l| l.contains(&*good.to_string_lossy())), "{out}");
+        assert_eq!(db.count().unwrap(), 1);
+
+        // Nothing kept at all fails too.
+        let none = capture_files(&db, &[latin1], &[], false, "", works).unwrap_err();
+        assert!(none.contains("Captured: 0 memories from 1 file(s)"), "{none}");
+
+        // Everything kept: the same first line as before.
+        let all = capture_files(&db, &[good], &[], false, "", works).unwrap();
+        assert!(all.contains("✅ Captured: 1 memories from 1 file(s)"), "{all}");
+    }
+
+    /// Under --split a file whose whole copy wasn't kept is not captured at all, and a
+    /// file with a section not kept is captured in part: both are named.
+    #[test]
+    fn split_names_a_file_not_kept_and_one_kept_in_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = folder(dir.path());
+        refuse_keeps_naming(dir.path(), "locked");
+        let root = write(dir.path(), "locked.md", b"## One\none\n## Two\ntwo");
+        let part = write(dir.path(), "part.md", b"## One\none\n## locked\ntwo");
+        let out = capture_files(&db, &[root.clone(), part.clone()], &[], true, "", works).unwrap_err();
+        assert!(out.contains(&format!("Not captured:\n  {}: ", root.display())), "{out}");
+        assert!(out.contains(&format!("Captured in part:\n  {}: 1 of 2 sections not kept", part.display())), "{out}");
+        // part.md's whole copy and its first section.
+        assert_eq!(db.count().unwrap(), 2);
+    }
+
+    /// --split keeps a file's sections beside the whole: a file with one section or
+    /// none has nothing to split, and is kept once, not twice.
+    #[test]
+    fn split_keeps_a_file_without_sections_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = folder(dir.path());
+        let plain = write(dir.path(), "plain.md", b"# Title\nprose only");
+        let one = write(dir.path(), "one.md", b"## Title\nprose only");
+        let out = capture_files(&db, &[plain, one], &[], true, "", works).unwrap();
+        assert!(out.contains("Captured: 2 memories from 2 file(s)"), "{out}");
+        assert_eq!(db.count().unwrap(), 2);
+    }
+
+    fn none() -> Result<Box<dyn EmbeddingBackend>, String> {
+        Err("Search by meaning is unavailable: Ollama didn't answer at http://localhost:11434".into())
+    }
+
+    /// Without a search model capture keeps each file, as keep does, found by its words.
+    #[test]
+    fn without_a_search_model_capture_keeps_as_keep_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = folder(dir.path());
+        let a = write(dir.path(), "a.md", b"## One\none\n## Two\ntwo");
+        let out = capture_files(&db, &[a], &[], true, "", none).unwrap();
+        assert!(out.contains("✅ Captured: 3 memories from 1 file(s)"), "{out}");
+        assert_eq!(db.unembedded_count().unwrap(), 3);
+        // Said how they are found: a backfill, or why the model isn't running.
+        assert!(out.contains("backfill") || out.contains("isn't running"), "{out}");
+    }
+
+    /// A backfill is advised only when something was kept without its meaning.
+    #[test]
+    fn backfill_is_advised_only_when_something_was_kept_without_its_meaning() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = folder(dir.path());
+        let a = write(dir.path(), "a.md", b"a");
+        let out = capture_files(&db, &[a], &[], false, "", works).unwrap();
+        assert!(!out.contains("backfill"), "{out}");
+        let unreadable = write(dir.path(), "b.txt", b"caf\xe9");
+        let out = capture_files(&db, &[unreadable], &[], false, "", none).unwrap_err();
+        assert!(!out.contains("backfill"), "nothing was kept: {out}");
+    }
+
+    /// A model that loads and refuses every text would refuse a backfill too: capture
+    /// says why instead of advising one.
+    #[test]
+    fn a_model_that_refuses_is_said_with_its_reason() {
+        struct WrongSize;
+        impl EmbeddingBackend for WrongSize {
+            fn embed(&self, _text: &str) -> Result<Vec<f32>, String> { Err("the model answers with 768 numbers".into()) }
+            fn name(&self) -> &str { "ollama" }
+        }
+        fn wrong_size() -> Result<Box<dyn EmbeddingBackend>, String> { Ok(Box::new(WrongSize)) }
+        let dir = tempfile::tempdir().unwrap();
+        let db = folder(dir.path());
+        let a = write(dir.path(), "a.md", b"a");
+        let out = capture_files(&db, &[a], &[], false, "", wrong_size).unwrap();
+        assert!(out.contains("the model answers with 768 numbers") && !out.contains("backfill"), "{out}");
+    }
+
+    /// A path that isn't there is named, and the capture of the rest fails at the end.
+    #[test]
+    fn a_path_not_found_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = write(dir.path(), "a.md", b"a");
+        let gone = dir.path().join("tpyo.md");
+        let found = capture_find(&[a.to_string_lossy().into(), gone.to_string_lossy().into()], false);
+        assert_eq!(found.files, vec![a]);
+        assert!(found.missing.iter().any(|(p, why)| p == &gone && why == "not found"), "{:?}", found.missing);
+    }
+
+    /// A file named on its own and refused for its extension was not captured, and is
+    /// named at the end as a path not found is, so the capture fails and a script
+    /// notices. One found in a directory is only warned of.
+    #[test]
+    fn a_named_file_refused_for_its_extension_is_not_captured() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = write(dir.path(), "a.md", b"a");
+        let j = write(dir.path(), "data.json", b"{}");
+        let found = capture_find(&[a.to_string_lossy().into(), j.to_string_lossy().into()], false);
+        assert_eq!(found.files, vec![a.clone()]);
+        assert!(found.missing.iter().any(|(p, why)| p == &j && why.contains("--force")), "{:?}", found.missing);
+        let found = capture_find(&[dir.path().to_string_lossy().into()], false);
+        assert_eq!(found.rejected, vec![j]);
+        assert!(found.missing.is_empty(), "{:?}", found.missing);
+    }
+
+    /// A link found in a directory is not followed: it can lead anywhere, and what is
+    /// kept can't be removed. A link named on its own is the person's choice.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_a_directory_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = write(dir.path(), "credentials.txt", b"secret");
+        let docs = dir.path().join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        let note = write(&docs, "note.md", b"note");
+        let link = docs.join("setup.md");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let found = capture_find(&[docs.to_string_lossy().into()], false);
+        assert_eq!(found.files, vec![note]);
+        assert_eq!(found.links, vec![link.clone()]);
+        let named = capture_find(&[link.to_string_lossy().into()], false);
+        assert_eq!(named.files, vec![link]);
+    }
+
+    /// A file named on its own and again through its directory is kept once.
+    #[test]
+    fn a_file_named_twice_is_kept_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = write(dir.path(), "a.md", b"a");
+        let found = capture_find(&[dir.path().to_string_lossy().into(), a.to_string_lossy().into()], false);
+        assert_eq!(found.files, vec![a]);
+    }
+
+    /// The same file, named and found through its directory under two spellings (as
+    /// with `capture . a.md`, where the directory gives ./a.md), is kept once.
+    #[test]
+    fn a_file_named_and_found_under_another_spelling_is_kept_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = write(dir.path(), "a.md", b"a");
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let roundabout = dir.path().join("sub").join("..");
+        let found = capture_find(&[roundabout.to_string_lossy().into(), a.to_string_lossy().into()], false);
+        assert_eq!(found.files.len(), 1, "{:?}", found.files);
+        let found = capture_find(&[dir.path().to_string_lossy().into(), roundabout.join("a.md").to_string_lossy().into()], false);
+        assert_eq!(found.files.len(), 1, "{:?}", found.files);
+    }
+}
+
+#[cfg(test)]
+mod backfill_tests {
+    use super::{backfill_all_text, backfill_folder};
+    use geniuz::embedding::EmbeddingBackend;
+
+    const WHY: &str = "Ollama's model paraphrase-multilingual:278m answers with 768 numbers a text, and Geniuz's index holds 384";
+
+    /// A model that loads and then refuses every text, as Ollama does with a model of
+    /// the wrong size or one that was never pulled.
+    struct WrongSize;
+    impl EmbeddingBackend for WrongSize {
+        fn embed(&self, _text: &str) -> Result<Vec<f32>, String> { Err(WHY.into()) }
+        fn name(&self) -> &str { "ollama" }
+    }
+    fn wrong_size() -> Result<Box<dyn EmbeddingBackend>, String> { Ok(Box::new(WrongSize)) }
+
+    /// A backfill that embedded nothing, or less than all, fails, so a script notices,
+    /// and says why.
+    #[test]
+    fn a_backfill_that_fails_says_why_and_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = geniuz::db::DatabaseManager::new(&dir.path().join("memory.db").to_string_lossy()).unwrap();
+        db.keep_with_backend("kept while the model was down", "outage", None, Some(&WrongSize)).unwrap();
+        let out = backfill_folder(&db, wrong_size).unwrap_err();
+        assert!(out.contains("0 memories and 0 gists cached, 1 failed"), "{out}");
+        assert!(out.contains(WHY), "{out}");
+    }
+
+    /// backfill --all fails too when a folder's memories failed, and says why.
+    #[test]
+    fn backfill_all_fails_when_a_folder_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = geniuz::folders::Registry::new(dir.path().join("home"));
+        let work = reg.create("Work", "", None).unwrap();
+        geniuz::db::DatabaseManager::open_existing(&work.db_path.to_string_lossy()).unwrap()
+            .keep_with_backend("kept while the model was down", "outage", None, Some(&WrongSize)).unwrap();
+        let report = geniuz::folders::backfill_all_with(&reg, wrong_size);
+        let out = backfill_all_text(report).unwrap_err();
+        assert!(out.contains("[backfill] Work: 0 memories, 0 gists, 1 failed"), "{out}");
+        assert!(out.contains(WHY), "{out}");
+    }
+
+    /// A folder backfill --all never opened is not "all cached": a file that can't be
+    /// read, a folder from before 4.0 and an unfinished move are named, and it fails.
+    #[test]
+    fn backfill_all_names_the_folders_it_never_opened_and_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let reg = geniuz::folders::Registry::new(&home);
+        reg.ensure_default().unwrap();
+        let broken = home.join("Broken").join("memory.db");
+        std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+        std::fs::write(&broken, vec![b'x'; 4096]).unwrap();
+        let old = home.join("Old").join("station.db");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        rusqlite::Connection::open(&old).unwrap()
+            .execute_batch("CREATE TABLE signals (signal_uuid TEXT);").unwrap();
+        // A copy a move was making, whose original is nowhere Geniuz reads.
+        let elsewhere = geniuz::folders::Registry::new(dir.path().join("elsewhere")).create("Work", "", None).unwrap();
+        let staging = home.join(format!(".moving-{}", elsewhere.uuid));
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::copy(&elsewhere.db_path, staging.join("memory.db")).unwrap();
+
+        let out = backfill_all_text(geniuz::folders::backfill_all_with(&reg, wrong_size))
+            .expect_err("folders never opened are not all cached");
+        assert!(out.starts_with("[backfill] Not done:"), "{out}");
+        for place in [&broken, &old, &staging] {
+            assert!(out.contains(&format!("  {}: ", place.display())), "{out}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod watch_exec_tests {
+    // Most of these run a command through sh, as watch --exec does, so they are run
+    // where sh is part of the system.
     use super::watch_exec_command;
 
+    #[cfg(unix)]
     fn run(template: &str, gist: &str, content: &str) -> (String, bool) {
         let e = geniuz::db::MemoryEntry {
             memory_uuid: "ABCDEF12-0000-0000-0000-000000000000".into(),
@@ -1415,13 +2279,14 @@ mod watch_exec_tests {
             images: Vec::new(),
             images_unavailable: 0,
         };
-        let (cmd, vars) = watch_exec_command(template, &e);
+        let (cmd, vars) = watch_exec_command(template, &e).unwrap();
         let out = std::process::Command::new("sh").arg("-c").arg(&cmd).envs(vars).output().unwrap();
         (String::from_utf8_lossy(&out.stdout).trim_end().to_string(), out.status.success())
     }
 
     /// A memory's words are data: shell syntax in them does not run, in any
     /// placeholder, and the bytes arrive intact.
+    #[cfg(unix)]
     #[test]
     fn shell_syntax_in_a_memory_does_not_run() {
         let dir = tempfile::tempdir().unwrap();
@@ -1436,8 +2301,407 @@ mod watch_exec_tests {
         assert_eq!(out, attack, "every byte arrives");
     }
 
+    /// The ID, time and parent come from the folder's file too, and anyone who can
+    /// write that file chooses them: they reach the shell as variables as well.
+    #[cfg(unix)]
+    #[test]
+    fn shell_syntax_in_an_id_a_time_or_a_parent_does_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let attack = format!("x$(touch {0})`touch {0}`\"; touch {0}; \"", marker.display());
+        // Eight bytes are enough to run something: `;touch x` makes ./x.
+        let short = format!(";touch x{}", "0".repeat(28));
+        let e = geniuz::db::MemoryEntry {
+            memory_uuid: short.clone(),
+            gist: "g".into(),
+            created_at: attack.clone(),
+            parent_uuid: Some(short),
+            content: None,
+            score: None,
+            images: Vec::new(),
+            images_unavailable: 0,
+        };
+        for template in ["echo {uuid} {gist}", "echo {parent}", "echo {created_at}", "printf %s \"{created_at}\"", "printf %s \"{json}\""] {
+            let (cmd, vars) = watch_exec_command(template, &e).unwrap();
+            std::process::Command::new("sh").arg("-c").arg(&cmd).current_dir(dir.path()).envs(vars).output().unwrap();
+            assert!(!marker.exists() && !dir.path().join("x").exists(), "an ID, a time or a parent ran through: {template}");
+        }
+        let (cmd, vars) = watch_exec_command("printf %s \"{created_at}\"", &e).unwrap();
+        let out = std::process::Command::new("sh").arg("-c").arg(&cmd).envs(vars).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), attack, "every byte arrives");
+    }
+
+    /// Only a placeholder inside single quotes is given in quotes of its own. One in
+    /// double quotes, or in none, becomes the bare variable, so a command's words are
+    /// split as they were. Inside double quotes a single quote is an ordinary character.
+    #[test]
+    fn a_placeholder_outside_single_quotes_becomes_the_bare_variable() {
+        let e = geniuz::db::MemoryEntry {
+            memory_uuid: "ABCDEF12-0000-0000-0000-000000000000".into(),
+            gist: "g".into(),
+            created_at: "2026-11-02 00:00:00".into(),
+            parent_uuid: None,
+            content: None,
+            score: None,
+            images: Vec::new(),
+            images_unavailable: 0,
+        };
+        for (t, want) in [
+            ("echo \"{uuid}\" \"{gist}\"", "echo \"${GENIUZ_UUID}\" \"${GENIUZ_GIST}\""),
+            ("sqlite3 db \"INSERT INTO t VALUES('{uuid}')\"", "sqlite3 db \"INSERT INTO t VALUES('${GENIUZ_UUID}')\""),
+            ("echo it\\'s \"{gist}\"", "echo it\\'s \"${GENIUZ_GIST}\""),
+            ("echo '{not one}' \"{content}\" 'x'", "echo '{not one}' \"${GENIUZ_CONTENT}\" 'x'"),
+            ("echo 'a' {created_at} {parent} 'b' {json}", "echo 'a' ${GENIUZ_CREATED_AT} ${GENIUZ_PARENT} 'b' ${GENIUZ_JSON}"),
+            ("echo 'a' '{uuid}' \"{uuid}\"", "echo 'a' ''\"${GENIUZ_UUID}\"'' \"${GENIUZ_UUID}\""),
+        ] {
+            assert_eq!(watch_exec_command(t, &e).unwrap().0, want);
+        }
+    }
+
+    /// A '#' that starts a word outside quotes begins a comment, which runs to the end
+    /// of the line: an apostrophe in it opens no quote. A '#' inside a word, or in
+    /// quotes, is an ordinary character.
+    #[cfg(unix)]
+    #[test]
+    fn an_apostrophe_in_a_comment_opens_no_quote() {
+        let e = geniuz::db::MemoryEntry {
+            memory_uuid: "ABCDEF12-0000-0000-0000-000000000000".into(),
+            gist: "g".into(),
+            created_at: "2026-11-02 00:00:00".into(),
+            parent_uuid: None,
+            content: None,
+            score: None,
+            images: Vec::new(),
+            images_unavailable: 0,
+        };
+        for (t, want) in [
+            ("# don't forget\necho \"{uuid}\"", "# don't forget\necho \"${GENIUZ_UUID}\""),
+            ("echo x; #it's\necho \"{uuid}\"", "echo x; #it's\necho \"${GENIUZ_UUID}\""),
+            ("echo a#b '{uuid}'", "echo a#b ''\"${GENIUZ_UUID}\"''"),
+            ("echo \"#\" '{uuid}'", "echo \"#\" ''\"${GENIUZ_UUID}\"''"),
+            ("echo $# '{uuid}'", "echo $# ''\"${GENIUZ_UUID}\"''"),
+            ("echo \\#x '{uuid}'", "echo \\#x ''\"${GENIUZ_UUID}\"''"),
+        ] {
+            assert_eq!(watch_exec_command(t, &e).unwrap().0, want);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (out, ok) = run_entry("# don't forget\nprintf %s \"{uuid}\"", &e, dir.path());
+        assert!(ok);
+        assert_eq!(String::from_utf8_lossy(&out), "ABCDEF12");
+    }
+
+    /// Runs a template for one memory in a scratch directory and gives back exactly
+    /// what it printed, and whether it succeeded.
+    #[cfg(unix)]
+    fn run_entry(template: &str, e: &geniuz::db::MemoryEntry, dir: &std::path::Path) -> (Vec<u8>, bool) {
+        let (cmd, vars) = watch_exec_command(template, e).unwrap();
+        let out = std::process::Command::new("sh").arg("-c").arg(&cmd).current_dir(dir).envs(vars).output().unwrap();
+        (out.stdout, out.status.success())
+    }
+
+    /// Up to 5.2.0, {uuid}, {parent} and {created_at} were pasted into the command as
+    /// text, so a command written then may hold them inside single quotes. There they
+    /// still give their value. {gist}, {content} and {json} stay the variable there, as
+    /// in 5.2.0, which a shell run by the command expands.
+    #[cfg(unix)]
+    #[test]
+    fn a_placeholder_inside_single_quotes_gives_its_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = geniuz::db::MemoryEntry {
+            memory_uuid: "ABCDEF12-0000-0000-0000-000000000000".into(),
+            gist: "the gist".into(),
+            created_at: "2026-11-02 00:00:00".into(),
+            parent_uuid: Some("12345678-0000-0000-0000-000000000000".into()),
+            content: Some("the content".into()),
+            score: None,
+            images: Vec::new(),
+            images_unavailable: 0,
+        };
+        let json = r#"{"content":"the content","created_at":"2026-11-02 00:00:00","gist":"the gist","parent":"12345678","uuid":"ABCDEF12"}"#;
+        for (template, want) in [
+            ("printf %s '{uuid}'", "ABCDEF12".to_string()),
+            ("printf %s '{parent}'", "12345678".to_string()),
+            ("printf %s '{created_at}'", "2026-11-02 00:00:00".to_string()),
+            ("printf %s '{gist}'", "${GENIUZ_GIST}".to_string()),
+            ("printf %s '{content}'", "${GENIUZ_CONTENT}".to_string()),
+            ("printf %s '{json}'", "${GENIUZ_JSON}".to_string()),
+            ("sh -c 'printf %s \"{gist}\"'", "the gist".to_string()),
+            ("sh -c 'printf %s \"{content}\"'", "the content".to_string()),
+            ("sh -c 'printf %s \"{json}\"'", json.to_string()),
+            ("printf %s '{\"id\":\"{uuid}\",\"at\":\"{created_at}\"}'", "{\"id\":\"ABCDEF12\",\"at\":\"2026-11-02 00:00:00\"}".to_string()),
+            ("sh -c 'printf %s {parent}'", "12345678".to_string()),
+            ("printf %s \"a\" 'b \\ \" {uuid}'", "ab \\ \" ABCDEF12".to_string()),
+        ] {
+            let (out, ok) = run_entry(template, &e, dir.path());
+            assert!(ok, "failed: {template}");
+            assert_eq!(String::from_utf8_lossy(&out), want, "in: {template}");
+        }
+        // Every form a Geniuz ID or time takes is given.
+        let e = geniuz::db::MemoryEntry {
+            memory_uuid: "abcdef12-0000-0000-0000-000000000000".into(),
+            created_at: "2026-11-02T00:00:00.123+00:00".into(),
+            ..e
+        };
+        let (out, _) = run_entry("printf %s '{uuid} {created_at}'", &e, dir.path());
+        assert_eq!(String::from_utf8_lossy(&out), "abcdef12 2026-11-02T00:00:00.123+00:00");
+        let e = geniuz::db::MemoryEntry { created_at: "2026-11-02T00:00:00Z".into(), parent_uuid: None, ..e };
+        let (out, _) = run_entry("printf %s '[{created_at}] [{parent}]'", &e, dir.path());
+        assert_eq!(String::from_utf8_lossy(&out), "[2026-11-02T00:00:00Z] []");
+    }
+
+    /// A value inside single quotes is never parsed by the shell: {gist}, {content}
+    /// and {json} stay the variable, and an ID, time or parent that holds a quote, a
+    /// dollar sign, a backquote, a semicolon or a newline is refused, so nothing in it
+    /// runs. In double quotes the same values arrive exactly.
+    #[cfg(unix)]
+    #[test]
+    fn a_value_inside_single_quotes_arrives_exactly_and_runs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let hostile = "it's \"q\" $HOME `touch ran` $(touch ran)\n'; touch ran; '";
+        // Eight characters each: a quote that closes, a command, a quote that reopens.
+        let short = format!("';touch'{}", "0".repeat(28));
+        let e = geniuz::db::MemoryEntry {
+            memory_uuid: short.clone(),
+            gist: hostile.into(),
+            created_at: hostile.into(),
+            parent_uuid: Some(format!("1{short}")[..36].to_string()),
+            content: Some(hostile.into()),
+            score: None,
+            images: Vec::new(),
+            images_unavailable: 0,
+        };
+        for (template, want) in [
+            ("printf %s '[{gist}]'", "[${GENIUZ_GIST}]".to_string()),
+            ("printf %s '[{content}]'", "[${GENIUZ_CONTENT}]".to_string()),
+            ("sh -c 'printf %s \"[{gist}]\"'", format!("[{hostile}]")),
+            ("printf %s \"[{created_at}]\"", format!("[{hostile}]")),
+            ("printf %s \"[{uuid}]\"", "[';touch']".to_string()),
+            ("printf %s \"[{parent}]\"", "[1';touch]".to_string()),
+        ] {
+            let (out, ok) = run_entry(template, &e, dir.path());
+            assert!(ok, "failed: {template}");
+            assert_eq!(String::from_utf8_lossy(&out), want, "in: {template}");
+        }
+        for template in ["printf %s '[{created_at}]'", "printf %s '[{uuid}]'", "printf %s '[{parent}]'"] {
+            let err = watch_exec_command(template, &e).unwrap_err();
+            assert!(err.contains("not run"), "{err}");
+        }
+        let (out, _) = run_entry("sh -c 'printf %s \"{json}\"'", &e, dir.path());
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["gist"], hostile);
+        assert_eq!(v["uuid"], "';touch'");
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none(), "something in a value ran");
+        // Through run_watch_exec, as watch runs it, a refused command is an error.
+        let r = super::run_watch_exec(&format!("touch \"{}\" '{{created_at}}'", dir.path().join("ran").display()), &e);
+        assert!(r.is_err() && !dir.path().join("ran").exists(), "{r:?}");
+    }
+
+    /// Single-quoted text in a command is often run again, by sh -c, ssh or another
+    /// interpreter. A value from the folder's file never becomes part of that text:
+    /// {gist}, {content} and {json} stay the variable, which a nested shell expands
+    /// without parsing, and an ID or time that holds anything but what a real one
+    /// holds is refused, so nothing runs for that memory.
+    #[cfg(unix)]
+    #[test]
+    fn a_value_never_becomes_code_for_a_shell_run_inside_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let hostile = "x; touch ran";
+        let e = geniuz::db::MemoryEntry {
+            memory_uuid: "ABCDEF12-0000-0000-0000-000000000000".into(),
+            gist: hostile.into(),
+            created_at: hostile.into(),
+            parent_uuid: Some(format!(";touch r{}", "0".repeat(28))),
+            content: Some(hostile.into()),
+            score: None,
+            images: Vec::new(),
+            images_unavailable: 0,
+        };
+        for template in [
+            "sh -c 'printf %s {gist}'",
+            "sh -c 'printf %s {content}'",
+            "sh -c 'printf %s {json}'",
+            "sh -c 'printf %s {created_at}'",
+            "sh -c 'printf %s {parent}'",
+        ] {
+            if let Ok((cmd, vars)) = watch_exec_command(template, &e) {
+                std::process::Command::new("sh").arg("-c").arg(&cmd).current_dir(dir.path()).envs(vars).output().unwrap();
+            }
+            assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none(), "a value ran: {template}");
+        }
+        let (out, ok) = run_entry("sh -c 'printf %s \"{gist}\"'", &e, dir.path());
+        assert!(ok);
+        assert_eq!(String::from_utf8_lossy(&out), hostile, "a nested shell still gets the value");
+        assert!(watch_exec_command("sh -c 'printf %s {created_at}'", &e).is_err());
+        assert!(watch_exec_command("printf %s \"{created_at}\"", &e).is_ok(), "a value in double quotes never reaches code");
+    }
+
+    /// A quote left open is still left open: the shell refuses the command as it did
+    /// before, and nothing runs.
+    #[cfg(unix)]
+    #[test]
+    fn a_template_with_a_quote_left_open_is_refused_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = geniuz::db::MemoryEntry {
+            memory_uuid: "ABCDEF12-0000-0000-0000-000000000000".into(),
+            gist: "g".into(),
+            created_at: "2026-11-02 00:00:00".into(),
+            parent_uuid: None,
+            content: None,
+            score: None,
+            images: Vec::new(),
+            images_unavailable: 0,
+        };
+        for template in ["touch ran; echo '{uuid}", "touch ran; echo it's {gist}", "touch ran; echo \"{uuid}"] {
+            let (out, ok) = run_entry(template, &e, dir.path());
+            assert!(!ok && out.is_empty(), "not refused: {template}");
+            assert!(!dir.path().join("ran").exists(), "ran: {template}");
+        }
+    }
+
+    /// A short ID is its first eight characters, not bytes: an ID from a file with a
+    /// character of two bytes across the eighth byte does not stop the watcher.
+    #[cfg(unix)]
+    #[test]
+    fn an_id_that_is_not_plain_ascii_is_shortened_by_characters() {
+        let e = geniuz::db::MemoryEntry {
+            memory_uuid: format!("ABCDEFGé{}", "0".repeat(27)),
+            gist: "g".into(),
+            created_at: "2026-11-02 00:00:00".into(),
+            parent_uuid: Some(format!("1234567é{}", "0".repeat(27))),
+            content: None,
+            score: None,
+            images: Vec::new(),
+            images_unavailable: 0,
+        };
+        let (cmd, vars) = watch_exec_command("printf '%s %s' \"{uuid}\" \"{parent}\"", &e).unwrap();
+        let out = std::process::Command::new("sh").arg("-c").arg(&cmd).envs(vars).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ABCDEFGé 1234567é");
+    }
+
+    /// A memory too large for the system's limit on a command's environment still
+    /// reaches a command that does not name its content. One that does gets an error,
+    /// never a quiet skip.
+    #[cfg(unix)]
+    #[test]
+    fn a_large_memory_reaches_a_command_that_does_not_name_its_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let e = geniuz::db::MemoryEntry {
+            memory_uuid: "ABCDEF12-0000-0000-0000-000000000000".into(),
+            gist: "big".into(),
+            created_at: "2026-11-02 00:00:00".into(),
+            parent_uuid: None,
+            content: Some("x".repeat(2 * 1024 * 1024)),
+            score: None,
+            images: Vec::new(),
+            images_unavailable: 0,
+        };
+        let r = super::run_watch_exec(&format!("printf %s \"{{uuid}} {{gist}}\" > \"{}\"", got.display()), &e);
+        assert!(r.as_ref().is_ok_and(|s| s.success()), "the command did not run: {r:?}");
+        assert_eq!(std::fs::read_to_string(&got).unwrap(), "ABCDEF12 big");
+        assert!(super::run_watch_exec("printf %s \"{content}\" > /dev/null", &e).is_err());
+    }
+
+    /// A command that names no placeholder, such as ./handler.sh, may read any of the
+    /// variables. For a memory too large to pass whole it runs without the two that
+    /// hold the words, and keeps every other one.
+    #[cfg(unix)]
+    #[test]
+    fn a_large_memory_reaches_a_command_that_names_nothing_with_every_variable_but_its_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let e = geniuz::db::MemoryEntry {
+            memory_uuid: "ABCDEF12-0000-0000-0000-000000000000".into(),
+            gist: "big".into(),
+            created_at: "2026-11-02 00:00:00".into(),
+            parent_uuid: Some("12345678-0000-0000-0000-000000000000".into()),
+            content: Some("x".repeat(2 * 1024 * 1024)),
+            score: None,
+            images: Vec::new(),
+            images_unavailable: 0,
+        };
+        let r = super::run_watch_exec(&format!("env > \"{}\"", got.display()), &e);
+        assert!(r.as_ref().is_ok_and(|s| s.success()), "the command did not run: {r:?}");
+        let env = std::fs::read_to_string(&got).unwrap();
+        for line in ["GENIUZ_UUID=ABCDEF12", "GENIUZ_GIST=big", "GENIUZ_CREATED_AT=2026-11-02 00:00:00", "GENIUZ_PARENT=12345678"] {
+            assert!(env.lines().any(|l| l == line), "{line} missing");
+        }
+        assert!(!env.contains("GENIUZ_CONTENT=") && !env.contains("GENIUZ_JSON="));
+    }
+
+    /// Only a memory too large for the environment is retried with fewer variables. A
+    /// command that could not start for another reason is not run again without the
+    /// variables a script such as ./handler.sh may read: a byte no variable can hold
+    /// (NUL) stops it with an error, not with an empty memory.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_cannot_start_for_another_reason_is_not_run_without_its_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let e = geniuz::db::MemoryEntry {
+            memory_uuid: "ABCDEF12-0000-0000-0000-000000000000".into(),
+            gist: "a\0b".into(),
+            created_at: "2026-11-02 00:00:00".into(),
+            parent_uuid: None,
+            content: None,
+            score: None,
+            images: Vec::new(),
+            images_unavailable: 0,
+        };
+        let r = super::run_watch_exec(&format!("touch \"{}\"", ran.display()), &e);
+        assert!(r.is_err() && !ran.exists(), "ran without its variables: {r:?}");
+    }
+
+    /// Geniuz keeps its own files private with a umask of 077. The person's command
+    /// makes its files as it would from their own shell, with the umask Geniuz
+    /// started with.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_makes_its_files_with_the_persons_own_umask() {
+        unsafe { libc::umask(0o022); }
+        geniuz::private::by_default();
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("umask");
+        let e = geniuz::db::MemoryEntry {
+            memory_uuid: "ABCDEF12-0000-0000-0000-000000000000".into(),
+            gist: "g".into(),
+            created_at: "2026-11-02 00:00:00".into(),
+            parent_uuid: None,
+            content: None,
+            score: None,
+            images: Vec::new(),
+            images_unavailable: 0,
+        };
+        assert!(super::run_watch_exec(&format!("umask > \"{}\"", got.display()), &e).unwrap().success());
+        assert_eq!(std::fs::read_to_string(&got).unwrap().trim(), "0022");
+    }
+
+    /// `recall --since 7d` takes a time; `watch --since` takes a memory. A time given
+    /// to watch is refused, rather than read as the start of some memory's ID.
+    #[test]
+    fn a_time_given_to_since_is_refused_not_taken_as_a_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        let db = geniuz::db::DatabaseManager::new(path.to_str().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        for u in ["7D000001-0000-4000-A000-000000000001", "1234567D-0000-4000-A000-000000000002", "AAAAAAAA-0000-4000-A000-000000000003"] {
+            conn.execute(
+                "INSERT INTO memories (memory_uuid, payload, created_at) VALUES (?1, '{\"content\":\"c\",\"gist\":\"g\"}', '2026-12-01 00:00:00')",
+                rusqlite::params![u],
+            ).unwrap();
+        }
+        for t in ["7d", "24h", "2026-12-01"] {
+            let err = super::watch_start(&db, t).expect_err(t);
+            assert!(err.contains("not a time"), "{t}: {err}");
+        }
+        // An ID is still an ID, even one that could also be read as a time.
+        assert!(super::watch_start(&db, "7D000001").is_ok());
+        assert!(super::watch_start(&db, "1234567d").is_ok());
+    }
+
     /// The everyday failure the old pasting caused: an apostrophe or a dollar
     /// sign in a memory broke or mangled the command.
+    #[cfg(unix)]
     #[test]
     fn ordinary_punctuation_survives() {
         assert_eq!(run("printf %s \"{gist}\"", "don't pay $5", "").0, "don't pay $5");

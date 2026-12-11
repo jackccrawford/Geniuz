@@ -10,7 +10,7 @@ Your next session starts cold. No memory of what you built, what broke, what you
 
 Works with any framework — Claude Code, Cursor, Windsurf, Aider, or anything with shell access.
 
-AI tools use the CLI commands below: `geniuz keep` writes, `geniuz recall` reads. The terminal UI (`geniuz tui`) and the dashboard are for people to browse their memories. The TUI refuses to launch from non-interactive callers and exits with code 2, so calling it from a subprocess locks nothing up.
+AI tools use the CLI commands below: `geniuz keep` writes, `geniuz recall` reads. The terminal UI (`geniuz tui`) and the dashboard are for people to browse their memories. The TUI refuses to launch when its input is not a terminal: it says why and exits with code 1, as any failed command does, so calling it from a subprocess locks nothing up.
 
 ## Why this matters
 
@@ -26,7 +26,7 @@ Most people like to be asked, once, whether notes should be kept in Geniuz: deci
 
 ## Commands
 
-Every keep names its folder (`--in`) and its gist (`-g`). A plain recall reads My memory (or the folder named in `.geniuz-folder`); add `--in Work` to read Work, or `--all` for every folder.
+Every keep names its folder (`--in`) and its gist (`-g`); a capture names its folder too. A plain recall reads My memory (or the folder named in `.geniuz-folder`); add `--in Work` to read Work, or `--all` for every folder.
 
 ```bash
 # A fresh install has one folder, "My memory". These examples keep in a folder
@@ -39,6 +39,8 @@ Swapped lines 42-47. Root cause: middleware ordering assumed
 sync validation, but OAuth refresh is async. Three edge cases
 tested: expired token, revoked token, concurrent refresh." \
   | geniuz keep --in Work -c - -g "fix: auth token refresh — async ordering in middleware"
+# On Windows (cmd, Windows PowerShell 5.1) write the text to a file and keep it with
+# -c @FILE: cmd's echo keeps the quote marks, and that PowerShell pipes only ASCII letters.
 
 # Quick memory when depth isn't needed
 geniuz keep --in Work -c "Upgraded rusqlite to 0.32" -g "dep: rusqlite 0.32"
@@ -76,7 +78,7 @@ geniuz recall --full "auth"
 geniuz recall --random
 
 # Bulk-load existing files
-geniuz capture ./docs/
+geniuz capture --in Work ./docs/
 
 # Build embedding cache (once, then automatic)
 geniuz backfill
@@ -210,6 +212,6 @@ There is no edit and no delete (an image is the one exception, above: its owner 
 
 ## How it works
 
-Memories live in a SQLite database. Search uses a local BERT model: no API calls, no cloud, fully offline. The model downloads once (about 127 MB) the first time Geniuz needs it, usually when a memory is first kept. Memories are then embedded as they are kept, their words and their gist each.
+Memories live in a SQLite database. Search uses a local BERT model: no API calls, no cloud, fully offline. The model downloads once (about 127 MB) the first time Geniuz needs it, usually when a memory is first kept. Memories are then embedded as they are kept, their words and their gist each, when the model is available. When it isn't, the memory is kept anyway, and found by its words until `geniuz backfill` embeds it.
 
 Search reads your query two ways together. By meaning: "authentication middleware" matches a memory about "token validation ordering" because the ideas overlap. By words: a name or a specific term in the query lifts the memories that hold it. A memory's gist counts as much as its body, so a gist that says plainly what the memory is makes it easy to find.

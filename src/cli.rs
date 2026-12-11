@@ -79,16 +79,38 @@ pub enum ImageAdmin {
     },
 }
 
+/// The example of keeping what comes through a pipe. It is not shown on Windows: cmd.exe's
+/// echo keeps the quote marks, and Windows PowerShell 5.1 turns letters outside ASCII into
+/// question marks on the way through (both measured on Windows by a reviewer, 10 Dec 2026).
+/// There, text that is long or has such letters goes in with -c @FILE.
+#[cfg(not(windows))]
+macro_rules! pipe_example {
+    () => {
+        "  echo \"content\" | geniuz keep -f Work -c - -g \"piped: from process\"\n"
+    };
+}
+#[cfg(windows)]
+macro_rules! pipe_example {
+    () => {
+        ""
+    };
+}
+
 #[derive(Subcommand)]
 pub enum Command {
     /// Keep a memory: what you learned, decided, or discovered
     #[command(
         alias = "remember",
         arg_required_else_help = true,
-        after_help = "Examples:\n  geniuz keep -f Work -c \"Token refresh order\" -g \"fix: auth token refresh\"\n  geniuz keep -f LIMEN -c @notes.md -g \"session: review\"\n  echo \"content\" | geniuz keep -f Work -c - -g \"piped: from process\"\n  geniuz keep -f Work -c \"The error after the upgrade\" -g \"bug: login screen\" --image shot.png\n\nThe folder and the gist are required: name where it goes, and write the gist for whoever finds it next. `geniuz folder list` lists the folders."
+        after_help = concat!(
+            "Examples:\n  geniuz keep -f Work -c \"Token refresh order\" -g \"fix: auth token refresh\"\n  geniuz keep -f Work -c @notes.md -g \"session: review\"\n",
+            pipe_example!(),
+            "  geniuz keep -f Work -c \"The error after the upgrade\" -g \"bug: login screen\" --image shot.png\n\nThe folder and the gist are required: name where it goes, and write the gist for whoever finds it next. `geniuz folder list` lists the folders."
+        )
     )]
     Keep {
-        /// Content to save
+        /// Content to save. @FILE reads it from a file, and - from a pipe. To keep words
+        /// that begin with @, start them with a space, which is not kept
         #[arg(short, long)]
         content: String,
 
@@ -179,7 +201,8 @@ pub enum Command {
         #[arg(long, value_name = "WHEN")]
         since: Option<String>,
 
-        /// Only memories before this time (same forms; a date includes that whole day)
+        /// Only memories up to this time, including the whole day, minute or second
+        /// it names (same forms; 24h, 7d and 2w are exact)
         #[arg(long, value_name = "WHEN")]
         until: Option<String>,
 
@@ -207,7 +230,8 @@ pub enum Command {
         #[arg(long, value_name = "WHEN")]
         since: Option<String>,
 
-        /// Only memories before this time (same forms; a date includes that whole day)
+        /// Only memories up to this time, including the whole day, minute or second
+        /// it names (same forms; 24h, 7d and 2w are exact)
         #[arg(long, value_name = "WHEN")]
         until: Option<String>,
 
@@ -227,7 +251,7 @@ pub enum Command {
     /// Capture files or directories into a folder
     #[command(
         arg_required_else_help = true,
-        after_help = "Examples:\n  geniuz capture -f Docs notes.md                      Single file\n  geniuz capture -f Docs ./docs/                       All .md files in directory\n  geniuz capture -f Docs *.md                          Shell glob\n  geniuz capture -f Docs --split notes.md              Split by ## headers\n  geniuz capture -f Docs --gist-prefix \"docs:\" a.md    Prefix all gists\n  geniuz capture -f Docs --dry-run ./notes/            Preview without importing\n\nEach file becomes a memory. With --split, each ## section becomes\na threaded memory under the file's root."
+        after_help = "Examples:\n  geniuz capture -f Docs notes.md                      Single file\n  geniuz capture -f Docs ./docs/                       All .md files in directory\n  geniuz capture -f Docs *.md                          Shell glob\n  geniuz capture -f Docs --split notes.md              Split by ## headers\n  geniuz capture -f Docs --gist-prefix \"docs:\" a.md    Prefix all gists\n  geniuz capture -f Docs --dry-run ./notes/            Preview without importing\n\nEach file becomes a memory. With --split, each ## section becomes\na threaded memory under the file's root; a file with one section or\nnone is kept whole, once. A directory is read one level deep, and\nlinks found in it are not followed."
     )]
     Capture {
         /// Files or directories to capture
@@ -254,7 +278,7 @@ pub enum Command {
 
     /// Watch for new memories in real time
     #[command(
-        after_help = "Examples:\n  geniuz watch                              Poll every 5 minutes\n  geniuz watch --interval 60                Poll every 60 seconds\n  geniuz watch --since 13625F6B:9D778206    Only memories after this one\n  geniuz watch --exec \"echo {uuid} {gist}\"  Run command on each new memory\n  geniuz watch --once --since 9D778206      Check once and exit\n\nPlaceholders for --exec:\n  {uuid}       UUID (short)\n  {gist}       Gist\n  {content}    Full content\n  {created_at} Timestamp\n  {parent}     Parent UUID (empty if none)\n  {json}       Full memory as JSON"
+        after_help = "Examples:\n  geniuz watch                                  Poll every 5 minutes\n  geniuz watch --interval 60                    Poll every 60 seconds\n  geniuz watch --since 13625F6B:9D778206        Only memories after this one\n  geniuz watch --exec 'echo \"{uuid}\" \"{gist}\"'  Run command on each new memory\n  geniuz watch --once --since 9D778206          Check once and exit\n\nPlaceholders for --exec:\n  {uuid}       UUID (short)\n  {gist}       Gist\n  {content}    Full content\n  {created_at} Timestamp\n  {parent}     Parent UUID (empty if none)\n  {json}       Full memory as JSON"
     )]
     Watch {
         /// Poll interval in seconds (default: 300 = 5 minutes)
@@ -265,7 +289,7 @@ pub enum Command {
         #[arg(short, long)]
         since: Option<String>,
 
-        /// Run command for each new memory (supports {uuid}, {gist}, {content}, {created_at}, {parent}, {json}; memory text arrives as a shell variable, so use double quotes, not single)
+        /// Run command for each new memory (supports {uuid}, {gist}, {content}, {created_at}, {parent}, {json}; each arrives as a shell variable, so put it in double quotes)
         #[arg(short, long)]
         exec: Option<String>,
 
@@ -300,7 +324,11 @@ pub enum Command {
     },
 
     /// Show stats for the folder in use
-    Status,
+    Status {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Launch the terminal UI for browsing your memories
     #[command(
