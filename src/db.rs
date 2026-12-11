@@ -688,6 +688,44 @@ impl DatabaseManager {
         }
     }
 
+    /// One memory exactly as its row holds it, by its full ID: its parent as stored (a
+    /// root may be its own parent, or have none), its time as written, and its payload
+    /// as text, not read as JSON, so keys Geniuz doesn't know are kept. Also whether it
+    /// has the vector for its words and the one for its gist that search by meaning
+    /// uses. None when no memory has that ID.
+    pub fn stored(&self, memory_uuid: &str) -> Result<Option<Stored>, String> {
+        let conn = self.conn()?;
+        let row = conn.query_row(
+            "SELECT memory_uuid, parent_uuid, created_at, payload FROM memories WHERE memory_uuid = ?1",
+            rusqlite::params![memory_uuid],
+            |r| {
+                let text = |i: usize| -> rusqlite::Result<String> {
+                    Ok(match r.get_ref(i)? {
+                        rusqlite::types::ValueRef::Null => String::new(),
+                        rusqlite::types::ValueRef::Integer(n) => n.to_string(),
+                        rusqlite::types::ValueRef::Real(x) => x.to_string(),
+                        rusqlite::types::ValueRef::Text(b) | rusqlite::types::ValueRef::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+                    })
+                };
+                Ok((text(0)?, r.get::<_, Option<String>>(1)?, text(2)?, text(3)?))
+            },
+        ).optional().map_err(|e| format!("Query failed: {}", e))?;
+        let Some((memory_uuid, parent_uuid, created_at, payload)) = row else { return Ok(None) };
+        // A folder from before gist vectors has no table for them: none.
+        let has = |table: &str| -> Result<bool, String> {
+            match conn.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE memory_uuid = ?1 AND length(embedding) = {VECTOR_BYTES})"),
+                rusqlite::params![memory_uuid], |r| r.get(0),
+            ) {
+                Ok(b) => Ok(b),
+                Err(e) if e.to_string().contains("no such table") => Ok(false),
+                Err(e) => Err(format!("Query failed: {}", e)),
+            }
+        };
+        let (words_embedded, gist_embedded) = (has("memory_embeddings")?, has("memory_gist_embeddings")?);
+        Ok(Some(Stored { memory_uuid, parent_uuid, created_at, payload, words_embedded, gist_embedded }))
+    }
+
     /// When a memory was kept, by UUID prefix.
     pub fn memory_timestamp(&self, uuid_prefix: &str) -> Result<Option<String>, String> {
         let conn = self.conn()?;
@@ -1957,6 +1995,18 @@ pub struct MemoryEntry {
     /// How many images it showed that are no longer kept. Left out of list lines;
     /// said, without more, where the memory itself is opened.
     pub images_unavailable: u32,
+}
+
+/// One memory's row as it is stored: see [`DatabaseManager::stored`].
+pub struct Stored {
+    pub memory_uuid: String,
+    pub parent_uuid: Option<String>,
+    pub created_at: String,
+    pub payload: String,
+    /// Whether it has the vector for its words that search by meaning uses.
+    pub words_embedded: bool,
+    /// Whether it has the vector for its gist.
+    pub gist_embedded: bool,
 }
 
 // =============================================================================

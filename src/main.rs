@@ -412,8 +412,13 @@ fn recall_grep(
         None => format!("searched: {}", dig.mode(terms)),
     };
     if json {
+        // Since 5.3 a line also carries its memory's full ID, address and universal time.
+        let folder = folder_id(db);
         let hits: Vec<serde_json::Value> = dig.hits.iter().map(|h| serde_json::json!({
             "uuid": short8(&h.memory_uuid), "created_at": h.created_at, "line": h.line,
+            "memory_uuid": h.memory_uuid,
+            "created_utc": geniuz::window::utc_rfc3339(&h.created_at),
+            "address": folder.as_deref().map(|f| format!("{}:{}", f, short8(&h.memory_uuid).to_uppercase())),
         })).collect();
         return Ok(serde_json::to_string_pretty(&serde_json::json!({
             "ok": true, "action": "grep", "lines": dig.lines, "memories": dig.memories,
@@ -456,18 +461,12 @@ fn recall_thread(
     let scope = on_screen(&geniuz::window::scope_line(Some(&label), thread.total, window, &shown));
 
     if json {
-        let data: Vec<serde_json::Value> = thread.entries.iter().map(|e| {
-            let mut v = serde_json::json!({ "uuid": short8(&e.memory_uuid), "gist": e.gist, "created_at": e.created_at });
-            if let Some(ref p) = e.parent_uuid { v["parent"] = serde_json::json!(short8(p)); }
-            if let Some(ref c) = e.content { v["content"] = serde_json::json!(c); }
-                    if e.images_unavailable > 0 && e.content.is_some() { v["images_unavailable"] = serde_json::json!(e.images_unavailable); }
-            if !e.images.is_empty() { v["images"] = serde_json::json!(e.images); }
-            v
-        }).collect();
+        let folder = folder_id(db);
+        let data: Vec<serde_json::Value> = thread.entries.iter().map(|e| memory_json(e, folder.as_deref())).collect();
         return Ok(serde_json::to_string_pretty(&serde_json::json!({
             "ok": true, "action": "thread", "root": short8(&thread.root),
             "total": thread.total, "count": data.len(), "memories": data,
-            "searched": { "thread": id, "since": window.since_label, "until": window.until_label },
+            "searched": { "thread": id, "since": window.since_label, "until": window.until_label, "from_utc": window.applied_utc().0, "before_utc": window.applied_utc().1 },
         })).unwrap());
     }
 
@@ -502,11 +501,41 @@ fn scope_text(db: &db::DatabaseManager, window: &geniuz::window::Window, mode: &
     }
 }
 
+/// One memory as every `--json` output gives it. `folder` is its folder's 8-character
+/// ID, when known. A field is there only when it has something to say: `parent` for a
+/// reply, `images` when it shows some, `score` from a search by meaning, `content`
+/// when its words were asked for, and `images_unavailable` beside its words when an
+/// image it showed is gone. The fields added in 5.3 are always there, null when there
+/// is nothing: the full IDs, the time in universal time, and the address.
+fn memory_json(e: &db::MemoryEntry, folder: Option<&str>) -> serde_json::Value {
+    let parent = e.parent_uuid.as_deref().filter(|p| !p.eq_ignore_ascii_case(&e.memory_uuid));
+    let mut v = serde_json::json!({
+        "uuid": short8(&e.memory_uuid), "gist": e.gist, "created_at": e.created_at,
+        "memory_uuid": e.memory_uuid,
+        "parent_uuid": parent,
+        "created_utc": geniuz::window::utc_rfc3339(&e.created_at),
+        "address": folder.map(|f| format!("{}:{}", f, short8(&e.memory_uuid).to_uppercase())),
+    });
+    if let Some(ref p) = e.parent_uuid { v["parent"] = serde_json::json!(short8(p)); }
+    if !e.images.is_empty() { v["images"] = serde_json::json!(e.images); }
+    if let Some(s) = e.score { v["score"] = serde_json::json!(format!("{:.3}", s)); }
+    if let Some(ref c) = e.content { v["content"] = serde_json::json!(c); }
+    if e.images_unavailable > 0 && e.content.is_some() { v["images_unavailable"] = serde_json::json!(e.images_unavailable); }
+    v
+}
+
+/// The 8-character ID of the folder `db` is, which starts each of its addresses. None
+/// for a file that has no folder ID.
+fn folder_id(db: &db::DatabaseManager) -> Option<String> {
+    db.address("").split_once(':').map(|(f, _)| f.to_string())
+}
+
 fn scope_json(db: &db::DatabaseManager, window: &geniuz::window::Window, mode: &str) -> serde_json::Value {
     serde_json::json!({
         "memories": db.count_in(window).ok(),
         "since": window.since_label, "until": window.until_label,
         "mode": mode,
+        "from_utc": window.applied_utc().0, "before_utc": window.applied_utc().1,
     })
 }
 
@@ -535,21 +564,24 @@ fn recall_all(
 
     if json {
         let data: Vec<_> = found.hits.iter().map(|h| {
-            let mut v = serde_json::json!({
-                "address": h.address(),
-                "folder": h.folder.name,
-                "gist": h.entry.gist,
-                "created_at": h.entry.created_at,
-            });
-            if let Some(s) = h.entry.score { v["score"] = serde_json::json!(format!("{:.3}", s)); }
-            if !h.entry.images.is_empty() { v["images"] = serde_json::json!(h.entry.images); }
-            if let Some(c) = content(h) { v["content"] = serde_json::json!(c); }
-            if h.entry.images_unavailable > 0 && v.get("content").is_some() { v["images_unavailable"] = serde_json::json!(h.entry.images_unavailable); }
+            let mut e = h.entry.clone();
+            e.content = content(h);
+            let mut v = memory_json(&e, Some(&h.folder.short_id()));
+            // Across folders a memory has always been named by its address, with the
+            // folder's name beside it, and not by a short ID and parent.
+            if let Some(m) = v.as_object_mut() {
+                m.remove("uuid");
+                m.remove("parent");
+            }
+            v["folder"] = serde_json::json!(h.folder.name);
             v
         }).collect();
         return serde_json::to_string_pretty(&serde_json::json!({
             "ok": true, "action": "recall", "count": data.len(), "memories": data,
-            "searched": { "folders": found.searched, "memories": found.memories, "mode": mode, "since": window.since_label, "until": window.until_label },
+            "searched": {
+                "folders": found.searched, "memories": found.memories, "mode": mode, "since": window.since_label, "until": window.until_label,
+                "from_utc": window.applied_utc().0, "before_utc": window.applied_utc().1,
+            },
             "skipped": found.skipped,
             "folders_not_searched": found.not_searched.iter().map(|(folder, reason)| serde_json::json!({ "folder": folder, "reason": reason })).collect::<Vec<_>>(),
         })).map_err(|e| e.to_string());
@@ -583,6 +615,126 @@ fn recall_all(
     }
     lines.push(scope);
     Ok(lines.join("\n"))
+}
+
+/// What `recall --count` found: the number, its closing line for standard error, and
+/// what couldn't be counted, which fails the command (said on standard error).
+struct Counted {
+    out: String,
+    scope: Option<String>,
+    missing: Option<String>,
+}
+
+/// What `recall --count` says to a query: no number would be true.
+const COUNT_NO_QUERY: &str = "A search by meaning ranks every memory, so it has no count: --grep counts the memories that hold the words.";
+
+/// `recall --count` in one folder: the memories in the window, those of them holding
+/// every --grep term, or those of the thread inside the window.
+fn recall_count(
+    db: &db::DatabaseManager, grep: &[String], thread: Option<&str>,
+    window: &geniuz::window::Window, json: bool,
+) -> Result<Counted, String> {
+    let terms = if grep.is_empty() { None } else { Some(geniuz::dig::Terms::parse(grep)?) };
+    // The pool counted from: the thread inside the window, or the whole window.
+    let (label, pool) = match thread {
+        Some(id) => {
+            let t = db.thread_in(id, window, 0)?;
+            (Some(format!("thread {} · root {}", id.trim().to_uppercase(), short8(&t.root))), t.total)
+        }
+        None => (None, db.count_in(window)?),
+    };
+    let (n, mode) = match &terms {
+        Some(terms) => {
+            let dig = db.grep_in(terms, window, thread, 0)?;
+            let mode = format!("{} · {} in {}", terms.describe(),
+                geniuz::dig::count(dig.lines, "line", "lines"), geniuz::dig::count(dig.memories, "memory", "memories"));
+            (dig.memories, mode)
+        }
+        None => (pool, "count".to_string()),
+    };
+    if json {
+        let (from_utc, before_utc) = window.applied_utc();
+        let mut searched = serde_json::json!({
+            "memories": pool, "since": window.since_label, "until": window.until_label,
+            "mode": mode, "from_utc": from_utc, "before_utc": before_utc,
+        });
+        if let Some(id) = thread { searched["thread"] = serde_json::json!(id); }
+        let out = serde_json::json!({ "ok": true, "action": "count", "count": n, "searched": searched });
+        return Ok(Counted { out: serde_json::to_string_pretty(&out).unwrap(), scope: None, missing: None });
+    }
+    let scope = geniuz::window::scope_line(label.as_deref(), pool, window, &mode);
+    Ok(Counted { out: n.to_string(), scope: Some(scope), missing: None })
+}
+
+/// `recall --all --count`: the sum across every folder, and each folder's own. A folder
+/// that couldn't be counted is named, and fails the count.
+fn recall_count_all(grep: &[String], window: &geniuz::window::Window, json: bool) -> Result<Counted, String> {
+    let terms = if grep.is_empty() { None } else { Some(geniuz::dig::Terms::parse(grep)?) };
+    let scan = geniuz::folders::Registry::from_env().scan();
+    let not_searched = geniuz::folders::not_searched(&scan);
+    let (mut total, mut pool, mut folders, mut skipped) = (0, 0, Vec::new(), Vec::new());
+    for f in scan.folders {
+        let found = db::DatabaseManager::open_existing(&f.db_path.to_string_lossy()).and_then(|db| {
+            let in_window = db.count_in(window)?;
+            let n = match &terms {
+                Some(terms) => db.grep_in(terms, window, None, 0)?.memories,
+                None => in_window,
+            };
+            Ok((n, in_window))
+        });
+        match found {
+            Ok((n, in_window)) => {
+                total += n;
+                pool += in_window;
+                folders.push(serde_json::json!({ "id": f.short_id(), "name": f.name, "count": n }));
+            }
+            Err(_) => skipped.push(f.name),
+        }
+    }
+    let mode = terms.as_ref().map_or("count".to_string(), |t| t.describe());
+    let missing = if skipped.is_empty() && not_searched.is_empty() {
+        None
+    } else {
+        let mut lines = Vec::new();
+        if !skipped.is_empty() {
+            lines.push(format!("Couldn't read: {}", skipped.join(", ")));
+        }
+        lines.extend(mcp::not_searched_lines(&not_searched));
+        lines.push("The count leaves them out.".to_string());
+        Some(lines.join("\n"))
+    };
+    if json {
+        let (from_utc, before_utc) = window.applied_utc();
+        let out = serde_json::json!({
+            "ok": missing.is_none(), "action": "count", "count": total,
+            "searched": {
+                "folders": folders.len(), "memories": pool, "mode": mode, "since": window.since_label, "until": window.until_label,
+                "from_utc": from_utc, "before_utc": before_utc,
+            },
+            "folders": folders,
+            "skipped": skipped,
+            "folders_not_searched": not_searched.iter().map(|(folder, reason)| serde_json::json!({ "folder": folder, "reason": reason })).collect::<Vec<_>>(),
+        });
+        return Ok(Counted { out: serde_json::to_string_pretty(&out).unwrap(), scope: None, missing });
+    }
+    let mut scope = format!("searched: {} · {} · {}", geniuz::dig::count(folders.len(), "folder", "folders"), geniuz::dig::count(pool, "memory", "memories"), mode);
+    if !window.is_all() {
+        scope.push_str(&format!(" · {}", window.describe()));
+    }
+    Ok(Counted { out: total.to_string(), scope: Some(scope), missing })
+}
+
+/// Give what `recall --count` found: the number (or the JSON) on standard output, then
+/// the closing line on standard error, and fail if anything couldn't be counted.
+fn print_count(c: Counted) -> Result<String, String> {
+    println!("{}", c.out);
+    if let Some(scope) = c.scope {
+        eprintln!("{}", scope);
+    }
+    match c.missing {
+        Some(why) => Err(why),
+        None => Ok(String::new()),
+    }
 }
 
 pub fn shorten_ts(ts: &str) -> String {
@@ -1306,7 +1458,7 @@ fn run(cli: Cli) -> Result<String, String> {
             ))
         }
 
-        Command::Recall { query, all, thread, grep, random, keyword: _, full, limit, since, until, json } => {
+        Command::Recall { query, all, thread, grep, random, keyword: _, full, limit, since, until, count, json } => {
             // --keyword is still accepted so older scripts run, and does nothing: one
             // search reads a query by meaning and by its words together (5.1.6).
             // `recall help` on its own shows recall's help. With anything else given it
@@ -1329,10 +1481,16 @@ fn run(cli: Cli) -> Result<String, String> {
             }
 
             let window = geniuz::window::Window::parse(since.as_deref(), until.as_deref())?;
+            if count && query.is_some() {
+                return Err(COUNT_NO_QUERY.to_string());
+            }
 
             if all {
                 if IN_FOLDER.get().and_then(|f| f.as_deref()).is_some() {
                     return Err("--all searches every folder, so it can't be combined with --in.".to_string());
+                }
+                if count {
+                    return print_count(recall_count_all(&grep, &window, json)?);
                 }
                 // Exact words in every folder: the same listing the MCP tool gives
                 // (5.1.6; before it, the command line refused --all with --grep).
@@ -1360,6 +1518,9 @@ fn run(cli: Cli) -> Result<String, String> {
                 None => get_db()?,
             };
             let thread = thread_address.map(|(_, memory)| memory).or(thread);
+            if count {
+                return print_count(recall_count(&db, &grep, thread.as_deref(), &window, json)?);
+            }
             if let Some((folder, memory)) = &opened {
                 if db.get_by_uuid_prefix(memory)?.is_none() {
                     return Err(format!("No memory {} in folder {}.", memory, folder));
@@ -1403,6 +1564,8 @@ fn run(cli: Cli) -> Result<String, String> {
                 Some(q) if !semantic_ready => format!("keyword \"{q}\""),
                 Some(q) => geniuz::dig::semantic_mode(q),
             };
+            // One memory opened by its address or its ID, rather than found by a search.
+            let mut opened_one = false;
             let mut entries = if random {
                 match db.random_in(&window)? {
                     Some(e) => vec![e],
@@ -1415,7 +1578,10 @@ fn run(cli: Cli) -> Result<String, String> {
                 let q = query.as_deref().unwrap();
                 if looks_like_uuid(q) {
                     match db.get_by_uuid_prefix(q)? {
-                        Some(entry) => vec![entry],
+                        Some(entry) => {
+                            opened_one = true;
+                            vec![entry]
+                        }
                         None => {
                             eprintln!("[geniuz] No memory found matching UUID {}, so searching for it as words instead.", q);
                             mode = format!("search \"{q}\" (no memory has that id)");
@@ -1437,19 +1603,18 @@ fn run(cli: Cli) -> Result<String, String> {
             }
 
             if json {
-                let data: Vec<serde_json::Value> = entries.iter().map(|e| {
-                    let mut v = serde_json::json!({
-                        "uuid": short8(&e.memory_uuid),
-                        "gist": e.gist,
-                        "created_at": e.created_at,
-                    });
-                    if let Some(ref p) = e.parent_uuid { v["parent"] = serde_json::json!(short8(p)); }
-                    if !e.images.is_empty() { v["images"] = serde_json::json!(e.images); }
-                    if let Some(s) = e.score { v["score"] = serde_json::json!(format!("{:.3}", s)); }
-                    if let Some(ref c) = e.content { v["content"] = serde_json::json!(c); }
-                    if e.images_unavailable > 0 && e.content.is_some() { v["images_unavailable"] = serde_json::json!(e.images_unavailable); }
-                    v
-                }).collect();
+                let folder = folder_id(&db);
+                let mut data: Vec<serde_json::Value> = entries.iter().map(|e| memory_json(e, folder.as_deref())).collect();
+                // One memory opened alone also gives its row exactly as stored.
+                if let (true, [e], [v]) = (opened_one, entries.as_slice(), data.as_mut_slice()) {
+                    if let Some(st) = db.stored(&e.memory_uuid)? {
+                        v["stored"] = serde_json::json!({
+                            "memory_uuid": st.memory_uuid, "parent_uuid": st.parent_uuid,
+                            "created_at": st.created_at, "payload": st.payload,
+                        });
+                        v["embedded"] = serde_json::json!({ "words": st.words_embedded, "gist": st.gist_embedded });
+                    }
+                }
                 let mut out = serde_json::json!({
                     "ok": true, "action": "recall", "count": data.len(), "memories": data,
                     "searched": scope_json(&db, &window, &mode),
@@ -1508,6 +1673,18 @@ fn run(cli: Cli) -> Result<String, String> {
                 }
             }
             lines.extend(harvest.lines());
+            // One memory opened alone: when it was kept, exactly, its whole ID and its parent's.
+            if let (true, [e]) = (opened_one, entries.as_slice()) {
+                // Each from the folder's file, so shown as the memory's own line is.
+                lines.push(match geniuz::window::stored_utc(&e.created_at) {
+                    Some(t) => format!("kept: {}", t.format("%Y-%m-%d %H:%M:%S%.f UTC")),
+                    None => on_screen(&format!("kept: {}", e.created_at)),
+                });
+                lines.push(on_screen(&format!("id: {}", e.memory_uuid)));
+                if let Some(p) = e.parent_uuid.as_deref().filter(|p| !p.eq_ignore_ascii_case(&e.memory_uuid)) {
+                    lines.push(on_screen(&format!("reply to: {}", p)));
+                }
+            }
             lines.push(scope);
             Ok(lines.join("\n"))
         }
@@ -1527,18 +1704,8 @@ fn run(cli: Cli) -> Result<String, String> {
             }
 
             if json {
-                let data: Vec<serde_json::Value> = entries.iter().map(|e| {
-                    let mut v = serde_json::json!({
-                        "uuid": short8(&e.memory_uuid),
-                        "gist": e.gist,
-                        "created_at": e.created_at,
-                    });
-                    if let Some(ref p) = e.parent_uuid { v["parent"] = serde_json::json!(short8(p)); }
-                    if !e.images.is_empty() { v["images"] = serde_json::json!(e.images); }
-                    if let Some(ref c) = e.content { v["content"] = serde_json::json!(c); }
-                    if e.images_unavailable > 0 && e.content.is_some() { v["images_unavailable"] = serde_json::json!(e.images_unavailable); }
-                    v
-                }).collect();
+                let folder = folder_id(&db);
+                let data: Vec<serde_json::Value> = entries.iter().map(|e| memory_json(e, folder.as_deref())).collect();
                 return Ok(serde_json::to_string_pretty(&serde_json::json!({
                     "ok": true, "action": "recent", "count": data.len(), "memories": data,
                     "searched": scope_json(&db, &window, "recent"),
@@ -1597,6 +1764,9 @@ fn run(cli: Cli) -> Result<String, String> {
                 }
                 None => get_db()?,
             };
+
+            // For each memory's address in --json.
+            let folder = folder_id(&db);
 
             let mut text_in_single_quotes = false;
             if let Some(t) = exec.as_deref() {
@@ -1674,18 +1844,7 @@ fn run(cli: Cli) -> Result<String, String> {
                                 }
                             }
                         } else if json {
-                            let uuid_short = short8(&e.memory_uuid);
-                            let parent_short = e.parent_uuid.as_deref().map(short8);
-                            let mut v = serde_json::json!({
-                                "uuid": uuid_short,
-                                "gist": &e.gist,
-                                "created_at": &e.created_at,
-                            });
-                            if let Some(p) = parent_short { v["parent"] = serde_json::json!(p); }
-                            if !e.images.is_empty() { v["images"] = serde_json::json!(e.images); }
-                            if let Some(ref c) = e.content { v["content"] = serde_json::json!(c); }
-                    if e.images_unavailable > 0 && e.content.is_some() { v["images_unavailable"] = serde_json::json!(e.images_unavailable); }
-                            println!("{}", serde_json::to_string(&v).unwrap());
+                            println!("{}", serde_json::to_string(&memory_json(e, folder.as_deref())).unwrap());
                         } else {
                             let uuid_short = short8(&e.memory_uuid);
                             let ts = shorten_ts(&e.created_at);
@@ -1978,6 +2137,38 @@ mod folder_flag_tests {
         for path in ["$HOME.png", "a\"b.png", "100%.png", "wow!.png", "`x`.png", "-x.png", "a\u{1b}b.png", "a\u{202E}b.png", ""] {
             assert_eq!(file_word_for(path), "<file>", "{path:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod memory_json_tests {
+    use super::memory_json;
+
+    fn entry(uuid: &str, parent: Option<&str>) -> geniuz::db::MemoryEntry {
+        geniuz::db::MemoryEntry {
+            memory_uuid: uuid.into(), gist: "g".into(), created_at: "2026-12-09 03:14:07".into(),
+            parent_uuid: parent.map(Into::into), content: None, score: None, images: Vec::new(), images_unavailable: 0,
+        }
+    }
+
+    /// A search by meaning gives each memory its score, to three places, as text: the
+    /// command-line tests have no search model, so it is shown here.
+    #[test]
+    fn a_score_is_given_as_text_to_three_places() {
+        let mut e = entry("3487B9B0-5C1E-4F7A-9A2B-0D4E6F8A1C3E", None);
+        e.score = Some(0.81234);
+        assert_eq!(memory_json(&e, None)["score"], "0.812");
+        assert!(memory_json(&entry("3487B9B0-5C1E-4F7A-9A2B-0D4E6F8A1C3E", None), None).get("score").is_none());
+    }
+
+    /// An ID read from a file someone else wrote is shortened by characters, never cut
+    /// inside one.
+    #[test]
+    fn an_id_that_is_not_plain_ascii_is_shortened_by_characters() {
+        let v = memory_json(&entry("ÉÉÉÉÉÉÉÉÉÉ", Some("ÀÀÀ")), Some("1A2B3C4D"));
+        assert_eq!(v["uuid"], "ÉÉÉÉÉÉÉÉ");
+        assert_eq!(v["parent"], "ÀÀÀ");
+        assert_eq!(v["address"], "1A2B3C4D:ÉÉÉÉÉÉÉÉ");
     }
 }
 

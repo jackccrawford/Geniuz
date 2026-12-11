@@ -603,13 +603,13 @@ fn recall_by_address(reg: &Registry, args: &Value) -> Option<(String, bool)> {
     Some(execute_recall(&db, None, &rewritten))
 }
 
-/// What an all-folders listing found: (time, address, folder name, line), newest
+/// What an all-folders listing found: (time, address, folder name, line, full ID), newest
 /// first, cut to the limit; how many lines matched in how many memories, before the
 /// limit; how many folders were read; those that could not be; and the window it
 /// was read in, as a person reads it (empty for all of time). `not_searched` holds
 /// the folders known but not usable right now, each with the reason.
 pub(crate) struct GrepAll {
-    pub hits: Vec<(String, String, String, String)>,
+    pub hits: Vec<(String, String, String, String, String)>,
     pub lines: usize,
     pub memories: usize,
     pub searched: usize,
@@ -637,7 +637,7 @@ pub(crate) fn grep_all(reg: &Registry, terms: &geniuz::dig::Terms, window: &Wind
                 memories += dig.memories;
                 for h in dig.hits {
                     let address = format!("{}:{}", f.short_id(), h.memory_uuid.chars().take(8).collect::<String>().to_uppercase());
-                    hits.push((h.created_at, address, f.name.clone(), h.line));
+                    hits.push((h.created_at, address, f.name.clone(), h.line, h.memory_uuid));
                 }
             }
             Err(_) => skipped.push(f.name),
@@ -661,8 +661,9 @@ pub(crate) fn grep_all_scope(found: &GrepAll, grep: &[String]) -> String {
 
 /// `recall --all --grep --json`.
 pub(crate) fn grep_all_json(found: &GrepAll, grep: &[String]) -> Value {
-    let hits: Vec<Value> = found.hits.iter().map(|(at, address, folder, line)| json!({
+    let hits: Vec<Value> = found.hits.iter().map(|(at, address, folder, line, id)| json!({
         "address": address, "folder": folder, "created_at": at, "line": line,
+        "memory_uuid": id, "created_utc": geniuz::window::utc_rfc3339(at),
     })).collect();
     json!({
         "ok": true, "action": "grep", "count": hits.len(), "hits": hits,
@@ -678,7 +679,7 @@ pub(crate) fn grep_all_json(found: &GrepAll, grep: &[String]) -> Value {
 pub(crate) fn grep_all_text(found: &GrepAll, grep: &[String]) -> String {
     let mut lines: Vec<String> = found.hits
         .iter()
-        .map(|(at, address, folder, line)| format!("{} | {} | {} | {}", address, folder, crate::shorten_ts(at), line))
+        .map(|(at, address, folder, line, _)| format!("{} | {} | {} | {}", address, folder, crate::shorten_ts(at), line))
         .collect();
     if !found.skipped.is_empty() {
         lines.push(format!("Couldn't read: {}", found.skipped.join(", ")));

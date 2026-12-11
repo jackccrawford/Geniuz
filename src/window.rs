@@ -101,6 +101,12 @@ impl Window {
         }
     }
 
+    /// The bounds applied, as RFC 3339 in universal time: from (inclusive) and before
+    /// (exclusive). None where there is no bound.
+    pub fn applied_utc(&self) -> (Option<String>, Option<String>) {
+        (self.since.as_deref().and_then(utc_rfc3339), self.until.as_deref().and_then(utc_rfc3339))
+    }
+
     /// How the window reads to a person: `since 7d`, `2026-09-01 – 2026-09-30`.
     /// Empty when unbounded.
     pub fn describe(&self) -> String {
@@ -212,6 +218,61 @@ fn normalize(created_at: &str) -> Option<String> {
         .map(|t| t.format(SQL_TS).to_string())
 }
 
+/// A stored `created_at`, or a bound of a window, as RFC 3339 in universal time,
+/// `2026-12-09T03:14:07Z`, which `--since` and `--until` take back as it is. A stored
+/// time with no zone is universal time, as Geniuz writes it. A fraction of a second is
+/// kept. None when the text can't be read as a time: it is never guessed at. None too
+/// for a time the window's SQL can't read (see [`sqlite_reads`]), since that window
+/// would never find the memory by it.
+pub fn utc_rfc3339(stored: &str) -> Option<String> {
+    stored_utc(stored).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+}
+
+/// Whether SQLite's datetime(), which every window's SQL reads a stored time with,
+/// reads this shape: `YYYY-MM-DD`, a space or `T`, `HH:MM:SS`, an optional fraction,
+/// an optional `Z` or offset of at most 14 hours, every field with all its digits and
+/// nothing before it. Chrono is more forgiving (`2026-12-9`, a leading space, a leap
+/// second, `+0200`), and SQLite gives NULL for those.
+fn sqlite_reads(s: &str) -> bool {
+    let b = s.as_bytes();
+    let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
+    if !(b.len() >= 19 && digits(0..4) && b[4] == b'-' && digits(5..7) && b[7] == b'-' && digits(8..10)
+        && matches!(b[10], b' ' | b'T') && digits(11..13) && b[13] == b':' && digits(14..16)
+        && b[16] == b':' && digits(17..19) && b[17] <= b'5')
+    {
+        return false;
+    }
+    let mut rest = &b[19..];
+    if let Some(after) = rest.strip_prefix(b".") {
+        let n = after.iter().take_while(|d| d.is_ascii_digit()).count();
+        if n == 0 {
+            return false;
+        }
+        rest = &after[n..];
+    }
+    match rest {
+        [] | [b'Z' | b'z'] => true,
+        [b'+' | b'-', h1, h0, b':', m1, m0] => {
+            [h1, h0, m1, m0].iter().all(|d| d.is_ascii_digit()) && (h1 - b'0') * 10 + (h0 - b'0') <= 14 && *m1 <= b'5'
+        }
+        _ => false,
+    }
+}
+
+/// A stored `created_at` as an instant: see [`utc_rfc3339`].
+pub fn stored_utc(stored: &str) -> Option<DateTime<Utc>> {
+    // SQLite allows spaces after a time, not before it.
+    let s = stored.trim_end();
+    if !sqlite_reads(s) {
+        return None;
+    }
+    let naive = |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").map(|t| t.and_utc());
+    naive(s)
+        .or_else(|_| DateTime::parse_from_rfc3339(s).map(|t| t.with_timezone(&Utc)))
+        .or_else(|_| naive(&s.replacen('T', " ", 1)))
+        .ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,6 +372,55 @@ mod tests {
         assert!(!w.contains("2026-09-29T23:59:59Z"));
         assert!(!w.contains("not a time"));
         assert!(Window::all().contains("not a time"));
+    }
+
+    #[test]
+    fn a_stored_time_in_universal_time_goes_back_into_the_window_that_finds_it() {
+        assert_eq!(utc_rfc3339("2026-12-09 03:14:07").as_deref(), Some("2026-12-09T03:14:07Z"));
+        assert_eq!(utc_rfc3339("2026-12-09T03:14:07").as_deref(), Some("2026-12-09T03:14:07Z"));
+        assert_eq!(utc_rfc3339("2026-12-09T03:14:07+02:00").as_deref(), Some("2026-12-09T01:14:07Z"));
+        assert_eq!(utc_rfc3339("2026-12-09 03:14:07.250").as_deref(), Some("2026-12-09T03:14:07.250Z"));
+        for unreadable in ["", "yesterday", "2026-12-09", "2026-12-09 03:14"] {
+            assert_eq!(utc_rfc3339(unreadable), None, "{unreadable}");
+        }
+        for stored in ["2026-12-09 03:14:07", "2026-12-09T03:14:07", "2026-12-09T05:14:07+02:00"] {
+            let at = utc_rfc3339(stored).unwrap();
+            assert!(Window::parse_at(Some(&at), None, now()).unwrap().contains(stored), "--since {at}");
+            assert!(Window::parse_at(None, Some(&at), now()).unwrap().contains(stored), "--until {at}");
+        }
+    }
+
+    /// A time is given only when the window's own SQL reads it: whatever `created_utc`
+    /// says goes back into `--since` and `--until` and finds the memory in SQLite.
+    /// Shapes another program might write, read here by SQLite itself.
+    #[test]
+    fn a_time_is_given_only_when_the_windows_sql_finds_it_by_that_time() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let samples = [
+            "2026-12-09 03:14:07", "2026-12-09T03:14:07", "2026-12-09T03:14:07Z", "2026-12-09T03:14:07z",
+            "2026-12-09T05:14:07+02:00", "2026-12-09T03:14:07-00:00", "2026-12-09 03:14:07.250",
+            "2026-12-09T03:14:07.123456789Z", "2026-12-09 03:14:07 ", "2026-12-09T03:14:07+14:30",
+            // Fields without their leading zero, and spaces where SQLite wants a digit.
+            "2026-12-9 03:14:07", "2026-12-09 3:14:07", "2026-12-09 03:4:07", "2026-12-09 03:14:7",
+            "2026-1-09 03:14:07", " 2026-12-09 03:14:07", "2026-12-09  3:14:07", "2026-12- 9 03:14:07",
+            // A leap second, an offset SQLite doesn't take, a year in another form.
+            "2026-12-09 03:14:60", "2026-12-09T03:14:07+0200", "2026-12-09T03:14:07+15:00",
+            "+2026-12-09 03:14:07", "02026-12-09 03:14:07", "2026-12-09t03:14:07", "2026-12-09 03:14:07.",
+        ];
+        // Geniuz's own shape and those SQLite reads too are given; the rest are not.
+        for (i, stored) in samples.iter().enumerate() {
+            assert_eq!(utc_rfc3339(stored).is_some(), i < 10, "{stored:?}");
+        }
+        for stored in samples {
+            let Some(at) = utc_rfc3339(stored) else { continue };
+            for w in [Window::parse_at(Some(&at), None, now()).unwrap(), Window::parse_at(None, Some(&at), now()).unwrap()] {
+                let (cond, params) = w.sql("?2", 1);
+                let found: bool = conn
+                    .query_row(&format!("SELECT coalesce({cond}, 0)"), rusqlite::params![params[0], stored], |r| r.get(0))
+                    .unwrap_or_else(|e| panic!("{stored:?}: {e}"));
+                assert!(found, "{stored:?} gives created_utc {at}, and the window from it leaves it out");
+            }
+        }
     }
 
     #[test]

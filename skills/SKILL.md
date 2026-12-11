@@ -67,6 +67,10 @@ geniuz recall --all --grep Cubic                  # the same, in every folder
 # A whole thread, root first, from any memory in it
 geniuz recall --thread A1B2C3D4
 
+# How many: the number alone, and what was counted on stderr
+geniuz recall --count --since 7d
+geniuz recall --count --grep Cubic                # memories holding every term
+
 # Recent memories: recall with no search
 geniuz recall
 geniuz recall -l 5
@@ -144,6 +148,17 @@ words they hold, so a topic, a name or a term all work in one query.
    read the whole conversation.
 4. Read the last line. `searched: 312 memories · since 7d · grep "Cubic"`
    says what "nothing found" means: nothing *in that scope*.
+
+`--count` gives the number alone: the memories in the window, those holding
+the `--grep` terms, or those in a `--thread`. A search by meaning has no count,
+since it ranks every memory.
+
+With `--json`, each memory carries its full ID (`memory_uuid`, `parent_uuid`),
+its address, and `created_utc`, the time it was kept in universal time, which
+`--since` and `--until` take back as it is. One memory opened by its address
+or ID also gives its row as stored (`stored`) and whether it is searchable by
+meaning (`embedded`). A line `--grep` finds carries its memory's `memory_uuid`,
+address and `created_utc`, but not `parent_uuid`.
 
 Through MCP the same works as `recall` arguments: `folder`, `all`, `since`,
 `until`, `grep` (a word or a list), `thread`. `query` takes an address too.
