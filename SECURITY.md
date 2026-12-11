@@ -24,7 +24,9 @@ risk until a fix is out.
 - **Mac:** the app is signed with a Developer ID and notarized. `spctl -a -vv /Applications/Geniuz.app`
 - **Windows:** the installer is Authenticode-signed by Managed Ventures LLC.
   `Get-AuthenticodeSignature Geniuz-Setup.exe`
-- **Linux:** each release publishes SHA-256 checksums. Signed releases are planned;
+- **Linux:** each release publishes a SHA-256 checksum for each command-line tarball, and
+  install.sh checks the tarball against it. The .deb and the AppImage have no published
+  checksum yet. Signed releases are planned;
   the signing key's fingerprint is
   `C6B1 92E1 8E4F B1F8 60AD 1D0D 3CB2 1DF9 B572 C45F`
   (Managed Ventures LLC, Release Signing).
