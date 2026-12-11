@@ -322,3 +322,42 @@ fn a_gist_is_one_line_in_every_listing() {
         assert!(text.contains("rev B0GUS000 | 2026-12-01 09:00 | forged"), "{args:?}: {text}");
     }
 }
+
+/// One memory opened alone says when it was kept, its whole ID and its parent's, each
+/// as the file holds it. A time that is not a time, and an ID with something after the
+/// eight characters a person types, reach the terminal with their control characters
+/// shown as U+FFFD.
+#[test]
+fn a_memory_opened_alone_shows_its_time_id_and_parent_with_their_control_characters_shown() {
+    let (_t, home) = scratch();
+    let root = format!("F00DF00D\u{1b}]0;t\u{7}{}", "0".repeat(22));
+    let conn = rusqlite::Connection::open(home.join("memory.db")).unwrap();
+    conn.execute(
+        "INSERT INTO memories (memory_uuid, payload, created_at, parent_uuid) VALUES (?1, ?2, ?3, ?1)",
+        rusqlite::params![root, r#"{"gist":"root","content":"Harbor root"}"#, "9\u{1b}[2J\u{1b}]0;t\u{7}"],
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO memories (memory_uuid, payload, parent_uuid) VALUES ('BEEFBEEF-0000-4000-A000-000000000002', ?1, ?2)",
+        rusqlite::params![r#"{"gist":"reply","content":"Harbor reply"}"#, root],
+    ).unwrap();
+    drop(conn);
+
+    let folder = String::from_utf8(geniuz(&home, &["folder", "show", "My memory", "--json"]).stdout).unwrap();
+    let folder: serde_json::Value = serde_json::from_str(&folder).unwrap();
+    let folder = folder["id"].as_str().unwrap().to_string();
+    for args in [
+        vec!["recall", "-f", "My memory", "F00DF00D"],
+        vec!["recall", "-f", "My memory", "BEEFBEEF"],
+        vec!["recall", &format!("{folder}:F00DF00D")],
+    ] {
+        let out = geniuz(&home, &args);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{args:?}: {}", said(&out));
+        assert!(text.contains("kept: ") && text.contains("id: "), "{args:?}: {text}");
+        for c in ['\u{1b}', '\u{7}'] {
+            assert!(!text.contains(c), "{args:?} printed {c:?}: {text:?}");
+        }
+    }
+    let out = geniuz(&home, &["recall", "-f", "My memory", "BEEFBEEF"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("reply to: F00DF00D\u{FFFD}]0;t\u{FFFD}"), "{}", said(&out));
+}
