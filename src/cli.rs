@@ -82,7 +82,7 @@ pub enum ImageAdmin {
 /// The example of keeping what comes through a pipe. It is not shown on Windows: cmd.exe's
 /// echo keeps the quote marks, and Windows PowerShell 5.1 turns letters outside ASCII into
 /// question marks on the way through (both measured on Windows by a reviewer, 10 Dec 2026).
-/// There, text that is long or has such letters goes in with -c @FILE.
+/// There, text that is long or has such letters goes in from a file.
 #[cfg(not(windows))]
 macro_rules! pipe_example {
     () => {
@@ -96,6 +96,22 @@ macro_rules! pipe_example {
     };
 }
 
+/// The example of keeping from a file. On Windows the file's name is in double quotes:
+/// Windows PowerShell reads an unquoted @notes.md as something of its own and stops with
+/// an error, and the quotes do no harm in cmd.exe (both measured on Windows, 11 Dec 2026).
+#[cfg(not(windows))]
+macro_rules! file_example {
+    () => {
+        "  geniuz keep -f Work -c @notes.md -g \"session: review\"\n"
+    };
+}
+#[cfg(windows)]
+macro_rules! file_example {
+    () => {
+        "  geniuz keep -f Work -c \"@notes.md\" -g \"session: review\"\n"
+    };
+}
+
 #[derive(Subcommand)]
 pub enum Command {
     /// Keep a memory: what you learned, decided, or discovered
@@ -103,7 +119,8 @@ pub enum Command {
         alias = "remember",
         arg_required_else_help = true,
         after_help = concat!(
-            "Examples:\n  geniuz keep -f Work -c \"Token refresh order\" -g \"fix: auth token refresh\"\n  geniuz keep -f Work -c @notes.md -g \"session: review\"\n",
+            "Examples:\n  geniuz keep -f Work -c \"Token refresh order\" -g \"fix: auth token refresh\"\n",
+            file_example!(),
             pipe_example!(),
             "  geniuz keep -f Work -c \"The error after the upgrade\" -g \"bug: login screen\" --image shot.png\n\nThe folder and the gist are required: name where it goes, and write the gist for whoever finds it next. `geniuz folder list` lists the folders."
         )
