@@ -81,9 +81,17 @@ fn run_inner() -> Result<()> {
     )?;
     terminal.show_cursor()?;
     if let Some(draft) = result? {
-        println!("This draft was not kept, so here it is to copy:\n\n{draft}");
+        println!("This draft was not kept, so here it is to copy:\n\n{}", to_copy(&draft));
     }
     Ok(())
+}
+
+/// An unkept draft as it is printed once the app has left the screen. A paste goes
+/// into a draft as it came, so it can hold an escape sequence, and the terminal would
+/// act on one printed as it is. Line breaks and tabs are the draft's own; the marks
+/// kept are the ones the app keeps when it draws (see `drawn`).
+fn to_copy(draft: &str) -> String {
+    geniuz::folders::as_shown(draft, &['\n', '\t', '\u{200E}', '\u{200F}', '\u{061C}'])
 }
 
 /// Ctrl with a letter is a shortcut, never text, so one the app doesn't use
@@ -783,6 +791,13 @@ fn ui(f: &mut Frame, app: &mut App) {
 }
 
 fn render_status(f: &mut Frame, app: &App, area: Rect) {
+    // The status is where a failed command says why and a keep gives its address, and
+    // the row is cut at the screen's edge. So a long name, or a file's whole path,
+    // gives way to it: the label has what the status leaves, and never less than half
+    // the row, which a name of ordinary length fits in whatever the status says.
+    let status = drawn(&app.status);
+    let room = (area.width as usize).saturating_sub(" geniuz ".len() + 1 + 2);
+    let most = room.saturating_sub(Line::raw(status.as_str()).width()).max(room / 2);
     let line = Line::from(vec![
         Span::styled(
             " geniuz ",
@@ -792,9 +807,9 @@ fn render_status(f: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
-        Span::styled(app.folder.clone(), Style::default().fg(Color::Cyan)),
+        Span::styled(cut_to_columns(&drawn(&app.folder), most), Style::default().fg(Color::Cyan)),
         Span::raw("  "),
-        Span::raw(drawn(&app.status)),
+        Span::raw(status),
     ]);
     f.render_widget(Paragraph::new(line), area);
 }
@@ -1189,6 +1204,29 @@ fn drawn(text: &str) -> String {
     geniuz::folders::as_shown(&spaced, &['\u{200E}', '\u{200F}', '\u{061C}'])
 }
 
+/// `text` cut to fit `most` columns of the screen, as the drawing library counts them
+/// (a wide character takes two), ending in … when anything was left out.
+fn cut_to_columns(text: &str, most: usize) -> String {
+    if Line::raw(text).width() <= most {
+        return text.to_string();
+    }
+    if most == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut used = 1; // the … at the end
+    for c in text.chars() {
+        let wide = Line::raw(c.to_string()).width();
+        if used + wide > most {
+            break;
+        }
+        used += wide;
+        out.push(c);
+    }
+    out.push('…');
+    out
+}
+
 fn truncate(s: &str, n: usize) -> String {
     let count = s.chars().count();
     if count <= n {
@@ -1300,6 +1338,62 @@ mod tests {
         app.compose_submit().unwrap();
         assert!(app.status.contains(&format!("{}:", folder.short_id())), "{}", app.status);
         assert!(screen(&mut t, &mut app).lines().next().unwrap().contains(&named));
+    }
+
+    /// A file opened by its path is named on the top line by that path, and a mark
+    /// in it that reverses the direction of text is shown as a placeholder, as it is
+    /// everywhere else in the app. (Handed over as it is, the drawing library leaves
+    /// the mark out, and nothing on the line says one was there.)
+    #[test]
+    fn the_top_line_shows_a_mark_that_reverses_text_as_a_placeholder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_on(DatabaseManager::new(dir.path().join("memory.db").to_str().unwrap()).unwrap());
+        app.folder = "notes\u{202E}bd.yromem".into();
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let s = screen(&mut t, &mut app);
+        let top = s.lines().next().unwrap();
+        assert!(top.contains("notes\u{FFFD}bd.yromem") && !top.contains('\u{202E}'), "{top:?}");
+    }
+
+    /// The top line names the folder and says what happened last. The second is where
+    /// a failed command says why and a keep gives its address, so a long name, or a
+    /// file's whole path, is cut to leave it room.
+    #[test]
+    fn a_long_folder_name_leaves_the_status_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_on(DatabaseManager::new(dir.path().join("memory.db").to_str().unwrap()).unwrap());
+        // A new screen each time: a wide character leaves the cell after it as it was.
+        let top = |app: &mut App| {
+            let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+            screen(&mut t, app).lines().next().unwrap().to_string()
+        };
+        app.status = "error: boom".into();
+        for label in [format!("{} (ABCDEF12)", "x".repeat(60)), format!("{} (ABCDEF12)", "界".repeat(40)), "/Users/someone/Library/Application Support/Somewhere/quite/deep/down/notes.db".to_string()] {
+            app.folder = label.clone();
+            let line = top(&mut app);
+            assert!(line.trim_end().ends_with("error: boom"), "{line:?}");
+            assert!(line.contains(label.chars().next().unwrap()) && line.contains('…'), "the label is cut, and says so: {line:?}");
+        }
+        // A status longer than the row leaves the folder half of it.
+        app.folder = format!("{} (ABCDEF12)", "x".repeat(60));
+        app.status = "error: ".to_string() + &"y".repeat(100);
+        let line = top(&mut app);
+        assert!(line.contains(&"x".repeat(30)) && line.contains("…  error: yyyy"), "{line:?}");
+        // A name of ordinary length is whole, whatever the status says.
+        app.folder = "Team notes (ABCDEF12)".into();
+        let line = top(&mut app);
+        assert!(line.contains("Team notes (ABCDEF12)  error: yyyy") && !line.contains('…'), "{line:?}");
+    }
+
+    /// A paste goes into a draft as it came. Printed for copying when it wasn't kept,
+    /// it keeps its line breaks and tabs, and nothing a terminal would act on.
+    #[test]
+    fn an_unkept_draft_is_printed_without_what_a_terminal_would_act_on() {
+        assert_eq!(
+            to_copy("a gist\n\nline one\n\tindented \u{1b}]52;c;aGk=\u{7}and \u{1b}[2Jmore\u{202E}"),
+            "a gist\n\nline one\n\tindented \u{FFFD}]52;c;aGk=\u{FFFD}and \u{FFFD}[2Jmore\u{FFFD}"
+        );
+        assert_eq!(to_copy("مرحبا\u{200F} hello"), "مرحبا\u{200F} hello", "the marks the app itself keeps stay");
     }
 
     /// The app as App::new leaves it, on `db`, with an empty list.
