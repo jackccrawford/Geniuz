@@ -1304,6 +1304,17 @@ impl DatabaseManager {
         Ok(c as usize)
     }
 
+    /// This folder's own facts, read in one pass through a read-only connection: no
+    /// schema is applied and nothing is written, so an older file is reported as it is.
+    pub fn facts(&self) -> Result<Facts, String> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut conn = Connection::open_with_flags(&self.db_path, flags)
+            .map_err(|e| format!("Couldn't open {}: {}", self.db_path, e))?;
+        conn.busy_timeout(std::time::Duration::from_secs(30))
+            .map_err(|e| format!("Couldn't open {}: {}", self.db_path, e))?;
+        facts_of(&mut conn).map_err(|e| format!("Couldn't read {}: {}", self.db_path, e))
+    }
+
     /// Count of memories created in the last `days` days.
     pub fn count_since_days(&self, days: u32) -> Result<usize, String> {
         let conn = self.conn()?;
@@ -1662,6 +1673,104 @@ pub struct Thread {
     pub total: usize,
     /// Oldest first, at most the limit asked for.
     pub entries: Vec<MemoryEntry>,
+}
+
+/// A folder's own facts, as [`DatabaseManager::facts`] reads them. A number that
+/// needs a table an older file doesn't have is `None`: not known, rather than 0.
+///
+/// Threads: a root is a memory with no parent, or one stored as its own parent (how
+/// a thread's first memory is kept); every other memory is a reply. Each memory is
+/// counted once, as a root with replies (`started`), a reply, or a root with none
+/// (`alone`), so `started + replies + alone == memories`. `parent_missing` counts
+/// the replies whose parent is not in this folder; they are among `replies` too.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Facts {
+    pub memories: usize,
+    pub started: usize,
+    pub replies: usize,
+    pub alone: usize,
+    pub parent_missing: usize,
+    /// Memories with a vector for their words that search by meaning can use.
+    pub by_meaning: Option<usize>,
+    /// Memories with a vector for their gist.
+    pub gists: Option<usize>,
+    /// Images that can be shown (not withdrawn), and their stored size.
+    pub images: Option<usize>,
+    pub image_bytes: Option<u64>,
+    /// Images the folder's owner took back: the row is kept, the bytes are not.
+    pub images_withdrawn: Option<usize>,
+    /// When the first and the last memory were kept, as stored (UTC).
+    pub first_written: Option<String>,
+    pub last_written: Option<String>,
+}
+
+/// Whether the file has this table. Older files lack the newer ones, and a read must
+/// not create them.
+fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", [name], |_| Ok(()))
+        .optional()
+        .map(|found| found.is_some())
+}
+
+/// Images that can be shown, their stored bytes, and how many were withdrawn; `None`
+/// for a file from before images.
+pub fn image_totals(conn: &Connection) -> rusqlite::Result<Option<(usize, u64, usize)>> {
+    if !has_table(conn, "images")? {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT COALESCE(SUM(withdrawn_at IS NULL), 0), COALESCE(SUM(length(data)), 0),
+                COALESCE(SUM(withdrawn_at IS NOT NULL), 0) FROM images",
+        [],
+        |r| Ok(Some((r.get::<_, i64>(0)? as usize, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as usize))),
+    )
+}
+
+/// The facts of the folder open on `conn`, inside one read transaction so the
+/// numbers come from the same moment. Only reads.
+pub fn facts_of(conn: &mut Connection) -> rusqlite::Result<Facts> {
+    let tx = conn.transaction()?;
+    let mut f = tx.query_row(
+        "SELECT COUNT(*),
+                COALESCE(SUM(root AND has_reply), 0),
+                COALESCE(SUM(NOT root), 0),
+                COALESCE(SUM(root AND NOT has_reply), 0),
+                COALESCE(SUM(NOT root AND NOT parent_here), 0),
+                MIN(created_at), MAX(created_at)
+         FROM (SELECT m.created_at,
+                      (m.parent_uuid IS NULL OR m.parent_uuid = m.memory_uuid) AS root,
+                      EXISTS(SELECT 1 FROM memories c WHERE c.parent_uuid = m.memory_uuid
+                             AND c.memory_uuid <> m.memory_uuid) AS has_reply,
+                      EXISTS(SELECT 1 FROM memories p WHERE p.memory_uuid = m.parent_uuid) AS parent_here
+               FROM memories m)",
+        [],
+        |r| {
+            let n = |i| r.get::<_, i64>(i).map(|v| v as usize);
+            Ok(Facts {
+                memories: n(0)?, started: n(1)?, replies: n(2)?, alone: n(3)?, parent_missing: n(4)?,
+                first_written: r.get(5)?, last_written: r.get(6)?,
+                ..Facts::default()
+            })
+        },
+    )?;
+    // Vectors are counted for memories that are here, and only those search can use.
+    let vectors = |table: &str| -> rusqlite::Result<Option<usize>> {
+        if !has_table(&tx, table)? {
+            return Ok(None);
+        }
+        tx.query_row(
+            &format!("SELECT COUNT(*) FROM memories m JOIN {table} e ON e.memory_uuid = m.memory_uuid
+                      WHERE length(e.embedding) = {VECTOR_BYTES}"),
+            [],
+            |r| r.get::<_, i64>(0).map(|v| Some(v as usize)),
+        )
+    };
+    f.by_meaning = vectors("memory_embeddings")?;
+    f.gists = vectors("memory_gist_embeddings")?;
+    if let Some((count, bytes, withdrawn)) = image_totals(&tx)? {
+        (f.images, f.image_bytes, f.images_withdrawn) = (Some(count), Some(bytes), Some(withdrawn));
+    }
+    Ok(f)
 }
 
 #[derive(Debug)]
@@ -2546,6 +2655,66 @@ mod tests {
         assert_eq!(db.unembedded_count().unwrap(), 0, "a successful embed leaves nothing pending");
         db.keep_with_backend("backend was down", "backend was down", None, Some(&FailingBackend)).unwrap();
         assert_eq!(db.unembedded_count().unwrap(), 1, "a failed embed is reportable, not silent");
+    }
+
+    /// A folder's facts add up: every memory is a root with replies, a root alone, or
+    /// a reply, and the index and images are counted for the memories that are here.
+    #[test]
+    fn a_folders_facts_add_up_to_its_memories() {
+        let (db, _dir) = fresh_db();
+        let empty = db.facts().unwrap();
+        assert_eq!((empty.memories, empty.started, empty.replies, empty.alone), (0, 0, 0, 0));
+        assert_eq!((empty.first_written, empty.last_written), (None, None));
+        assert_eq!((empty.images, empty.image_bytes, empty.images_withdrawn), (Some(0), Some(0), Some(0)));
+
+        let root = insert(&db, "the question", None, None);
+        let reply = insert(&db, "the answer", None, Some(&root));
+        insert(&db, "a follow-up", None, Some(&reply));
+        insert(&db, "on its own", None, None);
+        db.keep_with_backend("not embedded", "not embedded", None, Some(&FailingBackend)).unwrap();
+        db.keep_with_images("with a picture", "picture", None, &[Attach::New(picture(1))], Some(&MockBackend)).unwrap();
+        let conn = db.conn().unwrap();
+        // A root stored as its own parent, as older versions kept one, and a reply whose
+        // parent is not in this folder (an imported file can hold one).
+        conn.execute("INSERT INTO memories (memory_uuid, payload, parent_uuid) VALUES (?1, '{}', ?1)",
+            ["5E1F0000-0000-4000-8000-000000000000"]).unwrap();
+        conn.execute("INSERT INTO memories (memory_uuid, payload, parent_uuid) VALUES (?1, '{}', ?2)",
+            ["0E0E0000-0000-4000-8000-000000000000", "AB5E0000-0000-4000-8000-000000000000"]).unwrap();
+        // A vector for a memory that is not here is not counted.
+        conn.execute("INSERT INTO memory_embeddings (memory_uuid, embedding) VALUES ('STRAY', zeroblob(?1))", [VECTOR_BYTES]).unwrap();
+        drop(conn);
+
+        let f = db.facts().unwrap();
+        assert_eq!(f.memories, 8);
+        assert_eq!((f.started, f.replies, f.alone, f.parent_missing), (1, 3, 4, 1));
+        assert_eq!(f.started + f.replies + f.alone, f.memories, "the thread numbers add up");
+        assert_eq!(f.by_meaning, Some(5), "words: the memories kept with a vector");
+        assert_eq!(f.by_meaning.unwrap(), f.memories - db.unembedded_count().unwrap(), "and the rest are not yet");
+        assert_eq!(f.gists, Some(5));
+        assert_eq!((f.images, f.images_withdrawn), (Some(1), Some(0)));
+        assert!(f.image_bytes.unwrap() > 0);
+        assert!(f.first_written.is_some() && f.first_written <= f.last_written);
+    }
+
+    /// A file from before gist vectors or images says it doesn't know, rather than
+    /// failing or being brought up to date: gathering the facts changes nothing.
+    #[test]
+    fn an_older_folders_facts_are_unknown_where_it_lacks_a_table_and_the_file_is_unchanged() {
+        let (db, dir) = fresh_db();
+        insert(&db, "old", None, None);
+        db.conn().unwrap().execute_batch(
+            "DROP VIEW image_info; DROP VIEW memory_image; DROP TABLE memory_images; DROP TABLE images; \
+             DROP TABLE memory_gist_embeddings;").unwrap();
+        let path = dir.path().join("memory.db");
+        let before = std::fs::read(&path).unwrap();
+        let f = db.facts().unwrap();
+        assert_eq!(f.memories, 1);
+        assert_eq!(f.by_meaning, Some(1));
+        assert_eq!((f.gists, f.images, f.image_bytes, f.images_withdrawn), (None, None, None, None));
+        assert_eq!(std::fs::read(&path).unwrap(), before, "the file is only read");
+        let tables: i64 = db.conn().unwrap()
+            .query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('images', 'memory_gist_embeddings')", [], |r| r.get(0)).unwrap();
+        assert_eq!(tables, 0, "no table was made");
     }
 
     #[test]

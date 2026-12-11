@@ -91,6 +91,14 @@ impl Folder {
         })
         .map_err(|e| format!("Couldn't read {}: {}", self.db_path.display(), e))
     }
+
+    /// How many images it holds that can be shown; `None` for a file from before images.
+    pub fn images(&self) -> Result<Option<usize>, String> {
+        let conn = open_read_only(&self.db_path)?;
+        crate::db::image_totals(&conn)
+            .map(|t| t.map(|(count, _, _)| count))
+            .map_err(|e| format!("Couldn't read {}: {}", self.db_path.display(), e))
+    }
 }
 
 /// A folder with more than one copy. Every copy is blocked until one is moved.
@@ -1133,12 +1141,14 @@ fn write_atomic(path: &Path, body: &str) -> Result<(), String> {
 
 mod across;
 mod archive;
+mod check;
 mod identity;
 mod import;
 mod moving;
 mod remembered;
 
 pub use across::*;
+pub use check::{check_file, guards, not_checked, Checked, MOST_PROBLEMS};
 pub use identity::identity_at;
 pub use import::Imported;
 pub use moving::backup_to;
