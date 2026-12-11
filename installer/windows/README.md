@@ -37,8 +37,8 @@ Uninstall first stops the running tray by the name in `MyAppTrayExeName`
 could not be deleted.
 
 Version: `MyAppVersion` is defined at the top of `Geniuz.iss` and is set by
-hand; keep it in step with the crate version when cutting a release (both
-are 5.0.5 as of this commit).
+hand. It must be the crate's version (without any preview label):
+`tests/versions.rs` fails when it is not.
 
 ## Silent / managed install
 

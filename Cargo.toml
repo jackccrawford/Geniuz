@@ -1,6 +1,6 @@
 [package]
 name = "geniuz"
-version = "5.2.0"
+version = "5.3.0-dev.1"
 edition = "2021"
 description = "Your AI remembers now — persistent memory for AI agents"
 license = "MIT"
@@ -17,6 +17,9 @@ exclude = [
     "installer/",
     "images/",
     "*.AppImage", "*.deb", "*.rpm", "*.dmg", "*.exe",
+    # It compares the window's, the Mac app's and the installer's versions with this
+    # file's, and those are not in the crate.
+    "tests/versions.rs",
 ]
 
 [lib]
@@ -51,10 +54,13 @@ dirs = "5"
 # The engine itself (`ort`, ONNX Runtime) is declared per platform, below.
 tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 ureq = { version = "3", features = ["json"] }
-interprocess = "2"
+# At least 2.4.2: in 2.4.0 a read or write that Windows refuses to start (the helper has
+# already closed its end, say) ended the whole program (found in a reviewer's pass on Windows, 10 Dec 2026).
+interprocess = "2.4.2"
 
-# TUI: ratatui + crossterm for `geniuz tui`
-ratatui = "0.29"
+# TUI: ratatui + crossterm for `geniuz tui`. The feature gives Paragraph::line_count,
+# the height of wrapped text, so a memory taller than its pane can be scrolled.
+ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
 crossterm = "0.28"
 anyhow = "1"
 
@@ -90,7 +96,8 @@ ort = { version = "2.0.0-rc.12", default-features = false, features = ["std", "a
 libc = "0.2"
 
 # The embed helper's pipe: who owns it and who is at the other end (src/embed_socket.rs).
-# Both are already in the build through `interprocess`, at these versions.
+# Both are already in the build at these versions: widestring through `interprocess`,
+# windows-sys 0.52 through `ring`. CancelIoEx (System_IO) ends a read or write whose time is up.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_Diagnostics_Debug"] }
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_Diagnostics_Debug", "Win32_System_IO"] }
 widestring = "1"
