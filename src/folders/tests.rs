@@ -2492,6 +2492,51 @@ fn an_added_directory_that_cannot_be_listed_stops_no_import_whatever_its_name_be
     assert_eq!(got.map(|g| g.folder.name), Ok("Field notes".to_string()));
 }
 
+/// A Geniuz built on Windows from a checkout with Windows line endings wrote its guards
+/// and views with those endings (5.0.x did), and SQLite keeps a trigger's text as it was
+/// written. They are the same guards, word for word: such a folder is sound, and a
+/// directory holding one can be added.
+#[test]
+fn guards_written_with_windows_line_endings_are_geniuz_own() {
+    let (tmp, reg) = setup();
+    let sent = Registry::new(tmp.path().join("windows")).create("From Windows", "", None).unwrap();
+    let dir = tmp.path().join("received");
+    copy_dir(sent.db_path.parent().unwrap(), &dir.join("x"));
+    let db = dir.join("x").join(DB_FILE);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    // Every trigger and view made again from the schema as that build carried it.
+    let mut made: Vec<(String, String)> = conn
+        .prepare("SELECT type, name FROM sqlite_master WHERE type IN ('trigger', 'view')")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .flatten()
+        .collect();
+    made.sort_by_key(|(kind, _)| kind != "trigger");
+    for (kind, name) in &made {
+        conn.execute_batch(&format!("DROP {} IF EXISTS \"{}\"", kind.to_uppercase(), name)).unwrap();
+    }
+    // (From a checkout that already has those endings, the schema has them: set to
+    // plain line breaks first, so that each ends up with exactly one carriage return.)
+    conn.execute_batch(&crate::db::SCHEMA.replace("\r\n", "\n").replace('\n', "\r\n")).unwrap();
+    let with_cr: i64 = conn
+        .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND instr(sql, char(13)) > 0", [], |r| r.get(0))
+        .unwrap();
+    assert!(with_cr >= 3, "the triggers are stored with the endings they were written with ({with_cr})");
+    drop(conn);
+
+    let checked = check_file(&db).unwrap();
+    assert!(checked.sound(), "{checked:?}");
+    reg.add(&dir).unwrap();
+    assert_eq!(reg.find(&sent.short_id()).unwrap().name, "From Windows");
+
+    // A guard whose words were changed is still named, whatever its line endings.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("DROP TRIGGER prevent_memory_delete;\r\nCREATE TRIGGER prevent_memory_delete BEFORE DELETE ON memories\r\nBEGIN\r\n  SELECT 1;\r\nEND;").unwrap();
+    drop(conn);
+    assert_eq!(check_file(&db).unwrap().guards_changed, ["prevent_memory_delete"]);
+}
+
 /// SQLite takes a table's name in either case, so one made as `Memories` is the table
 /// Geniuz writes to, and a rule of its own in it is looked for the same.
 #[test]
