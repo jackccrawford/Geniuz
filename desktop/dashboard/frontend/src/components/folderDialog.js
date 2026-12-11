@@ -69,13 +69,36 @@ export function openFolderDialog(folder = null) {
 
   form.querySelectorAll('[data-action="close"]').forEach((b) => b.addEventListener('click', () => d.close()));
 
+  // What this dialog opened with. The window read it when it loaded, and an
+  // agent or the command line may have changed it since: a field left as it
+  // was is not written back over that change.
+  const opened = { name: folder?.name || '', description: folder?.description || '' };
+
   form.addEventListener('submit', async (ev) => {
     ev.preventDefault();
-    const name = form.elements.name.value;
-    const description = form.elements.description.value;
+    let name = form.elements.name.value;
+    let description = form.elements.description.value;
     try {
-      if (folder) await api.updateFolder(folder.uuid, name, description);
-      else await api.createFolder(name, description);
+      if (folder) {
+        const now = (await api.listFolders()).folders?.find((f) => f.uuid === folder.uuid);
+        if (now) {
+          const same = (a, b) => String(a ?? '').trim() === String(b ?? '').trim();
+          const changedThere = [];
+          const clashed = {};
+          if (same(name, opened.name)) name = now.name;
+          else if (!same(now.name, opened.name) && !same(now.name, name)) { clashed.name = now.name; changedThere.push(`its name is now “${now.name}”`); }
+          if (same(description, opened.description)) description = now.description;
+          else if (!same(now.description, opened.description) && !same(now.description, description)) { clashed.description = now.description; changedThere.push(now.description.trim() ? `its description now reads “${now.description.trim()}”` : 'its description is now empty'); }
+          if (changedThere.length) {
+            // Said once: a second Save writes what is here. Only the fields
+            // named move on; one left as it opened still takes what is stored.
+            Object.assign(opened, clashed);
+            status.textContent = `This folder was changed elsewhere since this opened: ${changedThere.join(', and ')}. Save again to replace that with what is here.`;
+            return;
+          }
+        }
+        await api.updateFolder(folder.uuid, name, description);
+      } else await api.createFolder(name, description);
       location.reload();
     } catch (e) { fail(e); }
   });

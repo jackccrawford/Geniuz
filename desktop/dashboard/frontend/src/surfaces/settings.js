@@ -49,7 +49,7 @@ export async function mount(container) {
     saveBtn.disabled = true;
     discardBtn.disabled = true;
     try {
-      const persisted = await api.updateSettings(edited);
+      const persisted = await api.updateSettings(edited, saved);
       saved = persisted;
       edited = { ...persisted };
       flashSaved();
@@ -277,6 +277,8 @@ export async function mount(container) {
     shell.appendChild(aboutSection);
 
     actionBar.style.display = dirty() ? 'flex' : 'none';
+    // Unsaved changes: View > Refresh leaves the page as it is.
+    root.toggleAttribute('data-busy', dirty());
   }
 
   render();

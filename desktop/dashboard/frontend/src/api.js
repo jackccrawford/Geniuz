@@ -194,11 +194,12 @@ export function autocorrectOn() {
 }
 
 /**
- * Persist a new Settings struct (full replace). Returns the loaded value
- * after save (which may differ from the patch if the file rejected a field).
+ * Save the settings the page edited. `loaded` is what the page read before it
+ * changed anything: only the fields that differ from it are written, so a change
+ * made elsewhere since then stays. Returns the settings as saved.
  */
-export function updateSettings(settings) {
-  return invoke('update_settings', { patch: { settings } }).then((s) => { autocorrect = !!s?.autocorrect; return s; });
+export function updateSettings(settings, loaded) {
+  return invoke('update_settings', { patch: { settings, loaded } }).then((s) => { autocorrect = !!s?.autocorrect; return s; });
 }
 
 /**
