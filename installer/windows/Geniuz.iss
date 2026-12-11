@@ -139,6 +139,8 @@ var
   DataDirPage: TInputDirWizardPage;
 
 procedure InitializeWizard;
+var
+  Chosen: string;
 begin
   DataDirPage := CreateInputDirPage(
     wpSelectDir,
@@ -152,6 +154,21 @@ begin
   DataDirPage.Add('');
   // Inno Setup has no {userprofile} constant; use the env-var expansion syntax.
   DataDirPage.Values[0] := ExpandConstant('{%USERPROFILE}\.geniuz');
+  // An upgrade or a reinstall keeps the folder already chosen. An earlier install
+  // wrote it to this user's environment; offering the default again would replace
+  // it (in a silent install, without a question), and Claude and the dashboard
+  // would then read and keep in a new, empty folder while every earlier memory
+  // sat in the old one.
+  if RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'GENIUZ_HOME', Chosen) then
+  begin
+    Chosen := Trim(Chosen);
+    // A value with a variable in it was set by hand and is not a path as it
+    // stands: take what it comes to in this session, if anything.
+    if (Chosen <> '') and (Pos('%', Chosen) = 0) then
+      DataDirPage.Values[0] := Chosen
+    else if GetEnv('GENIUZ_HOME') <> '' then
+      DataDirPage.Values[0] := GetEnv('GENIUZ_HOME');
+  end;
 end;
 
 function GetDataDir(Param: string): string;

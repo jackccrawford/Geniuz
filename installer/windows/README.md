@@ -14,9 +14,10 @@ file and the script disagree, the script is right; fix this file.
   `saved-for-later/`.
 - **Ships three binaries:** `geniuz.exe`, `geniuz-embed.exe`, and
   `geniuz-dashboard.exe` (the tray app). Plus `Geniuz.ico`.
-- **Memory location page.** A wizard page asks where memories live; default
-  `%USERPROFILE%\.geniuz`. The folder is created in user context. In a silent
-  install the default is used.
+- **Memory location page.** A wizard page asks where memories live. It
+  offers the folder an earlier install chose (this user's `GENIUZ_HOME`), so
+  an upgrade keeps it; with none, `%USERPROFILE%\.geniuz`. The folder is
+  created in user context. A silent install takes what the page offers.
 - **Registry, all `HKCU`:** the install dir is appended to the user `Path`
   (only if absent); `GENIUZ_HOME` is set to the chosen memory folder; the
   dashboard is autostarted at login via
@@ -49,7 +50,7 @@ Geniuz-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ```
 
 Because the install is per-user, a management tool must run it in the
-logged-on user's context, not as SYSTEM. The memory folder takes its default,
+logged-on user's context, not as SYSTEM. The memory folder is the one an earlier install chose, or the default,
 the MCP config is written, the autostart entry is set, and the dashboard is
 not launched until the next login.
 
