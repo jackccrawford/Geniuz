@@ -42,7 +42,7 @@ Then keep talking. Your AI saves what matters as you go. Tomorrow, in a new chat
 
 ```bash
 geniuz keep -f Work -c "what happened" -g "category: short summary"
-geniuz keep -f Work -c @notes.md -g "session: review"
+geniuz keep -f Work -c "@notes.md" -g "session: review"
 echo "content" | geniuz keep -f Work -c - -g "piped: from a process"
 geniuz keep -f Work -c "follow-up" -g "update" -p 98672A90
 geniuz keep -f Work -c "On 21 Mar we decided ..." -g "decision, 21 Mar: pricing"
@@ -80,7 +80,7 @@ geniuz mcp serve
 geniuz settings list
 ```
 
-On Windows, in cmd or Windows PowerShell 5.1, keep long text from a file with `-c @notes.md` in place of the pipe: cmd's `echo` keeps the quote marks, and that PowerShell passes only ASCII letters through a pipe.
+On Windows, in cmd or Windows PowerShell 5.1, keep long text from a file in place of the pipe, with the file's name in double quotes: `-c "@notes.md"`. cmd's `echo` keeps the quote marks, and that PowerShell turns every character outside ASCII (an accent, a dash) into a question mark on its way through a pipe. The quotes are for PowerShell, which reads an unquoted `@notes.md` as something of its own and stops with an error; they do no harm in cmd.
 
 `keep` answers with the new memory's address, such as `Kept 13625F6B:F96D91B4`. Anyone can open it from any folder with `geniuz recall 13625F6B:F96D91B4`, so it's the thing to pass along.
 

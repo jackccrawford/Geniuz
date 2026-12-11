@@ -173,6 +173,7 @@ pub fn unreadable_reason(db: &Path, why: &str) -> String {
     why.strip_prefix(&format!("Couldn't open {}: ", path))
         .map(|e| format!("can't be opened: {}", error(e)))
         .or_else(|| why.strip_prefix(&format!("Couldn't read {}: ", path)).map(|e| format!("can't be read: {}", error(e))))
+        .or_else(|| why.strip_prefix(&format!("Couldn't look in {}: ", path)).map(|e| format!("can't be listed: {}", error(e))))
         .or_else(|| why.strip_prefix(&format!("{} ", path)).map(|rest| rest.trim_end_matches('.').to_string()))
         .unwrap_or_else(|| why.to_string())
 }

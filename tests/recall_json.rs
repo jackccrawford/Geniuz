@@ -480,6 +480,13 @@ fn count_prints_the_number_alone_and_says_what_it_counted_on_standard_error() {
     assert_eq!(out, "2\n");
     assert!(err.contains(&format!("root {}", &root[..8])) && err.contains("2 memories"), "{err}");
 
+    // The closing line repeats the term as it was typed, and a script may be passing on
+    // text from anywhere: what a terminal would act on is shown as a placeholder, as in
+    // the closing line of every other recall.
+    let (out, err, ok) = count(&home, &cwd, &["--grep", "ap\u{1b}[2Jple", "-f", "My memory"]);
+    assert!(ok && out == "0\n", "{err}");
+    assert!(err.contains("grep \"ap\u{FFFD}[2Jple\"") && !err.contains('\u{1b}'), "{err:?}");
+
     // With --json, one object, and the same window object recall gives.
     let out = json(&home, &cwd, &["recall", "--count", "--grep", "apple", "--since", "2000-01-01", "--json", "-f", "My memory"]);
     assert_eq!(out["ok"], true);

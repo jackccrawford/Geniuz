@@ -8,19 +8,32 @@ pub struct Section {
     pub content: String,
 }
 
+/// A line that begins with a fence: its character, how many of it there are (three or
+/// more), and what follows them. Backticks after a run of backticks make it code in a
+/// line of text, not a fence.
+fn fence_on(line: &str) -> Option<(char, usize, &str)> {
+    let text = line.trim_start();
+    let mark = text.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let run = text.chars().take_while(|c| *c == mark).count();
+    let rest = &text[run..];
+    (run >= 3 && !(mark == '`' && rest.contains('`'))).then_some((mark, run, rest))
+}
+
 /// Split markdown content by ## headers into sections. A "## " line inside a fenced
-/// block (``` or ~~~), such as a comment in code, is part of the block.
+/// block (``` or ~~~), such as a comment in code, is part of the block. A block ends as
+/// markdown ends one: at a fence of the same character, at least as long as the one
+/// that opened it, with nothing after it. So a shorter fence inside (a markdown sample
+/// shown in a longer one) and a fence that names a language are part of the block.
 pub fn split_sections(content: &str) -> Vec<Section> {
     let mut sections = Vec::new();
     let mut current = String::new();
     let mut current_header: Option<String> = None;
-    let mut fence: Option<&str> = None;
+    let mut fence: Option<(char, usize)> = None;
 
     for line in content.lines() {
-        let opens = ["```", "~~~"].into_iter().find(|m| line.trim_start().starts_with(m));
-        match (fence, opens) {
-            (None, Some(m)) => fence = Some(m),
-            (Some(f), Some(m)) if f == m => fence = None,
+        match (fence, fence_on(line)) {
+            (None, Some((mark, run, _))) => fence = Some((mark, run)),
+            (Some((mark, run)), Some((m, n, rest))) if m == mark && n >= run && rest.chars().all(|c| matches!(c, ' ' | '\t')) => fence = None,
             _ => {}
         }
         let heading = fence.is_none() && line.starts_with("## ");
@@ -60,5 +73,31 @@ mod tests {
         let headers: Vec<_> = sections.iter().map(|s| s.header.as_deref()).collect();
         assert_eq!(headers, vec![Some("Setup"), Some("Use")]);
         assert!(sections[0].content.contains("## a comment") && sections[0].content.contains("## quoted"));
+    }
+
+    /// A block is closed by a fence of its own character, at least as long as the one
+    /// that opened it, with nothing after it: a shorter fence inside a longer one (how a
+    /// markdown sample is shown), or a line that opens with a fence and names a language,
+    /// is part of the block.
+    #[test]
+    fn a_shorter_fence_or_one_that_names_a_language_does_not_close_a_block() {
+        for (text, inside) in [
+            ("## A\n````md\n```\n## inside\n```\n````\n## B\nx", "## inside"),
+            ("## A\n```\n```python\n## inside\n```\n## B\nx", "## inside"),
+            ("## A\n~~~\n```\n## inside\n~~~\n## B\nx", "## inside"),
+            ("## A\n```\n## inside\n`````   \n## B\nx", "## inside"),
+        ] {
+            let sections = split_sections(text);
+            let headers: Vec<_> = sections.iter().map(|s| s.header.as_deref()).collect();
+            assert_eq!(headers, vec![Some("A"), Some("B")], "{text:?}");
+            assert!(sections[0].content.contains(inside), "{text:?}");
+        }
+        // Only spaces and tabs may follow a closing fence: a no-break space is text.
+        let sections = split_sections("## A\n```\n```\u{a0}\n## inside\n```\n## B\nx");
+        let headers: Vec<_> = sections.iter().map(|s| s.header.as_deref()).collect();
+        assert_eq!(headers, vec![Some("A"), Some("B")]);
+        // Backticks after the run are code in a line of text, not a fence.
+        let sections = split_sections("## A\n```not a fence```\n## B\nx");
+        assert_eq!(sections.len(), 2);
     }
 }

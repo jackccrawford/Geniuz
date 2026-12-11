@@ -178,7 +178,20 @@ fn list_text(reg: &Registry, scan: &Scan, using: &Option<PathBuf>) -> String {
     if !same_place(reg.home(), &geniuz::default_data_dir()) {
         lines.push(format!("Data directory: {} (from GENIUZ_HOME)", data_dir(reg).display()));
     }
-    lines.join("\n")
+    as_listed(&lines)
+}
+
+/// The lines of a list as they are printed. A list names paths and gives reasons, and a
+/// path is whatever a directory or a file was called: every line is shown as a folder's
+/// name is, with a placeholder where a terminal would act on a character, and where a
+/// line break or a line separator in a path would start a line that reads as another
+/// entry. Each entry is one line: nothing the list says runs over two.
+fn as_listed(lines: &[String]) -> String {
+    lines
+        .iter()
+        .map(|l| crate::on_screen(l).replace(['\u{2028}', '\u{2029}'], "\u{FFFD}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The data directory as a whole path, for telling two of them apart.
@@ -207,7 +220,7 @@ fn list_archived(reg: &Registry, json: bool) -> Result<String, String> {
             format!("{} | {} | {} · {}", f.short_id(), f.name, held, clip(&f.description))
         })
         .collect();
-    Ok(lines.join("\n"))
+    Ok(as_listed(&lines))
 }
 
 fn list_json(reg: &Registry, scan: &Scan, using: &Option<PathBuf>) -> Result<String, String> {
@@ -862,5 +875,30 @@ mod export_tests {
         // The usual one changes nothing in the list.
         let usual = Registry::new(geniuz::default_data_dir());
         assert!(!list_text(&usual, &scan, &None).contains("Data directory"));
+    }
+
+    /// The list names paths and gives reasons, and a path is whatever a directory was
+    /// called: one in a place others can write in can hold what a terminal acts on.
+    /// Every line of the list is shown as a folder's name is, with a placeholder there.
+    /// (Unix only: Windows allows no such name.)
+    #[cfg(unix)]
+    #[test]
+    fn a_path_in_the_folder_list_is_shown_without_what_a_terminal_would_act_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("ho\u{1b}]0;title\u{7}me");
+        std::fs::create_dir_all(&home).unwrap();
+        let reg = Registry::new(&home);
+        let odd = dir.path().join("dri\u{1b}[2Jve\u{2028}? Not listed: made up\n? Not listed: and another");
+        let scan = Scan {
+            unavailable: vec![odd.clone()],
+            unreadable: vec![(odd.join("x"), format!("Couldn't look in {}: denied", odd.join("x").display()))],
+            pending_moves: vec![odd.join("moving")],
+            ..Scan::default()
+        };
+        let text = list_text(&reg, &scan, &None);
+        assert!(!text.contains('\u{1b}') && !text.contains('\u{7}'), "{text:?}");
+        assert!(text.contains("dri\u{FFFD}[2Jve\u{FFFD}? Not listed: made up\u{FFFD}? Not listed: and another") && text.contains("ho\u{FFFD}]0;title\u{FFFD}me (from GENIUZ_HOME)"), "{text:?}");
+        assert!(!text.contains('\u{2028}'), "{text:?}");
+        assert_eq!(text.lines().count(), 4, "one line each, as before: {text:?}");
     }
 }

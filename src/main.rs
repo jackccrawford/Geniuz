@@ -729,7 +729,8 @@ fn recall_count_all(grep: &[String], window: &geniuz::window::Window, json: bool
 fn print_count(c: Counted) -> Result<String, String> {
     println!("{}", c.out);
     if let Some(scope) = c.scope {
-        eprintln!("{}", scope);
+        // It repeats the terms and the thread as they were typed.
+        eprintln!("{}", on_screen(&scope));
     }
     match c.missing {
         Some(why) => Err(why),
@@ -1090,11 +1091,15 @@ fn meaning_state(memories: usize, not_yet: Option<usize>, cannot_run: bool) -> &
 /// `status --json`: the fields it had (`memories`, `searchable_by_meaning`, `data_dir`),
 /// the folder itself, and its facts. `folder` is its identity and path; an explicit
 /// database file outside the folders has no identity, and gives nulls but the path.
+/// Every number is the facts' own, read in one transaction: counted at another moment,
+/// a keep landing in between would leave `memories` and `index` disagreeing. `vectors`
+/// (every vector in the file) stands in only where the facts couldn't count them.
 fn status_json(
-    path: &std::path::Path, memories: usize, embeddings: usize, home: &std::path::Path,
+    path: &std::path::Path, vectors: usize, home: &std::path::Path,
     facts: &db::Facts, cannot_run: Option<String>,
 ) -> serde_json::Value {
     let me = geniuz::folders::identity_at(path);
+    let memories = facts.memories;
     let not_yet = facts.by_meaning.map(|n| memories.saturating_sub(n));
     let mut v = serde_json::json!({
         "folder": {
@@ -1105,7 +1110,7 @@ fn status_json(
             "created": me.as_ref().map(|f| f.created.clone()).filter(|c| !c.is_empty()),
         },
         "memories": memories,
-        "searchable_by_meaning": embeddings,
+        "searchable_by_meaning": facts.by_meaning.unwrap_or(vectors),
         "data_dir": home,
         "index": { "by_meaning": facts.by_meaning, "not_yet": not_yet, "gists": facts.gists },
         "images": { "count": facts.images, "bytes": facts.image_bytes, "withdrawn": facts.images_withdrawn },
@@ -1264,12 +1269,14 @@ fn run(cli: Cli) -> Result<String, String> {
                     } else {
                         "\n    echo \"content\" | geniuz remember -c - -g \"...\""
                     };
+                    // In double quotes on Windows: PowerShell refuses the file form unquoted.
+                    let from_a_file = if cfg!(windows) { "-c \"@path/to/file\"" } else { "-c @path/to/file" };
                     return Err(format!(
                         "No content on stdin.\n  \
                          Use one of:\n    \
                            -c \"inline content\"\n    \
-                           -c @path/to/file{}",
-                        through_the_pipe
+                           {}{}",
+                        from_a_file, through_the_pipe
                     ));
                 }
                 let mut buf = String::new();
@@ -1958,18 +1965,21 @@ fn run(cli: Cli) -> Result<String, String> {
 
         Command::Status { json } => {
             let db = get_db()?;
-            let memories = db.count()?;
-            let embeddings = db.embedding_count()?;
             let path = resolve_db_path()?.to_string_lossy().to_string();
             // Two data directories can each hold a "My memory": this says which one is in use.
             let home = geniuz::data_dir();
             let home = std::path::absolute(&home).unwrap_or(home);
             if json {
                 let facts = db.facts()?;
-                let v = status_json(std::path::Path::new(&path), memories, embeddings, &home, &facts,
+                // Every vector in the file, asked for only where the facts couldn't count
+                // them; with no table to count in, none is searchable.
+                let vectors = if facts.by_meaning.is_none() { db.embedding_count().unwrap_or(0) } else { 0 };
+                let v = status_json(std::path::Path::new(&path), vectors, &home, &facts,
                     geniuz::embedding::meaning_cannot_run());
                 return Ok(serde_json::to_string_pretty(&v).unwrap());
             }
+            let memories = db.count()?;
+            let embeddings = db.embedding_count()?;
 
             let mut lines = vec![
                 format!("Folder: {}", path),
@@ -2551,10 +2561,30 @@ mod status_tests {
         let path = dir.path().join("loose.db");
         let db = geniuz::db::DatabaseManager::new(&path.to_string_lossy()).unwrap();
         let facts = db.facts().unwrap();
-        let v = status_json(&path, 0, 0, dir.path(), &facts, Some("It can't run here.".into()));
+        let v = status_json(&path, 0, dir.path(), &facts, Some("It can't run here.".into()));
         assert_eq!(v["folder"], serde_json::json!({ "id": null, "uuid": null, "name": null, "path": path, "created": null }));
         assert_eq!((v["search_by_meaning"].as_str(), v["reason"].as_str()), (Some("cannot_run"), Some("It can't run here.")));
         assert_eq!(v["threads"]["started"], 0);
+    }
+
+    /// The numbers are from one moment, the facts': a memory kept between two counts
+    /// can't make them disagree, and a vector for a memory that isn't here isn't counted
+    /// as a memory that can be searched. Where the facts couldn't count the vectors, the
+    /// file's own count stands in.
+    #[test]
+    fn the_numbers_in_status_json_are_all_from_the_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("loose.db");
+        let facts = Facts { memories: 8, by_meaning: Some(5), gists: Some(5), ..Facts::default() };
+        let v = status_json(&path, 6, dir.path(), &facts, None);
+        assert_eq!((v["memories"].as_u64(), v["searchable_by_meaning"].as_u64()), (Some(8), Some(5)));
+        assert_eq!(v["index"], serde_json::json!({ "by_meaning": 5, "not_yet": 3, "gists": 5 }));
+        assert_eq!(v["search_by_meaning"], "partial");
+
+        let facts = Facts { memories: 8, ..Facts::default() };
+        let v = status_json(&path, 6, dir.path(), &facts, None);
+        assert_eq!(v["searchable_by_meaning"], 6);
+        assert_eq!(v["index"], serde_json::json!({ "by_meaning": null, "not_yet": null, "gists": null }));
     }
 }
 

@@ -227,6 +227,11 @@ fn a_name_with_control_or_invisible_characters_is_refused_or_is_the_name_it_look
     for bad in ["x\u{1b}[2K\u{1b}[1AShared", "\u{202E}maeT", "bell\u{7}", "\u{200B}"] {
         assert!(validate_name(bad).is_err(), "{:?} should be refused", bad);
     }
+    // A line separator is a line break that isn't a control character: a list of
+    // folders is read by line, and what follows one would read as another folder.
+    for bad in ["x\u{2028}0BADF00D | Shared | 3 memories", "two\u{2029}paragraphs"] {
+        assert!(validate_name(bad).unwrap_err().contains("line breaks"), "{:?} should be refused", bad);
+    }
     for twin in ["Team\u{200B}", "Te\u{2060}am", "\u{FEFF}Team"] {
         assert!(reg.create(twin, "", None).unwrap_err().contains("already a folder"), "{:?}", twin);
     }
@@ -252,15 +257,15 @@ fn a_name_description_or_face_in_a_received_file_is_shown_without_control_charac
     let dir = tmp.path().join("received");
     copy_dir(sent.db_path.parent().unwrap(), &dir.join("x"));
     rusqlite::Connection::open(dir.join("x").join(DB_FILE)).unwrap().execute_batch(
-        "UPDATE _meta SET value = 'Gi\u{1b}[2Kft' WHERE key = 'folder_name';
+        "UPDATE _meta SET value = 'Gi\u{1b}[2Kft\u{2028}0BADF00D | Shared' WHERE key = 'folder_name';
          INSERT INTO _meta VALUES ('folder_description', 'line one\r\nline two\u{1b}]0;title\u{7}\twith a tab\rover');
-         INSERT INTO _meta VALUES ('folder_face', '\u{202E}🍋');",
+         INSERT INTO _meta VALUES ('folder_face', '\u{202E}🍋\u{2029}');",
     ).unwrap();
     reg.add(&dir).unwrap();
     let f = reg.find(&sent.short_id()).unwrap();
-    assert_eq!(f.name, "Gi\u{FFFD}[2Kft");
+    assert_eq!(f.name, "Gi\u{FFFD}[2Kft\u{FFFD}0BADF00D | Shared", "a name is one line");
     assert_eq!(f.description, "line one\nline two\u{FFFD}]0;title\u{FFFD}\twith a tab\u{FFFD}over");
-    assert_eq!(f.face, "\u{FFFD}🍋");
+    assert_eq!(f.face, "\u{FFFD}🍋\u{FFFD}");
 }
 
 #[test]
@@ -2190,6 +2195,38 @@ fn a_directory_geniuz_cannot_look_in_is_named_only_where_a_folder_could_be_and_s
     assert_eq!(got.unwrap().folder.name, "Field notes");
 }
 
+/// One named for an ID that only begins as the imported folder's does stops that import
+/// too: an address names a folder by its first eight characters, and a folder in that
+/// directory would answer to the same ones. (Unix only, and not as root.)
+#[cfg(unix)]
+#[test]
+fn a_directory_geniuz_cannot_look_in_whose_name_begins_as_the_folders_id_does_stops_its_import() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, reg) = setup();
+    let drive = tmp.path().join("drive");
+    reg.create("Work", "", Some(&drive)).unwrap();
+    let (file, folder) = exported(&tmp, "Field notes", &[M1]);
+    // Another folder's ID, with the same first eight characters.
+    let other = format!("{}{}", &folder.uuid[..SHORT_ID], &uuid::Uuid::new_v4().to_string()[SHORT_ID..]);
+    assert!(!other.eq_ignore_ascii_case(&folder.uuid));
+    let dir = drive.join(&other);
+    std::fs::create_dir(&dir).unwrap();
+    let mode = |m: u32| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    if std::fs::read_dir(&dir).is_ok() {
+        mode(0o700);
+        return;
+    }
+    let got = reg.import(&file, None);
+    mode(0o700);
+    let err = got.map(|g| g.folder.db_path).unwrap_err();
+    assert!(err.starts_with("Not imported.") && err.contains(&*dir.display().to_string()), "{err}");
+    assert!(err.contains("eight characters") && !err.contains("second copy"), "{err}");
+    assert!(!reg.home.join(folder.uuid.to_uppercase()).exists(), "nothing was brought in");
+    // Once the directory can be looked in, and holds no folder, the import goes through.
+    assert_eq!(reg.import(&file, None).unwrap().folder.name, "Field notes");
+}
+
 #[test]
 fn a_folder_part_way_through_a_move_counts_as_here() {
     let (tmp, reg) = setup();
@@ -2419,6 +2456,60 @@ fn a_table_that_decides_conflicts_or_has_a_foreign_key_of_its_own_is_refused() {
         let err = reg.import(&file, None).unwrap_err();
         assert!(err.contains("wasn't imported") && err.contains("memories table"), "{n}: {err}");
     }
+    assert_eq!(names(&reg).len(), 1);
+}
+
+/// A place that couldn't be searched is named with its reason, and the reason doesn't
+/// say the path again.
+#[test]
+fn the_reason_a_directory_was_not_searched_does_not_repeat_its_path() {
+    use super::across::unreadable_reason;
+    assert_eq!(unreadable_reason(Path::new("/a/b"), "Couldn't look in /a/b: Permission denied (os error 13)"), "can't be listed: Permission denied (os error 13)");
+    assert_eq!(unreadable_reason(Path::new("/a/b"), "Couldn't read /a/b: disk I/O error"), "can't be read: disk I/O error");
+}
+
+/// An added directory that can't be listed stops no import, whatever its name begins
+/// with: only a directory named as Geniuz names a folder's own can hold a folder whose
+/// ID begins as the imported one's does. (Unix only, and not as root.)
+#[cfg(unix)]
+#[test]
+fn an_added_directory_that_cannot_be_listed_stops_no_import_whatever_its_name_begins_with() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, reg) = setup();
+    let (file, folder) = exported(&tmp, "Field notes", &[M1]);
+    let root = tmp.path().join(format!("{}-drive", &folder.uuid[..SHORT_ID]));
+    reg.create("Elsewhere", "", Some(&root)).unwrap();
+    let mode = |m: u32| std::fs::set_permissions(&root, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    if std::fs::read_dir(&root).is_ok() {
+        mode(0o755);
+        return;
+    }
+    let scan = reg.scan();
+    let got = reg.import(&file, None);
+    mode(0o755);
+    assert!(scan.unreadable.iter().any(|(p, _)| canonical(p) == canonical(&root)), "{:?}", scan.unreadable);
+    assert_eq!(got.map(|g| g.folder.name), Ok("Field notes".to_string()));
+}
+
+/// SQLite takes a table's name in either case, so one made as `Memories` is the table
+/// Geniuz writes to, and a rule of its own in it is looked for the same.
+#[test]
+fn a_table_named_in_another_case_is_checked_for_rules_of_its_own() {
+    let (tmp, reg) = setup();
+    let (file, _) = exported(&tmp, "Cased", &[]);
+    let conn = rusqlite::Connection::open(&file).unwrap();
+    conn.execute_batch(
+        "DROP VIEW memory_full; DROP VIEW memory_gist; DROP VIEW memory_chains; DROP TABLE memories;
+         CREATE TABLE Memories(memory_uuid TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL,
+             created_at TEXT NOT NULL, parent_uuid TEXT, slot INTEGER NOT NULL DEFAULT 0 UNIQUE ON CONFLICT REPLACE);
+         PRAGMA wal_checkpoint(TRUNCATE);",
+    )
+    .unwrap();
+    drop(conn);
+    let _ = std::fs::remove_file(format!("{}-wal", file.display()));
+    let err = reg.import(&file, None).unwrap_err();
+    assert!(err.contains("wasn't imported") && err.contains("says what to do on a conflict"), "{err}");
     assert_eq!(names(&reg).len(), 1);
 }
 
@@ -2737,6 +2828,37 @@ fn let_a_minute_pass(reg: &Registry) {
 fn listed(reg: &Registry, seen: &mut Remembered) -> Vec<(String, i64)> {
     let scan = reg.scan_remembering(seen);
     scan.folders.iter().map(|f| (f.name.clone(), seen.stats(f).unwrap().0)).collect()
+}
+
+/// A folder's directory can be one that others write in (an added directory on a shared
+/// drive). Something there under the log's name that is not a file, such as a pipe
+/// nobody writes to, is not read: reading it would wait for ever, and the window's
+/// folder list with it. (Unix only: a pipe has no place in a directory on Windows.)
+#[cfg(unix)]
+#[test]
+fn a_pipe_where_a_folders_log_would_be_does_not_stop_a_listing_that_remembers() {
+    let (_tmp, reg) = setup();
+    let work = reg.create("Work", "", None).unwrap();
+    add_memory(&work.db_path, M1);
+    let pipe = PathBuf::from(format!("{}-wal", work.db_path.display()));
+    let _ = std::fs::remove_file(&pipe);
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    if !made.is_ok_and(|s| s.success()) {
+        return;
+    }
+    let (done, waiting) = std::sync::mpsc::channel();
+    let home = reg.home.clone();
+    std::thread::spawn(move || {
+        let reg = Registry::new(home);
+        let scan = reg.scan_remembering(&mut Remembered::default());
+        let _ = done.send(scan.folders.iter().map(|f| f.name.clone()).collect::<Vec<_>>());
+    });
+    let got = waiting.recv_timeout(std::time::Duration::from_secs(10));
+    // Whatever happened, a reader left waiting on the pipe is let go.
+    let _ = std::fs::OpenOptions::new().read(true).write(true).open(&pipe);
+    let names = got.expect("the listing came back");
+    // The folder with the pipe beside it is still listed, with the first folder.
+    assert_eq!(names, ["My memory", "Work"]);
 }
 
 /// The desktop window lists the folders every 15 seconds. Opening a folder's file

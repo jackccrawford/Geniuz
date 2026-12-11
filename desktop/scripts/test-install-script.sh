@@ -108,7 +108,44 @@ echo "installed: $DASHBOARD_INSTALLED reason: $DASHBOARD_SKIPPED_REASON"' 2>&1)
 check "$(has "$out" "E: Unable to correct problems")" "deb, apt fails: apt's reason is shown"
 check "$(has "$out" "installed:  reason: apt-get install failed")" "deb, apt fails: not installed, and the reason given"
 
-# 6. The whole script parses in the shells it may be piped into.
+# 6. The download is checked against its checksum, or nothing is installed.
+CHECKED=$(piece '# The download is checked' 'echo "  Checksum verified."')
+mkdir -p "$T/dl"; printf 'the tarball' > "$T/dl/geniuz.tar.gz"
+# The SHA-256 of those eleven bytes, written out so that this setup needs no tool of its own.
+SUM=9444287dee246d8a40b79422081a10430102ae982462a7c7e713e729b593d2d5
+# A curl that writes $1 where -o says, or fails when $1 is "fail".
+fetches() {
+  rm -rf "$T/stub"
+  if [ "$1" = fail ]; then stub curl 22; else stub curl 0 'while [ $# -gt 1 ]; do [ "$1" = -o ] && out="$2"; shift; done; printf "%s" "'"$1"'" > "$out"'; fi
+}
+checked() { PATH="${1:-$T/stub:$PATH}" TMPDIR="$T/dl" SHA_URL=https://x/geniuz.tar.gz.sha256 /bin/sh -c "set -e
+$CHECKED
+echo 'went on to install'" 2>&1; }
+fetches fail; out=$(checked) && code=0 || code=$?
+check "$(is "$code" 1)" "checksum can't be fetched: exits 1"
+check "$(has "$out" "wasn't checked and nothing was installed")" "checksum can't be fetched: says so"
+check "$(hasnt "$out" "went on to install")" "checksum can't be fetched: nothing installed"
+fetches "0000000000000000000000000000000000000000000000000000000000000000  geniuz.tar.gz"; out=$(checked) && code=0 || code=$?
+check "$(is "$code" 1)" "checksum doesn't match: exits 1"
+check "$(has "$out" "Checksum verification failed")" "checksum doesn't match: says so"
+fetches ""; out=$(checked) && code=0 || code=$?
+check "$(is "$code" 1)" "checksum file empty: exits 1"
+fetches "$SUM  geniuz.tar.gz"; out=$(checked) && code=0 || code=$?
+check "$(is "$code" 0)" "checksum matches: goes on"
+check "$(has "$out" "went on to install")" "checksum matches: the install follows"
+# Nor does an empty checksum pass for a tool that printed nothing.
+fetches ""; stub sha256sum 0
+out=$(checked) && code=0 || code=$?
+check "$(is "$code" 1)" "checksum file empty and the tool silent: exits 1"
+check "$(hasnt "$out" "went on to install")" "checksum file empty and the tool silent: nothing installed"
+# With no tool to compute one, nothing is installed either.
+fetches "$SUM  geniuz.tar.gz"
+ln -s "$(command -v awk)" "$T/stub/awk"
+out=$(checked "$T/stub") && code=0 || code=$?
+check "$(is "$code" 1)" "no sha256sum or shasum: exits 1"
+check "$(has "$out" "couldn't be checked and nothing was installed")" "no sha256sum or shasum: says so"
+
+# 7. The whole script parses in the shells it may be piped into.
 for sh in sh bash $( [ -x /bin/dash ] && echo dash ); do
   "$sh" -n "$SCRIPT"; check $? "install.sh parses in $sh"
 done

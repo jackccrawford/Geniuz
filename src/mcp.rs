@@ -260,7 +260,8 @@ fn execute_keep(
             // Refused before the file system is asked anything: see the function.
             if cfg!(windows) && begins_with_two_separators(item) {
                 return (format!(
-                    "Error: {}: an image on another computer or a device isn't read. Copy the file to this computer and give its path here.",
+                    "Error: {}: a path that begins with two slashes or backslashes isn't read: it names a share on another computer, or a device. \
+                     An image on this computer is read from its path beginning with the drive letter.",
                     item
                 ), true);
             }
@@ -1266,7 +1267,13 @@ mod tests {
             let (out, is_error) = call_tool(&reg, None, "keep", &json!({
                 "folder": "My memory", "content": "x", "gist": "x", "images": [r"\\host.invalid\share\x.png"]
             }));
-            assert!(is_error && out.contains("another computer"), "{out}");
+            assert!(is_error && out.contains("begins with two slashes or backslashes"), "{out}");
+            // The long way of writing a path on this computer begins the same, and is
+            // told the same: nothing says the file is somewhere else.
+            let (out, is_error) = call_tool(&reg, None, "keep", &json!({
+                "folder": "My memory", "content": "x", "gist": "x", "images": [r"\\?\C:\pictures\x.png"]
+            }));
+            assert!(is_error && out.contains("beginning with the drive letter") && !out.contains("Copy the file"), "{out}");
         }
 
         // What isn't a file or an image here keeps nothing, and says why.
@@ -1507,12 +1514,67 @@ mod tests {
         assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 1, "nothing is left beside it");
     }
 
+    /// A link made before the file it names (dotfiles linked into place ahead of the
+    /// first run) is followed too: the config is made where the link points, and the
+    /// link stays a link. A link that leads to a directory that isn't there is left as
+    /// it is, and the install says it failed.
+    #[cfg(unix)]
+    #[test]
+    fn install_through_a_link_to_a_file_not_yet_there_makes_the_file_and_keeps_the_link() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let kept = tmp.path().join("dotfiles");
+        std::fs::create_dir_all(&kept).unwrap();
+        let config = tmp.path().join("claude_desktop_config.json");
+        // A relative link, as dotfiles tools make them, and through a second link.
+        std::os::unix::fs::symlink("dotfiles/via", &config).unwrap();
+        std::os::unix::fs::symlink("claude_desktop_config.json", kept.join("via")).unwrap();
+        install_to_path(&config, "/Applications/Geniuz.app/geniuz", &serde_json::Map::new()).unwrap();
+        assert!(std::fs::symlink_metadata(&config).unwrap().file_type().is_symlink(), "the link is still a link");
+        assert!(std::fs::symlink_metadata(kept.join("via")).unwrap().file_type().is_symlink());
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(kept.join("claude_desktop_config.json")).unwrap()).unwrap();
+        assert!(v["mcpServers"]["Geniuz"].is_object(), "{v}");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), std::fs::read_to_string(kept.join("claude_desktop_config.json")).unwrap());
+
+        // A long chain of links to a file not yet there is followed to its end.
+        let chain = tmp.path().join("chain");
+        std::fs::create_dir_all(&chain).unwrap();
+        for n in 0..20 {
+            std::os::unix::fs::symlink(format!("{}.json", n + 1), chain.join(format!("{n}.json"))).unwrap();
+        }
+        install_to_path(&chain.join("0.json"), "/Applications/Geniuz.app/geniuz", &serde_json::Map::new()).unwrap();
+        assert!(std::fs::symlink_metadata(chain.join("0.json")).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(chain.join("20.json")).unwrap().is_file(), "the file is made at the end of the chain");
+
+        // A ring of links leads to no file: the config's own path is written at, and the
+        // other links of the ring are left as they were.
+        let ring = tmp.path().join("ring");
+        std::fs::create_dir_all(&ring).unwrap();
+        for (from, to) in [("a.json", "b.json"), ("b.json", "c.json"), ("c.json", "a.json")] {
+            std::os::unix::fs::symlink(to, ring.join(from)).unwrap();
+        }
+        install_to_path(&ring.join("a.json"), "/Applications/Geniuz.app/geniuz", &serde_json::Map::new()).unwrap();
+        assert!(std::fs::metadata(ring.join("a.json")).unwrap().is_file());
+        for other in ["b.json", "c.json"] {
+            assert!(std::fs::symlink_metadata(ring.join(other)).unwrap().file_type().is_symlink(), "{other}");
+        }
+
+        let nowhere = tmp.path().join("other.json");
+        std::os::unix::fs::symlink(tmp.path().join("unplugged").join("config.json"), &nowhere).unwrap();
+        assert!(install_to_path(&nowhere, "/Applications/Geniuz.app/geniuz", &serde_json::Map::new()).is_err());
+        assert!(std::fs::symlink_metadata(&nowhere).unwrap().file_type().is_symlink(), "and that link is left as it was");
+    }
+
     /// Claude starts Geniuz in a directory of its own choosing, so a GENIUZ_HOME that is
     /// not a full path is refused before it is written. zsh leaves `~` after `=` as it is.
     #[test]
     fn install_refuses_a_geniuz_home_that_is_not_a_full_path() {
         let err = parse_env_args(&["GENIUZ_HOME=~/.geniuz".to_string()]).unwrap_err();
         assert!(err.contains("\"~/.geniuz\""), "{err}");
+        // Windows takes a variable's name in either case, so there Claude would hand
+        // this one to Geniuz as GENIUZ_HOME all the same. Elsewhere it is another variable.
+        for spelled in ["geniuz_home=data", "Geniuz_Home=data"] {
+            assert_eq!(parse_env_args(&[spelled.to_string()]).is_err(), cfg!(windows), "{spelled}");
+        }
         #[cfg(windows)]
         let full = r"C:\Users\you\.geniuz";
         #[cfg(not(windows))]
@@ -1520,6 +1582,10 @@ mod tests {
         let env = parse_env_args(&[format!("GENIUZ_HOME={full}"), "OTHER=x".to_string()]).unwrap();
         assert_eq!(env["GENIUZ_HOME"], full);
         assert_eq!(env["OTHER"], "x");
+        // And there it is written under its one name, so two spellings can't both be.
+        let env = parse_env_args(&[format!("geniuz_home={full}"), format!("GENIUZ_HOME={full}")]).unwrap();
+        assert_eq!(env.len(), if cfg!(windows) { 1 } else { 2 }, "{env:?}");
+        assert_eq!(env["GENIUZ_HOME"], full);
     }
 
     #[test]
@@ -2137,12 +2203,18 @@ fn parse_env_args(env_args: &[String]) -> Result<serde_json::Map<String, serde_j
     let mut env_map = serde_json::Map::new();
     for entry in env_args {
         if let Some((k, v)) = entry.split_once('=') {
-            if k == "GENIUZ_HOME" {
+            // Windows takes a variable's name in either case, so there `geniuz_home` is
+            // this one too; elsewhere it is another variable, which Geniuz doesn't read.
+            let names_home = if cfg!(windows) { k.eq_ignore_ascii_case("GENIUZ_HOME") } else { k == "GENIUZ_HOME" };
+            if names_home {
                 if let Some(why) = geniuz::home_refused(v) {
                     return Err(why);
                 }
             }
-            env_map.insert(k.to_string(), serde_json::Value::String(v.to_string()));
+            // Under its one name where the case doesn't matter, so that two spellings
+            // can't both be written and leave it to chance which one Geniuz is given.
+            let key = if names_home { "GENIUZ_HOME" } else { k };
+            env_map.insert(key.to_string(), serde_json::Value::String(v.to_string()));
         } else {
             eprintln!("[geniuz mcp install] Ignoring malformed --env (expected KEY=VALUE): {}", entry);
         }
@@ -2272,7 +2344,7 @@ fn install_to_path(
 /// (a folder that can't be written to, a file another program holds), it is written
 /// in place, as before.
 fn replace_config(config_file: &std::path::Path, body: &str) -> std::io::Result<()> {
-    let target = std::fs::canonicalize(config_file).unwrap_or_else(|_| config_file.to_path_buf());
+    let target = config_target(config_file);
     let tmp = target.with_extension(format!("json.geniuz-{}.tmp", std::process::id()));
     let Ok(mut file) = std::fs::File::create(&tmp) else {
         return std::fs::write(&target, body);
@@ -2294,6 +2366,30 @@ fn replace_config(config_file: &std::path::Path, body: &str) -> std::io::Result<
         return std::fs::write(&target, body);
     }
     Ok(())
+}
+
+/// Where the config's bytes are, or will be: the file itself, or the file a link in its
+/// place leads to, whether or not that file is there yet. A link made before the file it
+/// names is followed by hand, since nothing can be asked of a file that isn't there;
+/// taken as the place to write, the link itself would be replaced by a file.
+fn config_target(config_file: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(real) = std::fs::canonicalize(config_file) {
+        return real;
+    }
+    let mut at = config_file.to_path_buf();
+    let mut been = vec![at.clone()];
+    // Links to links, until one leads to something that isn't a link.
+    while let Ok(to) = std::fs::read_link(&at) {
+        at = at.parent().map(|dir| dir.join(&to)).unwrap_or(to);
+        // Back where it has been: a ring of links, which leads to no file. The config's
+        // own path is the one to write at, not whichever link the ring was entered by.
+        // (A chain longer than the system itself would follow is treated the same.)
+        if been.contains(&at) || been.len() > 64 {
+            return config_file.to_path_buf();
+        }
+        been.push(at.clone());
+    }
+    at
 }
 
 pub fn status() -> Result<String, String> {

@@ -10,7 +10,7 @@ Your next session starts cold. No memory of what you built, what broke, what you
 
 Works with any framework — Claude Code, Cursor, Windsurf, Aider, or anything with shell access.
 
-AI tools use the CLI commands below: `geniuz keep` writes, `geniuz recall` reads. The terminal UI (`geniuz tui`) and the dashboard are for people to browse their memories. The TUI refuses to launch when its input is not a terminal: it says why and exits with code 1, as any failed command does, so calling it from a subprocess locks nothing up.
+AI tools use the CLI commands below: `geniuz keep` writes, `geniuz recall` reads. The terminal UI (`geniuz tui`) and the dashboard are for people to browse their memories. The TUI starts only when both its input and its output are a terminal: otherwise it says why and exits with code 1, as any failed command does, so a subprocess whose output is captured, as an AI tool's is, locks nothing up.
 
 ## Why this matters
 
@@ -40,13 +40,15 @@ sync validation, but OAuth refresh is async. Three edge cases
 tested: expired token, revoked token, concurrent refresh." \
   | geniuz keep --in Work -c - -g "fix: auth token refresh — async ordering in middleware"
 # On Windows (cmd, Windows PowerShell 5.1) write the text to a file and keep it with
-# -c @FILE: cmd's echo keeps the quote marks, and that PowerShell pipes only ASCII letters.
+# -c "@FILE", in double quotes: cmd's echo keeps the quote marks, that PowerShell turns every
+# character outside ASCII into ? on its way through a pipe, and it reads an unquoted @FILE
+# as something of its own and stops with an error.
 
 # Quick memory when depth isn't needed
 geniuz keep --in Work -c "Upgraded rusqlite to 0.32" -g "dep: rusqlite 0.32"
 
 # Keep from a file
-geniuz keep --in Work -c @session-notes.md -g "session: March 19 architecture review"
+geniuz keep --in Work -c "@session-notes.md" -g "session: March 19 architecture review"
 
 # Thread a follow-up
 geniuz keep --in Work -c "Same fix needed in staging compose" -g "fix: staging auth ordering" -p A1B2C3D4
@@ -162,8 +164,9 @@ since it ranks every memory.
 With `--json`, each memory carries its full ID (`memory_uuid`, `parent_uuid`),
 its address, and `created_utc`, the time it was kept in universal time, which
 `--since` and `--until` take back as it is. One memory opened by its address
-or ID also gives its row as stored (`stored`) and whether it is searchable by
-meaning (`embedded`). A line `--grep` finds carries its memory's `memory_uuid`,
+or ID also gives its row as stored (`stored`) and whether its words and its gist are
+each searchable by meaning (`embedded.words`, `embedded.gist`: an object here, where
+`keep --json` gives one yes or no). A line `--grep` finds carries its memory's `memory_uuid`,
 address and `created_utc`, but not `parent_uuid`.
 
 Through MCP the same works as `recall` arguments: `folder`, `all`, `since`,
@@ -181,7 +184,7 @@ The gist is how your future self finds this memory. The content is what makes it
 
 A memory doesn't need to be long. It needs to be complete.
 
-**Anything longer than a sentence: use a file (`-c @note.md`) or stdin (`-c -`).** The inline form is the one a shell quietly corrupts — backticks get evaluated, quotes get eaten, newlines collapse — and you cannot take back what was kept. From Windows PowerShell 5.1, always use one of these two: it passes text with double quotes to `geniuz` split apart. Prefer the file for anything beyond plain ASCII, since PowerShell 5.1 can pipe accents and dashes as `?`.
+**Anything longer than a sentence: use a file (`-c "@note.md"`) or stdin (`-c -`).** The inline form is the one a shell quietly corrupts — backticks get evaluated, quotes get eaten, newlines collapse — and you cannot take back what was kept. From Windows PowerShell 5.1, always use one of these two: it passes text with double quotes to `geniuz` split apart. There the double quotes around the file form matter: unquoted, PowerShell reads `@note.md` as something of its own and stops with an error. They do no harm in any other shell. Prefer the file for anything beyond plain ASCII, since PowerShell 5.1 pipes accents and dashes as `?`.
 
 When something works, write down **what the green light did not tell you**. A passing test proves something narrower than you meant to ask. That gap is the difference between a note and a lesson.
 
@@ -233,6 +236,6 @@ There is no edit and no delete (an image is the one exception, above: its owner 
 
 ## How it works
 
-Memories live in a SQLite database. Search uses a local BERT model: no API calls, no cloud, fully offline. The model downloads once (about 127 MB) the first time Geniuz needs it, usually when a memory is first kept. Memories are then embedded as they are kept, their words and their gist each, when the model is available. When it isn't, the memory is kept anyway, and found by its words until `geniuz backfill` embeds it.
+Memories live in a SQLite database. Search uses a local BERT model, or Ollama when that model can't load (on this computer, unless `GENIUZ_EMBED_URL` names another): by default nothing is sent off this computer, and it works fully offline. The model downloads once (about 127 MB) the first time Geniuz needs it, usually when a memory is first kept. Memories are then embedded as they are kept, their words and their gist each, when the model is available. When neither can embed it, the memory is kept anyway, and found by its words until `geniuz backfill` embeds it.
 
 Search reads your query two ways together. By meaning: "authentication middleware" matches a memory about "token validation ordering" because the ideas overlap. By words: a name or a specific term in the query lifts the memories that hold it. A memory's gist counts as much as its body, so a gist that says plainly what the memory is makes it easy to find.

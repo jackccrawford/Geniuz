@@ -115,7 +115,7 @@ impl Registry {
         let conn = open_untrusted(&copy)?;
         for table in ["memories", "_meta"] {
             let kind: Option<String> = conn
-                .query_row("SELECT type FROM sqlite_master WHERE name = ?1", [table], |r| r.get(0))
+                .query_row("SELECT type FROM sqlite_master WHERE name = ?1 COLLATE NOCASE", [table], |r| r.get(0))
                 .optional()
                 .map_err(|_| not_a_folder(source))?;
             match kind.as_deref() {
@@ -230,16 +230,32 @@ impl Registry {
                 why.join("\n")
             ));
         }
-        let named_for_it = scan.unreadable.iter().find(|(p, _)| {
-            p.is_dir() && p.file_name().map(|n| same(&n.to_string_lossy())).unwrap_or(false)
+        // So does one named for an ID that only begins as this one does: a folder in it
+        // would answer to the same eight characters, which is all an address gives.
+        let same_short = |u: &str| u.chars().take(SHORT_ID).collect::<String>().eq_ignore_ascii_case(&short);
+        let named_for_it = scan.unreadable.iter().find_map(|(p, why)| {
+            let name = p.is_dir().then(|| p.file_name())??.to_string_lossy().into_owned();
+            // A directory with any other kind of name is not a folder's own, whatever
+            // its first eight characters happen to be.
+            (is_folder_id(&name) && same_short(&name)).then_some((same(&name), why))
         });
-        if let Some((_, why)) = named_for_it {
-            return Err(format!(
-                "Not imported. {}. That directory is named for this folder's ID, so the folder is most likely in it, \
-                 and importing it would make a second copy; when both can be seen, both are blocked. \
-                 Import it once Geniuz can look in that directory. Nothing was changed.",
-                why.trim_end_matches('.')
-            ));
+        if let Some((its_own, why)) = named_for_it {
+            let why = why.trim_end_matches('.');
+            return Err(if its_own {
+                format!(
+                    "Not imported. {}. That directory is named for this folder's ID, so the folder is most likely in it, \
+                     and importing it would make a second copy; when both can be seen, both are blocked. \
+                     Import it once Geniuz can look in that directory. Nothing was changed.",
+                    why
+                )
+            } else {
+                format!(
+                    "Not imported. {}. That directory is named for a folder whose ID begins with {}, as this folder's \
+                     does, and an address names a folder by those eight characters alone. \
+                     Import it once Geniuz can look in that directory. Nothing was changed.",
+                    why, short
+                )
+            });
         }
         if let Some(f) = scan.folders.iter().find(|f| same(&f.uuid)) {
             return Err(format!(
@@ -262,7 +278,6 @@ impl Registry {
         }
         // Another folder whose ID begins the same: an address names a folder by those
         // eight characters alone, so neither could be reached by one.
-        let same_short = |u: &str| u.chars().take(SHORT_ID).collect::<String>().eq_ignore_ascii_case(&short);
         let taken = scan.folders.iter().map(|f| (f.name.clone(), &f.uuid))
             .chain(scan.blocked.iter().map(|b| (b.name.clone(), &b.uuid)))
             .chain(archived.iter().map(|f| (format!("{} (archived)", f.name), &f.uuid)))
@@ -560,7 +575,9 @@ pub(super) fn table_rules_of_its_own(conn: &Connection) -> Result<Option<String>
     let tables: Vec<String> = stmt.query_map([], |r| r.get(0)).and_then(|rows| rows.collect()).map_err(fail)?;
     for table in tables {
         let sql: Option<String> = conn
-            .query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1", [&table], |r| r.get(0))
+            // In either case, as SQLite itself takes a table's name: one made as
+            // `Memories` is the table every keep writes to.
+            .query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1 COLLATE NOCASE", [&table], |r| r.get(0))
             .optional()
             .map_err(fail)?
             .flatten();

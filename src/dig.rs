@@ -282,9 +282,11 @@ impl Harvest {
         }
         let folders = crate::folders::Registry::from_env().scan().folders;
         // A pointer more than one memory shares is refused as ambiguous when it is
-        // opened, but it does lead somewhere.
-        let in_db = |db: &crate::db::DatabaseManager, id: &str| {
-            !matches!(db.get_by_uuid_prefix(&id.to_lowercase()), Ok(None))
+        // opened, but it does lead somewhere. Any other failure to look one up leads
+        // nowhere a reader can go.
+        let in_db = |db: &crate::db::DatabaseManager, id: &str| match db.get_by_uuid_prefix(&id.to_lowercase()) {
+            Ok(found) => found.is_some(),
+            Err(why) => why.starts_with(crate::db::AMBIGUOUS_PREFIX),
         };
         let resolves = |p: &String| match p.split_once(':') {
             Some((folder, memory)) => folders

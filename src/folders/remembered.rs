@@ -78,13 +78,32 @@ impl FileStamp {
     /// By the file's path, never from a directory entry: see the module.
     fn of(path: &Path, head: usize) -> Option<FileStamp> {
         let m = std::fs::metadata(path).ok()?;
-        let first = std::fs::File::open(path).ok().and_then(|f| {
+        // Only a file is read. A folder's directory can be one that others write in,
+        // and a pipe left there under this name, with nobody writing to it, would hold
+        // a reader for ever. One put there after the look above is caught by the open,
+        // which doesn't wait, and by looking again at what was opened.
+        let first = m.is_file().then(|| open_without_waiting(path)).flatten().and_then(|f| {
+            if !f.metadata().ok()?.is_file() {
+                return None;
+            }
             let mut bytes = Vec::with_capacity(head);
             f.take(head as u64).read_to_end(&mut bytes).ok()?;
             Some(bytes)
         });
         Some(FileStamp { len: m.len(), written: m.modified().ok()?, which: which(&m), head: first })
     }
+}
+
+/// Open for reading without waiting for a writer, as opening a pipe would. For a file
+/// it is an ordinary open.
+#[cfg(unix)]
+fn open_without_waiting(path: &Path) -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).ok()
+}
+#[cfg(not(unix))]
+fn open_without_waiting(path: &Path) -> Option<std::fs::File> {
+    std::fs::File::open(path).ok()
 }
 
 /// A folder's file and its write-ahead log, each as [`FileStamp`] has it, or `None`
