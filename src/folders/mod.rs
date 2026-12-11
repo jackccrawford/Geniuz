@@ -832,7 +832,7 @@ pub fn validate_name(name: &str) -> Result<String, String> {
     if name.chars().count() > MAX_NAME {
         return Err(format!("Keep the name to {} characters. Longer notes belong in its description.", MAX_NAME));
     }
-    if name.contains(['\n', '\r', '/', '\\', ':']) {
+    if name.contains(['\n', '\r', '\u{2028}', '\u{2029}', '/', '\\', ':']) {
         return Err("A folder name can't contain line breaks, slashes or colons.".into());
     }
     if name.len() == SHORT_ID && name.chars().all(|c| c.is_ascii_hexdigit()) {

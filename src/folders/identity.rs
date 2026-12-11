@@ -77,12 +77,20 @@ pub(super) fn read_identity(db: &Path) -> Option<Folder> {
     identity_from(&open_read_only(db).ok()?, db)
 }
 
+/// A name or a face as it is shown: as [`as_shown`] has it, and on one line. A list of
+/// folders is read by line, by people and by AI tools, and a line separator in a name
+/// (U+2028, U+2029: line breaks that are not control characters) would start a line that
+/// reads as another folder. A memory's own words keep theirs.
+fn on_one_line(text: &str) -> String {
+    as_shown(text, &[]).replace(['\u{2028}', '\u{2029}'], "\u{FFFD}")
+}
+
 pub(super) fn identity_from(conn: &Connection, db: &Path) -> Option<Folder> {
     let uuid = get_meta(conn, KEY_UUID)?;
     Some(Folder {
-        name: as_shown(&get_meta(conn, KEY_NAME).unwrap_or_else(|| uuid.chars().take(SHORT_ID).collect()), &[]),
+        name: on_one_line(&get_meta(conn, KEY_NAME).unwrap_or_else(|| uuid.chars().take(SHORT_ID).collect())),
         description: as_shown(&get_meta(conn, KEY_DESCRIPTION).unwrap_or_default().replace("\r\n", "\n"), &['\n', '\t']),
-        face: as_shown(&get_meta(conn, KEY_FACE).unwrap_or_default(), &[]),
+        face: on_one_line(&get_meta(conn, KEY_FACE).unwrap_or_default()),
         created: get_meta(conn, KEY_CREATED).unwrap_or_default(),
         uuid,
         db_path: db.to_path_buf(),

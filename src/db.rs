@@ -86,6 +86,10 @@ fn words_of(text: &str) -> Vec<String> {
 pub const OWN_PRODUCTS: [&str; 3] = ["geniuz", "clawmark", "relay-for-claw"];
 
 /// Where a file from before Geniuz 4.0 can be brought forward.
+/// How the error begins when more than one memory shares the prefix asked for: the one
+/// failure to look a memory up that still says the prefix leads somewhere.
+pub const AMBIGUOUS_PREFIX: &str = "Ambiguous UUID prefix";
+
 pub const MIGRATION_SCRIPT: &str = "schema/migrate-before-4.0.sql";
 
 /// The schema this version creates. Every statement is `IF NOT EXISTS` or `INSERT OR
@@ -402,8 +406,13 @@ impl DatabaseManager {
             .map_err(|e| format!("Failed to begin transaction: {}", e))?;
         // A file from somewhere else can carry rules of its own: a trigger that drops
         // the new row, or a column whose ON CONFLICT REPLACE removes an earlier memory
-        // (no delete trigger fires for that). A keep adds exactly this one memory and
-        // removes none, or it keeps nothing.
+        // (no delete trigger fires for that). Either changes the count, and then the
+        // keep keeps nothing. The count is all that is looked at here: a file made to
+        // deceive, with its delete guard rewritten to do nothing and a trigger that
+        // removes one memory as it adds another, passes. Such a file doesn't come in by
+        // import (every trigger a file came with is dropped) or by `folder add` (one
+        // with triggers of its own is refused), and `folder check` names a guard whose
+        // words were changed.
         let count = || tx.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get::<_, i64>(0))
             .map_err(|e| format!("Failed to insert: {}", e));
         let before = count()?;
@@ -1558,8 +1567,8 @@ impl DatabaseManager {
                 // shows, and then only the whole ID tells them apart.
                 let shown = matches;
                 Err(format!(
-                    "Ambiguous UUID prefix '{}' matches {} memories ({}{}). The whole ID picks out one",
-                    partial, total, shown.join(", "),
+                    "{} '{}' matches {} memories ({}{}). The whole ID picks out one",
+                    AMBIGUOUS_PREFIX, partial, total, shown.join(", "),
                     if total as usize > shown.len() { ", ..." } else { "" }
                 ))
             }
@@ -2179,6 +2188,26 @@ mod tests {
         let db = DatabaseManager::new(db_path.to_str().unwrap())
             .expect("DatabaseManager::new on fresh path");
         (db, dir)
+    }
+
+    /// In the closing lines of a dig, a pointer leads somewhere or it doesn't. One that
+    /// more than one memory shares does (it is refused as ambiguous when opened, and that
+    /// says so). One whose memory can't be read doesn't: opening it would only fail.
+    #[test]
+    fn a_pointer_whose_memory_cannot_be_read_is_not_said_to_lead_somewhere() {
+        let (db, _dir) = fresh_db();
+        let conn = db.conn().unwrap();
+        // As a file written elsewhere can hold one: a time that is not text.
+        conn.execute("INSERT INTO memories (memory_uuid, payload, created_at) VALUES ('BBBBBBBB-0000-4000-8000-000000000001', '{}', X'00')", []).unwrap();
+        for id in ["AAAAAAAA-0000-4000-8000-000000000001", "AAAAAAAA-0000-4000-8000-000000000002"] {
+            conn.execute("INSERT INTO memories (memory_uuid, payload) VALUES (?1, '{}')", [id]).unwrap();
+        }
+        drop(conn);
+        assert!(db.get_by_uuid_prefix("bbbbbbbb").is_err(), "the lookup itself fails");
+        let found = crate::dig::Harvest { pointers: vec!["BBBBBBBB".into(), "AAAAAAAA".into(), "CCCCCCCC".into()], ..Default::default() }
+            .resolving(&db);
+        assert_eq!(found.pointers, ["AAAAAAAA"]);
+        assert_eq!(found.not_found, ["BBBBBBBB", "CCCCCCCC"]);
     }
 
     fn picture(seed: u8) -> crate::pictures::Picture {
