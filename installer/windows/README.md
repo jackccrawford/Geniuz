@@ -15,9 +15,12 @@ file and the script disagree, the script is right; fix this file.
 - **Ships three binaries:** `geniuz.exe`, `geniuz-embed.exe`, and
   `geniuz-dashboard.exe` (the tray app). Plus `Geniuz.ico`.
 - **Memory location page.** A wizard page asks where memories live. It
-  offers the folder an earlier install chose (this user's `GENIUZ_HOME`), so
-  an upgrade keeps it; with none, `%USERPROFILE%\.geniuz`. The folder is
-  created in user context. A silent install takes what the page offers.
+  offers the folder already chosen, so an upgrade keeps it: this user's own
+  `GENIUZ_HOME` (an earlier install wrote it), with any `%NAME%` in it read as
+  Windows reads it; without one, the `GENIUZ_HOME` the installer is started
+  with, which carries a value set for the whole computer. With neither,
+  `%USERPROFILE%\.geniuz`. The folder is created in user context. A silent
+  install takes what the page offers.
 - **Registry, all `HKCU`:** the install dir is appended to the user `Path`
   (only if absent); `GENIUZ_HOME` is set to the chosen memory folder; the
   dashboard is autostarted at login via

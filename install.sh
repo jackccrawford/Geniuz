@@ -54,28 +54,29 @@ TMPDIR=$(mktemp -d)
 trap 'rm -rf "$TMPDIR"' EXIT
 
 curl -fsSL "$URL" -o "$TMPDIR/geniuz.tar.gz"
-curl -fsSL "$SHA_URL" -o "$TMPDIR/geniuz.sha256" 2>/dev/null || true
 
-# Verify checksum if available
-if [ -f "$TMPDIR/geniuz.sha256" ]; then
-  EXPECTED=$(cat "$TMPDIR/geniuz.sha256" | awk '{print $1}')
-  if command -v sha256sum > /dev/null 2>&1; then
-    ACTUAL=$(sha256sum "$TMPDIR/geniuz.tar.gz" | awk '{print $1}')
-  elif command -v shasum > /dev/null 2>&1; then
-    ACTUAL=$(shasum -a 256 "$TMPDIR/geniuz.tar.gz" | awk '{print $1}')
-  else
-    echo "  Warning: no sha256sum or shasum found, skipping verification" >&2
-    ACTUAL="$EXPECTED"
-  fi
-
-  if [ "$ACTUAL" != "$EXPECTED" ]; then
-    echo "Checksum verification failed!" >&2
-    echo "  Expected: $EXPECTED" >&2
-    echo "  Got:      $ACTUAL" >&2
-    exit 1
-  fi
-  echo "  Checksum verified."
+# The download is checked against the checksum published beside it, or nothing is
+# installed: a file nobody compared is not put in place.
+if ! curl -fsSL "$SHA_URL" -o "$TMPDIR/geniuz.sha256" 2>/dev/null; then
+  echo "Couldn't fetch the checksum for this download, so it wasn't checked and nothing was installed: $SHA_URL" >&2
+  exit 1
 fi
+EXPECTED=$(awk '{print $1; exit}' "$TMPDIR/geniuz.sha256")
+if command -v sha256sum > /dev/null 2>&1; then
+  ACTUAL=$(sha256sum "$TMPDIR/geniuz.tar.gz" | awk '{print $1}')
+elif command -v shasum > /dev/null 2>&1; then
+  ACTUAL=$(shasum -a 256 "$TMPDIR/geniuz.tar.gz" | awk '{print $1}')
+else
+  echo "Neither sha256sum nor shasum is on this computer, so the download couldn't be checked and nothing was installed." >&2
+  exit 1
+fi
+if [ -z "$EXPECTED" ] || [ "$ACTUAL" != "$EXPECTED" ]; then
+  echo "Checksum verification failed!" >&2
+  echo "  Expected: $EXPECTED" >&2
+  echo "  Got:      $ACTUAL" >&2
+  exit 1
+fi
+echo "  Checksum verified."
 
 # Extract
 mkdir -p "$INSTALL_DIR"

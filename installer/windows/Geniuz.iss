@@ -138,9 +138,45 @@ Filename: "{app}\{#MyAppTrayExeName}"; \
 var
   DataDirPage: TInputDirWizardPage;
 
+// >>> earlier folder
+function ExpandEnvironmentStrings(lpSrc: String; lpDst: String; nSize: DWORD): DWORD;
+  external 'ExpandEnvironmentStringsW@kernel32.dll stdcall';
+
+// A value as Windows hands it to a program: each %NAME% that names a variable of this
+// session is replaced, and anything else stays as written, a lone % in a folder's
+// name included. Windows itself does the reading; on any failure the value is
+// returned as it came.
+function Expanded(const Value: String): String;
+var
+  Buffer: String;
+  Size: Integer;
+begin
+  Result := Value;
+  if Pos('%', Value) = 0 then exit;
+  Size := ExpandEnvironmentStrings(Value, #0, 0);
+  if Size <= 0 then exit;
+  SetLength(Buffer, Size);
+  if ExpandEnvironmentStrings(Value, Buffer, Size) = 0 then exit;
+  // The count includes the zero that ends the text.
+  Result := Copy(Buffer, 1, Size - 1);
+end;
+
+// The folder already chosen, or '' when nothing says. Own is this person's own
+// GENIUZ_HOME as the registry holds it: an earlier install wrote it there, and it is
+// current even when the installer is started from a session older than it. Session
+// is what this installer was started with, which also carries a value set for the
+// whole computer or for one command prompt.
+function EarlierFolder(const Own, Session: String): String;
+begin
+  Result := Trim(Expanded(Trim(Own)));
+  if Result = '' then
+    Result := Trim(Session);
+end;
+// <<< earlier folder
+
 procedure InitializeWizard;
 var
-  Chosen: string;
+  Own: string;
 begin
   DataDirPage := CreateInputDirPage(
     wpSelectDir,
@@ -154,21 +190,16 @@ begin
   DataDirPage.Add('');
   // Inno Setup has no {userprofile} constant; use the env-var expansion syntax.
   DataDirPage.Values[0] := ExpandConstant('{%USERPROFILE}\.geniuz');
-  // An upgrade or a reinstall keeps the folder already chosen. An earlier install
-  // wrote it to this user's environment; offering the default again would replace
-  // it (in a silent install, without a question), and Claude and the dashboard
-  // would then read and keep in a new, empty folder while every earlier memory
-  // sat in the old one.
-  if RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'GENIUZ_HOME', Chosen) then
-  begin
-    Chosen := Trim(Chosen);
-    // A value with a variable in it was set by hand and is not a path as it
-    // stands: take what it comes to in this session, if anything.
-    if (Chosen <> '') and (Pos('%', Chosen) = 0) then
-      DataDirPage.Values[0] := Chosen
-    else if GetEnv('GENIUZ_HOME') <> '' then
-      DataDirPage.Values[0] := GetEnv('GENIUZ_HOME');
-  end;
+  // An upgrade or a reinstall keeps the folder already chosen. Offering the default
+  // again would replace it (in a silent install, without a question): this installer
+  // writes the page's folder as the person's own GENIUZ_HOME, which wins over one set
+  // for the whole computer, and Claude and the dashboard would then read and keep in a
+  // new, empty folder while every earlier memory sat in the old one.
+  if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'GENIUZ_HOME', Own) then
+    Own := '';
+  Own := EarlierFolder(Own, GetEnv('GENIUZ_HOME'));
+  if Own <> '' then
+    DataDirPage.Values[0] := Own;
 end;
 
 function GetDataDir(Param: string): string;
