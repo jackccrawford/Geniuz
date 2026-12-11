@@ -175,7 +175,7 @@ fn base_tool_definitions() -> Value {
                         },
                         "limit": {
                             "type": "integer",
-                            "description": "Maximum results. Default 10."
+                            "description": "Maximum results: at most 100, or 500 with grep or thread. By default: 10 found by a query, 5 of the most recent with no query (10 with all), 50 lines with grep and 100 memories of a thread."
                         },
                         "since": {
                             "type": "string",
@@ -183,7 +183,7 @@ fn base_tool_definitions() -> Value {
                         },
                         "until": {
                             "type": "string",
-                            "description": "Optional. Only memories before this time. Same forms as since; a date includes that whole day."
+                            "description": "Optional. Only memories up to this time, including the whole day, minute or second it names: '2026-09-23' includes all of that day, '2026-09-23 14:00' includes up to 14:00:59. Same forms as since; '24h', '7d' and '2w' are exact."
                         }
                     }
                 }
@@ -293,10 +293,18 @@ fn execute_keep(
         // command it may be unable to follow — while some hosts have a shell
         // and could. Report what is true and let the caller decide whether to
         // run it or relay it; the server cannot see the caller's capabilities.
+        // A model that loaded and refused it would refuse a backfill too: why is said instead.
+        Ok(result) if result.why_not_embedded.is_some() => (
+            format!(
+                "Kept ({}){}, without an embedding: found by keywords. The search model didn't embed it: {}.",
+                db.address(&result.uuid), with(&result), result.why_not_embedded.as_deref().unwrap_or_default()
+            ),
+            false,
+        ),
         Ok(result) => (
             format!(
-                "Kept ({}){}, without an embedding for now: found by keywords until 'geniuz backfill' runs.",
-                db.address(&result.uuid), with(&result)
+                "Kept ({}){}, {}",
+                db.address(&result.uuid), with(&result), without_embedding(embedding::meaning_cannot_run().is_some())
             ),
             false,
         ),
@@ -304,18 +312,41 @@ fn execute_keep(
     }
 }
 
-fn execute_recall(db: &DatabaseManager, params: &Value) -> (String, bool) {
+/// How a memory kept without an embedding is found. Where the built-in search model
+/// can't run (`cannot_run`, from meaning_cannot_run), no backfill is named, since it
+/// couldn't work there: the CLI says the same.
+fn without_embedding(cannot_run: bool) -> &'static str {
+    if cannot_run {
+        "without an embedding: found by its words, as the built-in search model isn't running on this computer."
+    } else {
+        "without an embedding for now: found by keywords until 'geniuz backfill' runs."
+    }
+}
+
+/// Said after results when some memories in the folder have no embedding.
+fn unembedded_note(n: usize, cannot_run: bool) -> String {
+    if cannot_run {
+        return "\n\n(Found by their words: the built-in search model isn't running on this computer.)".to_string();
+    }
+    format!(
+        "\n\n({} {} not embedded, so results may be incomplete until 'geniuz backfill' runs.)",
+        n, if n == 1 { "memory" } else { "memories" }
+    )
+}
+
+fn execute_recall(db: &DatabaseManager, backend: Option<&dyn EmbeddingBackend>, params: &Value) -> (String, bool) {
     let full = params.get("full").and_then(|f| f.as_bool()).unwrap_or(false);
     let window = match window_from(params) {
         Ok(w) => w,
         Err(e) => return (format!("Error: {}", e), true),
     };
     let thread = params.get("thread").and_then(|t| t.as_str()).map(str::trim).filter(|t| !t.is_empty());
+    // An empty term, as a model may send for an optional field, is no term.
     let grep: Vec<String> = match params.get("grep") {
         Some(Value::String(t)) => vec![t.clone()],
         Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
         _ => Vec::new(),
-    };
+    }.into_iter().filter(|t| !t.trim().is_empty()).collect();
     if !grep.is_empty() {
         let terms = match geniuz::dig::Terms::parse(&grep) {
             Ok(t) => t,
@@ -336,7 +367,7 @@ fn execute_recall(db: &DatabaseManager, params: &Value) -> (String, bool) {
 
     // Semantic first, keyword fallback
     let mut mode = geniuz::dig::semantic_mode(query);
-    let results = match db.semantic_search_in(query, &window, limit) {
+    let results = match db.semantic_search_with(query, &window, limit, backend) {
         Ok(r) if !r.is_empty() => r,
         _ => {
             mode = format!("keyword \"{query}\"");
@@ -358,10 +389,7 @@ fn execute_recall(db: &DatabaseManager, params: &Value) -> (String, bool) {
     let mut out = format_entries(&results, full, db);
     if let Ok(n) = db.unembedded_count() {
         if n > 0 {
-            out.push_str(&format!(
-                "\n\n({} {} not embedded, so results may be incomplete until 'geniuz backfill' runs.)",
-                n, if n == 1 { "memory" } else { "memories" }
-            ));
+            out.push_str(&unembedded_note(n, embedding::meaning_cannot_run().is_some()));
         }
     }
     let harvest = db.harvest(&results, query).lines();
@@ -381,7 +409,8 @@ fn execute_recall_recent(db: &DatabaseManager, params: &Value) -> (String, bool)
     };
 
     match db.recent_in(&window, limit) {
-        Ok(entries) if entries.is_empty() && window.is_all() => {
+        // Asked by the folder, not by the list: a limit of 0 lists nothing from a full one.
+        Ok(entries) if entries.is_empty() && window.is_all() && db.count().is_ok_and(|n| n == 0) => {
             ("No memories yet. This is a fresh start.".to_string(), false)
         }
         Ok(entries) if entries.is_empty() => {
@@ -552,7 +581,9 @@ fn recall_by_address(reg: &Registry, args: &Value) -> Option<(String, bool)> {
         crate::open_resolved(|| {
             reg.find(&folder)
                 .map(|f| f.db_path)
-                .map_err(|_| format!("No folder with the ID {}. The folders tool lists them.", folder))
+                // Only an ID that names no folder is said so: a folder that is there but
+                // can't be used (two copies of it in reach) says why, as open_for_call does.
+                .map_err(|e| if e.starts_with("No folder") { format!("No folder with the ID {}. The folders tool lists them.", folder) } else { e })
         })
     };
     let db = match open() {
@@ -569,27 +600,41 @@ fn recall_by_address(reg: &Registry, args: &Value) -> Option<(String, bool)> {
     let (_, memory) = thread?;
     let mut rewritten = args.clone();
     rewritten["thread"] = json!(memory);
-    Some(execute_recall(&db, &rewritten))
+    Some(execute_recall(&db, None, &rewritten))
 }
 
 /// What an all-folders listing found: (time, address, folder name, line), newest
-/// first, cut to the limit; how many folders were read; and those that could not be.
+/// first, cut to the limit; how many lines matched in how many memories, before the
+/// limit; how many folders were read; those that could not be; and the window it
+/// was read in, as a person reads it (empty for all of time). `not_searched` holds
+/// the folders known but not usable right now, each with the reason.
 pub(crate) struct GrepAll {
     pub hits: Vec<(String, String, String, String)>,
+    pub lines: usize,
+    pub memories: usize,
     pub searched: usize,
     pub skipped: Vec<String>,
+    pub not_searched: Vec<(String, String)>,
+    pub window: String,
 }
 
 /// Exact words across every folder: the matching lines, newest first, each with
 /// the address that opens its memory.
 pub(crate) fn grep_all(reg: &Registry, terms: &geniuz::dig::Terms, window: &Window, limit: usize) -> GrepAll {
     let (mut hits, mut searched, mut skipped) = (Vec::new(), 0, Vec::new());
-    for f in reg.scan().folders {
+    let (mut lines, mut memories) = (0, 0);
+    let scan = reg.scan();
+    // In the words folder export --all and backfill --all use; a folder from before
+    // 4.0 in the words folder list uses.
+    let not_searched = geniuz::folders::not_searched(&scan);
+    for f in scan.folders {
         let found = DatabaseManager::open_existing(&f.db_path.to_string_lossy())
             .and_then(|db| db.grep_in(terms, window, None, limit));
         match found {
             Ok(dig) => {
                 searched += 1;
+                lines += dig.lines;
+                memories += dig.memories;
                 for h in dig.hits {
                     let address = format!("{}:{}", f.short_id(), h.memory_uuid.chars().take(8).collect::<String>().to_uppercase());
                     hits.push((h.created_at, address, f.name.clone(), h.line));
@@ -600,11 +645,34 @@ pub(crate) fn grep_all(reg: &Registry, terms: &geniuz::dig::Terms, window: &Wind
     }
     hits.sort_by(|a, b| b.0.cmp(&a.0));
     hits.truncate(limit);
-    GrepAll { hits, searched, skipped }
+    GrepAll { hits, lines, memories, searched, skipped, not_searched, window: window.describe() }
 }
 
+/// The closing line. A window is said, as one folder's line says it, so a listing
+/// bounded in time doesn't read as one of all time. It goes at the end, where a
+/// script that reads this line's parts by position doesn't meet it.
 pub(crate) fn grep_all_scope(found: &GrepAll, grep: &[String]) -> String {
-    format!("searched: {} · grep \"{}\"", geniuz::dig::count(found.searched, "folder", "folders"), grep.join(" "))
+    let mut line = format!("searched: {} · grep \"{}\"", geniuz::dig::count(found.searched, "folder", "folders"), grep.join(" "));
+    if !found.window.is_empty() {
+        line.push_str(&format!(" · {}", found.window));
+    }
+    line
+}
+
+/// `recall --all --grep --json`.
+pub(crate) fn grep_all_json(found: &GrepAll, grep: &[String]) -> Value {
+    let hits: Vec<Value> = found.hits.iter().map(|(at, address, folder, line)| json!({
+        "address": address, "folder": folder, "created_at": at, "line": line,
+    })).collect();
+    json!({
+        "ok": true, "action": "grep", "count": hits.len(), "hits": hits,
+        "folders_searched": found.searched, "folders_unread": found.skipped,
+        "searched": grep_all_scope(found, grep),
+        // As in one folder: every match before the limit, so a full listing can be
+        // told from one cut at the limit.
+        "lines": found.lines, "memories": found.memories,
+        "folders_not_searched": found.not_searched.iter().map(|(folder, reason)| json!({ "folder": folder, "reason": reason })).collect::<Vec<_>>(),
+    })
 }
 
 pub(crate) fn grep_all_text(found: &GrepAll, grep: &[String]) -> String {
@@ -615,8 +683,20 @@ pub(crate) fn grep_all_text(found: &GrepAll, grep: &[String]) -> String {
     if !found.skipped.is_empty() {
         lines.push(format!("Couldn't read: {}", found.skipped.join(", ")));
     }
+    lines.extend(not_searched_lines(&found.not_searched));
     lines.push(grep_all_scope(found, grep));
     lines.join("\n")
+}
+
+/// The folders a listing across every folder couldn't search, with the reasons,
+/// to go before its closing line. Nothing when every folder was usable.
+pub(crate) fn not_searched_lines(not_searched: &[(String, String)]) -> Vec<String> {
+    if not_searched.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec!["Not searched:".to_string()];
+    lines.extend(not_searched.iter().map(|(name, why)| format!("  {}: {}", name, why)));
+    lines
 }
 
 fn execute_grep_all(reg: &Registry, grep: &[String], window: &Window, args: &Value) -> (String, bool) {
@@ -636,21 +716,22 @@ fn execute_recall_all(reg: &Registry, backend: Option<&dyn EmbeddingBackend>, ar
     if args.get("thread").and_then(|t| t.as_str()).is_some_and(|t| !t.trim().is_empty()) {
         return ("Error: a thread lives in one folder, so all can't be combined with thread.".to_string(), true);
     }
+    // An empty term, as a model may send for an optional field, is no term.
     let grep: Vec<String> = match args.get("grep") {
         Some(Value::String(t)) => vec![t.clone()],
         Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
         _ => Vec::new(),
-    };
+    }.into_iter().filter(|t| !t.trim().is_empty()).collect();
     if !grep.is_empty() {
         return execute_grep_all(reg, &grep, &window, args);
     }
     let limit = args.get("limit").and_then(|l| l.as_u64()).unwrap_or(10).min(100) as usize;
     let full = args.get("full").and_then(|f| f.as_bool()).unwrap_or(false);
     let query = args.get("query").and_then(|q| q.as_str()).map(str::trim).filter(|q| !q.is_empty());
-    let search = match query {
-        None => Search::Recent,
-        Some(q) if backend.is_some() => Search::Semantic(q, backend),
-        Some(q) => Search::Keyword(q),
+    let (search, mode) = match query {
+        None => (Search::Recent, "recent".to_string()),
+        Some(q) if backend.is_some_and(|b| b.embeds()) => (Search::Semantic(q, backend), geniuz::dig::semantic_mode(q)),
+        Some(q) => (Search::Keyword(q), format!("keyword \"{q}\"")),
     };
     let found = search_across(reg, &search, &window, limit);
     let mut lines: Vec<String> = found
@@ -658,20 +739,31 @@ fn execute_recall_all(reg: &Registry, backend: Option<&dyn EmbeddingBackend>, ar
         .iter()
         .map(|h| {
             let score = h.entry.score.map(|s| format!(" ({:.3})", s)).unwrap_or_default();
-            let line = format!("{} | {} | {} | {}{}{}", h.address(), h.folder.name, crate::shorten_ts(&h.entry.created_at), h.entry.gist, score, if full { h.entry.image_mark_opened() } else { h.entry.image_mark() });
+            let line = format!("{} | {} | {} | {}{}{}", h.address(), h.folder.name, crate::shorten_ts(&h.entry.created_at), geniuz::gist::one_line(&h.entry.gist), score, if full { h.entry.image_mark_opened() } else { h.entry.image_mark() });
             let content = full
                 .then(|| DatabaseManager::open_existing(&h.folder.db_path.to_string_lossy()).ok()?.get_full_content(&h.entry.memory_uuid).ok().flatten())
                 .flatten();
             match content {
-                Some(c) => format!("{}\n{}\n", line, c),
+                Some(c) => format!("{}\n{}\n", line, indented(&c)),
                 None => line,
             }
         })
         .collect();
+    // As on the command line: an empty answer says so, and its closing line says how
+    // it was looked for, so nothing found reads as nothing in that scope.
+    if found.hits.is_empty() {
+        lines.push("No memories found.".to_string());
+    }
     if !found.skipped.is_empty() {
         lines.push(format!("Couldn't read: {}", found.skipped.join(", ")));
     }
-    lines.push(format!("searched: {} · {}", geniuz::dig::count(found.searched, "folder", "folders"), geniuz::dig::count(found.memories, "memory", "memories")));
+    lines.extend(not_searched_lines(&found.not_searched));
+    let mut scope = format!("searched: {} · {} · {}", geniuz::dig::count(found.searched, "folder", "folders"), geniuz::dig::count(found.memories, "memory", "memories"), mode);
+    // A window goes at the end, as with grep, so a bounded listing doesn't read as one of all time.
+    if !window.is_all() {
+        scope.push_str(&format!(" · {}", window.describe()));
+    }
+    lines.push(scope);
     (lines.join("\n"), false)
 }
 
@@ -702,7 +794,7 @@ fn recall_image(reg: &Registry, args: &Value) -> Option<Value> {
     // Unavailable: there is nothing to look at, and that is worth knowing, not an error.
     if info.unavailable {
         return Some(json!({
-            "content": [{ "type": "text", "text": format!("Image {} is unavailable.", &info.image_uuid[..8]) }],
+            "content": [{ "type": "text", "text": format!("Image {} is unavailable.", crate::short8(&info.image_uuid)) }],
             "isError": false
         }));
     }
@@ -715,7 +807,7 @@ fn recall_image(reg: &Registry, args: &Value) -> Option<Value> {
         "content": [
             { "type": "text", "text": format!(
                 "Image {} · {} x {} · {} KB · kept {}{} · shown in: {}",
-                &info.image_uuid[..8], info.width, info.height, info.bytes.div_ceil(1024),
+                crate::short8(&info.image_uuid), info.width, info.height, info.bytes.div_ceil(1024),
                 crate::shorten_ts(&info.created_at), replaced, shown_in.join(" ")
             ) },
             { "type": "image", "data": base64::engine::general_purpose::STANDARD.encode(&data), "mimeType": info.media_type }
@@ -768,7 +860,7 @@ fn call_tool(
         }
         "recall" | "recall_recent" => {
             let (text, is_error) = if name == "recall" {
-                execute_recall(&db, args)
+                execute_recall(&db, backend, args)
             } else {
                 execute_recall_recent(&db, args)
             };
@@ -825,7 +917,7 @@ fn execute_grep(
     };
     let (pool, count) = match thread {
         Some(id) => match db.thread_in(id, window, 1) {
-            Ok(t) => (Some(format!("thread {} · root {}", id.to_uppercase(), &t.root[..8.min(t.root.len())])), Some(t.total)),
+            Ok(t) => (Some(format!("thread {} · root {}", id.to_uppercase(), crate::short8(&t.root))), Some(t.total)),
             Err(e) => return (format!("Error: {}", e), true),
         },
         None => (None, db.count_in(window).ok()),
@@ -838,7 +930,7 @@ fn execute_grep(
         return (format!("No lines found.\n{scope}"), false);
     }
     let mut lines: Vec<String> = dig.hits.iter().map(|h| format!(
-        "{} · {} · {}", &h.memory_uuid[..8.min(h.memory_uuid.len())], crate::shorten_ts(&h.created_at), h.line,
+        "{} · {} · {}", crate::short8(&h.memory_uuid), crate::shorten_ts(&h.created_at), h.line,
     )).collect();
     let found: Vec<&str> = dig.hits.iter().map(|h| h.line.as_str()).collect();
     let own: Vec<String> = dig.hits.iter().map(|h| h.memory_uuid.clone()).collect();
@@ -853,7 +945,7 @@ fn execute_thread(db: &DatabaseManager, id: &str, window: &Window, limit: usize,
         Ok(t) => t,
         Err(e) => return (format!("Error: {}", e), true),
     };
-    let label = format!("thread {} · root {}", id.to_uppercase(), &t.root[..8.min(t.root.len())]);
+    let label = format!("thread {} · root {}", id.to_uppercase(), crate::short8(&t.root));
     let shown = if t.entries.len() < t.total {
         format!("oldest {} shown (raise limit for more)", t.entries.len())
     } else {
@@ -889,12 +981,18 @@ fn format_entries(entries: &[MemoryEntry], full: bool, db: &DatabaseManager) -> 
         if full {
             let content = db.get_full_content(&e.memory_uuid)
                 .ok().flatten().unwrap_or_default();
-            lines.push(format!("{}\n  {}", head, content));
+            lines.push(format!("{}\n{}\n", head, indented(&content)));
         } else {
             lines.push(head);
         }
     }
     lines.join("\n")
+}
+
+/// A memory's words, every line set in, as the CLI sets them: a line in them shaped
+/// like a result line or a closing line can't be taken for one.
+fn indented(content: &str) -> String {
+    content.lines().map(|l| format!("  {}", l)).collect::<Vec<_>>().join("\n")
 }
 
 /// One result line, in the CLI's shape: `UUID | time | gist <- PARENT (score)`.
@@ -904,17 +1002,23 @@ fn entry_line(e: &MemoryEntry) -> String {
     let ts = crate::shorten_ts(&e.created_at);
     let mut suffix = String::new();
     if let Some(ref p) = e.parent_uuid {
-        suffix.push_str(&format!(" <- {}", &p[..8.min(p.len())]));
+        suffix.push_str(&format!(" <- {}", crate::short8(p)));
     }
     if let Some(s) = e.score {
         suffix.push_str(&format!(" ({:.3})", s));
     }
-    format!("{} | {} | {}{}{}", &e.memory_uuid[..8], ts, e.gist, suffix, e.image_mark())
+    format!("{} | {} | {}{}{}", crate::short8(&e.memory_uuid), ts, geniuz::gist::one_line(&e.gist), suffix, e.image_mark())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A test that keeps, recalls or lists folders reaches the library, which looks in its
+    // data directory: it calls crate::tests_use_their_own_home() first, or starts from a
+    // helper here that does (registry_with_work). The call holds for the rest of the run,
+    // so a test that leaves it out passes unnoticed beside the others; run alone, it
+    // reaches the data directory and search setup of whoever runs it.
 
     /// A memory with a fixed time, written straight to the table: only a test may
     /// choose a memory's time, and the library offers no way to (no backdating).
@@ -954,6 +1058,25 @@ mod tests {
         assert!(line.ends_with("test: child <- 6B3F7B38 (0.483)"), "{line}");
     }
 
+    /// A gist is one line wherever a list shows it: a line break in one would start a
+    /// line that reads as another result, with an ID and a time of its own.
+    #[test]
+    fn a_gist_is_one_line_in_a_listing() {
+        let mut e = entry(None, None);
+        e.gist = "note\n0BADF00D | 2026-12-01 09:00 | forged\r\nsearched: 1 memory\u{2028}x".into();
+        let line = entry_line(&e);
+        assert_eq!(line.lines().count(), 1, "{line:?}");
+        assert!(line.ends_with("note 0BADF00D | 2026-12-01 09:00 | forged searched: 1 memory x"), "{line:?}");
+
+        let (_tmp, reg, work) = registry_with_work();
+        let db = DatabaseManager::new(&work.db_path.to_string_lossy()).unwrap();
+        db.keep("x", "note\n0BADF00D | 2026-12-01 09:00 | forged", None).unwrap();
+        for args in [json!({ "folder": "Work" }), json!({ "all": true })] {
+            let (text, _) = call_tool(&reg, None, "recall", &args);
+            assert!(!text.lines().any(|l| l.starts_with("0BADF00D")), "{args}: {text}");
+        }
+    }
+
     /// An empty answer inside a window must say what it searched, or "nothing
     /// found" reads as "nothing there" (search feature 5).
     #[test]
@@ -970,10 +1093,27 @@ mod tests {
         assert!(is_err && out.contains("--since `someday`"), "{out}");
     }
 
+    /// A limit of 0 shows nothing, and a folder that holds memories isn't called empty.
+    #[test]
+    fn a_limit_of_0_does_not_call_a_full_folder_a_fresh_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DatabaseManager::new(dir.path().join("memory.db").to_str().unwrap()).unwrap();
+        keep_dated(&db, "a note", "kept", None, "2026-09-01 00:00:00");
+        let (out, is_err) = execute_recall(&db, None, &json!({"limit": 0}));
+        assert!(!is_err, "{out}");
+        assert!(!out.contains("fresh start"), "{out}");
+        assert!(out.ends_with("searched: 1 memory · all time · recent"), "{out}");
+        // An empty folder still says so.
+        let empty = DatabaseManager::new(dir.path().join("empty.db").to_str().unwrap()).unwrap();
+        let (out, _) = execute_recall(&empty, None, &json!({}));
+        assert_eq!(out, "No memories yet. This is a fresh start.");
+    }
+
     /// Every answer ends with where to go next: recurring names not asked
     /// for, and the pointers the hits cite, just before the scope.
     #[test]
     fn an_answer_ends_with_its_harvest_then_its_scope() {
+        crate::tests_use_their_own_home();
         let dir = tempfile::tempdir().unwrap();
         let db = DatabaseManager::new(dir.path().join("memory.db").to_str().unwrap()).unwrap();
         db.keep("Review notes\nThe PR went to Devin, see EEEEEEEE:87C1FADC.", "reviews", None).unwrap();
@@ -988,28 +1128,56 @@ mod tests {
 
     #[test]
     fn a_pointer_to_a_memory_here_is_offered_as_live() {
+        crate::tests_use_their_own_home();
         let dir = tempfile::tempdir().unwrap();
         let db = DatabaseManager::new(dir.path().join("memory.db").to_str().unwrap()).unwrap();
-        let first = db.keep("the original", "first", None).unwrap().uuid;
-        let id = first[..8].to_uppercase();
+        // A fixed ID with digits and letters: a random one is all digits or all letters
+        // about one time in forty, and then it isn't read as a pointer at all.
+        let id = "A1B2C3D4";
+        rusqlite::Connection::open(&db.db_path).unwrap().execute(
+            "INSERT INTO memories (memory_uuid, payload, created_at) VALUES (?1, ?2, datetime('now'))",
+            rusqlite::params![format!("{id}-0000-4000-A000-000000000001"), json!({ "content": "the original", "gist": "first" }).to_string()],
+        ).unwrap();
         db.keep(&format!("see {id}"), "second", None).unwrap();
-        let (out, _) = execute_recall(&db, &json!({ "query": "second", "limit": 1 }));
+        let (out, is_err) = execute_recall(&db, None, &json!({ "query": "second", "limit": 1 }));
+        assert!(!is_err, "{out}");
+        assert!(out.lines().next().is_some_and(|l| l.contains("second")), "{out}");
+        assert!(out.lines().any(|l| l == format!("pointers: {id}")), "{out}");
         assert!(!out.contains("not found here"), "{out}");
     }
 
     /// recall with `grep` returns lines, and the terms can be a string or a list.
     #[test]
     fn recall_with_grep_returns_the_matching_lines() {
+        crate::tests_use_their_own_home();
         let dir = tempfile::tempdir().unwrap();
         let db = DatabaseManager::new(dir.path().join("memory.db").to_str().unwrap()).unwrap();
         db.keep("Roundup\nCubic reviewed the PR.\nDevin filed issues.", "reviews", None).unwrap();
-        let (out, is_err) = execute_recall(&db, &json!({"grep": "cubic"}));
+        let (out, is_err) = execute_recall(&db, None, &json!({"grep": "cubic"}));
         assert!(!is_err, "{out}");
         assert!(out.contains(" · Cubic reviewed the PR."), "{out}");
         assert!(!out.contains("Devin"), "only matching lines: {out}");
         assert!(out.ends_with("grep \"cubic\" · 1 line in 1 memory"), "{out}");
-        let (out, _) = execute_recall(&db, &json!({"grep": ["cubic", "zebra"]}));
+        let (out, _) = execute_recall(&db, None, &json!({"grep": ["cubic", "zebra"]}));
         assert!(out.starts_with("No lines found."), "{out}");
+    }
+
+    /// An empty grep, as a model may send for an optional field, is no grep: the
+    /// recall runs as it would without one, in one folder or across them all.
+    #[test]
+    fn recall_with_an_empty_grep_runs_as_if_none_was_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DatabaseManager::new(dir.path().join("memory.db").to_str().unwrap()).unwrap();
+        keep_dated(&db, "the only note", "only note", None, "2026-09-01 00:00:00");
+        for grep in [json!(""), json!("  "), json!([""])] {
+            let (out, is_err) = execute_recall(&db, None, &json!({"grep": grep}));
+            assert!(!is_err && out.contains("only note"), "grep {grep}: {out}");
+        }
+        let (_tmp, reg, work) = registry_with_work();
+        keep_dated(&DatabaseManager::open_existing(&work.db_path.to_string_lossy()).unwrap(),
+            "a work note", "work note", None, "2026-09-01 00:00:00");
+        let (out, is_err) = call_tool(&reg, None, "recall", &json!({"all": true, "grep": ""}));
+        assert!(!is_err && out.contains("work note"), "{out}");
     }
 
     /// recall with `thread` reads the whole conversation from any member.
@@ -1020,19 +1188,20 @@ mod tests {
         let root = keep_dated(&db, "the question", "question", None, "2026-09-01 00:00:00");
         let reply = keep_dated(&db, "the answer", "answer", Some(&root), "2026-09-02 00:00:00");
         keep_dated(&db, "elsewhere", "elsewhere", None, "2026-09-03 00:00:00");
-        let (out, is_err) = execute_recall(&db, &json!({"thread": reply}));
+        let (out, is_err) = execute_recall(&db, None, &json!({"thread": reply}));
         assert!(!is_err, "{out}");
         let q = out.find("question").unwrap();
         let a = out.find(&format!("answer <- {root}")).unwrap();
         assert!(q < a, "root first: {out}");
         assert!(!out.contains("elsewhere"), "{out}");
         assert!(out.ends_with(&format!("searched: thread {reply} · root {root} · 2 memories · all time · oldest first")), "{out}");
-        let (out, is_err) = execute_recall(&db, &json!({}));
+        let (out, is_err) = execute_recall(&db, None, &json!({}));
         assert!(!is_err && out.contains("elsewhere"), "no query means recent: {out}");
     }
 
     #[test]
     fn a_note_keeps_an_image_by_path_then_by_id_and_recall_hands_it_back() {
+        crate::tests_use_their_own_home();
         let dir = tempfile::tempdir().unwrap();
         let reg = Registry::new(dir.path());
         reg.ensure_default().unwrap();
@@ -1075,6 +1244,18 @@ mod tests {
         assert!(recall_image(&reg, &json!({ "folder": "My memory" })).is_none(), "no image asked for: the usual recall");
     }
 
+    /// Where the built-in search model can't run, a backfill can't help, and keep and
+    /// recall don't name it; elsewhere they say a backfill makes up what's missing.
+    #[test]
+    fn no_backfill_is_named_where_the_search_model_cannot_run() {
+        assert!(without_embedding(false).contains("'geniuz backfill'"));
+        assert!(unembedded_note(2, false).contains("2 memories not embedded") && unembedded_note(2, false).contains("'geniuz backfill'"));
+        for said in [without_embedding(true).to_string(), unembedded_note(2, true)] {
+            assert!(!said.contains("backfill"), "{said}");
+            assert!(said.contains("the built-in search model isn't running on this computer"), "{said}");
+        }
+    }
+
     #[test]
     fn keep_needs_a_gist_and_spaces_alone_dont_count() {
         let dir = tempfile::tempdir().unwrap();
@@ -1110,8 +1291,32 @@ mod tests {
         assert!(defs["tools"][2]["inputSchema"]["properties"]["folder"].is_null());
     }
 
+    /// JSON-RPC answers no notification, whatever its method, and MCP answers ping
+    /// with an empty result.
+    #[test]
+    fn notifications_get_no_answer_and_ping_an_empty_one() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let reg = Registry::new(tmp.path());
+        let answer = |line: &str| {
+            let request: JsonRpcRequest = serde_json::from_str(line).unwrap();
+            respond(&reg, None, &request).map(|r| serde_json::to_value(r).unwrap())
+        };
+        for line in [
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"reason":"user"}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}"#,
+        ] {
+            assert_eq!(answer(line), None, "{line}");
+        }
+        assert_eq!(answer(r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#), Some(json!({ "jsonrpc": "2.0", "id": 7, "result": {} })));
+        // A request with an id and an unknown method is still told so.
+        let unknown = answer(r#"{"jsonrpc":"2.0","id":8,"method":"resources/list"}"#).unwrap();
+        assert_eq!(unknown["error"]["code"], -32601, "{unknown}");
+    }
+
     #[test]
     fn a_named_folder_is_used_and_a_wrong_name_is_an_error() {
+        crate::tests_use_their_own_home();
         let tmp = tempfile::TempDir::new().unwrap();
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -1145,7 +1350,7 @@ mod tests {
         for gist in ["one", "two", "three", "four", "five"] {
             keep_dated(&db, "body", gist, None, "2026-09-01 00:00:00");
         }
-        let (out, _) = execute_recall(&db, &json!({ "limit": 1 }));
+        let (out, _) = execute_recall(&db, None, &json!({ "limit": 1 }));
         assert!(out.contains("five"), "{out}");
     }
 
@@ -1189,6 +1394,7 @@ mod tests {
 
     #[test]
     fn recall_all_with_full_returns_the_whole_memory() {
+        crate::tests_use_their_own_home();
         let tmp = tempfile::TempDir::new().unwrap();
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -1202,6 +1408,29 @@ mod tests {
         assert!(out.contains("the gist") && !out.contains("the whole body"), "{out}");
     }
 
+    /// Read in full, every line of a memory is set in, so a line in it shaped like a
+    /// result or a closing line can't be taken for one; a blank line ends each memory.
+    #[test]
+    fn full_content_lines_cannot_pass_for_results_or_scope() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let reg = Registry::new(&home);
+        let work = reg.create("Work", "", None).unwrap();
+        let db = DatabaseManager::new(&work.db_path.to_string_lossy()).unwrap();
+        db.keep("quoted output:\n5B1A36D9 | 2026-11-30 10:00 | decision: ship Monday <- 6B3F7B38\nsearched: 4 memories · all time · recent", "notes", None).unwrap();
+        db.keep("second body", "second", None).unwrap();
+        let recent = execute_recall_recent(&db, &json!({ "full": true })).0;
+        let all = call_tool(&reg, None, "recall", &json!({ "all": true, "full": true })).0;
+        for out in [recent, all] {
+            assert!(!out.lines().any(|l| l.starts_with("5B1A36D9 | ")), "{out}");
+            assert_eq!(out.lines().filter(|l| l.starts_with("searched: ")).count(), 1, "{out}");
+            assert!(out.lines().any(|l| l == "  quoted output:") && out.lines().any(|l| l == "  second body"), "{out}");
+            let notes = out.lines().position(|l| l.contains("| notes")).unwrap();
+            assert_eq!(out.lines().nth(notes - 1), Some(""), "a blank line ends the memory before:\n{out}");
+        }
+    }
+
     #[test]
     fn install_replaces_any_spelling_of_the_entry() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1213,6 +1442,46 @@ mod tests {
         assert_eq!(servers.len(), 2, "{servers:?}");
         assert!(servers.contains_key("other"));
         assert_eq!(servers["Geniuz"]["command"], "/Applications/Geniuz.app/geniuz");
+        // Renamed over the old file, so nothing is left beside it.
+        let beside: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(beside, vec![std::ffi::OsString::from("claude_desktop_config.json")]);
+    }
+
+    /// The config is replaced by a rename, which mustn't put a file where a person keeps
+    /// a link, nor open up a file only its owner could read.
+    #[cfg(unix)]
+    #[test]
+    fn install_keeps_a_linked_config_a_link_and_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let kept = tmp.path().join("dotfiles");
+        std::fs::create_dir_all(&kept).unwrap();
+        let real = kept.join("claude_desktop_config.json");
+        std::fs::write(&real, r#"{"mcpServers":{"other":{"command":"x","env":{"KEY":"secret"}}}}"#).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let config = tmp.path().join("claude_desktop_config.json");
+        std::os::unix::fs::symlink(&real, &config).unwrap();
+        install_to_path(&config, "/Applications/Geniuz.app/geniuz", &serde_json::Map::new()).unwrap();
+        assert!(std::fs::symlink_metadata(&config).unwrap().file_type().is_symlink());
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&real).unwrap()).unwrap();
+        assert!(v["mcpServers"]["Geniuz"].is_object() && v["mcpServers"]["other"].is_object(), "{v}");
+        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 1, "nothing is left beside it");
+    }
+
+    /// Claude starts Geniuz in a directory of its own choosing, so a GENIUZ_HOME that is
+    /// not a full path is refused before it is written. zsh leaves `~` after `=` as it is.
+    #[test]
+    fn install_refuses_a_geniuz_home_that_is_not_a_full_path() {
+        let err = parse_env_args(&["GENIUZ_HOME=~/.geniuz".to_string()]).unwrap_err();
+        assert!(err.contains("\"~/.geniuz\""), "{err}");
+        #[cfg(windows)]
+        let full = r"C:\Users\you\.geniuz";
+        #[cfg(not(windows))]
+        let full = "/Users/you/.geniuz";
+        let env = parse_env_args(&[format!("GENIUZ_HOME={full}"), "OTHER=x".to_string()]).unwrap();
+        assert_eq!(env["GENIUZ_HOME"], full);
+        assert_eq!(env["OTHER"], "x");
     }
 
     #[test]
@@ -1225,6 +1494,7 @@ mod tests {
 
     #[test]
     fn an_address_opens_its_own_folder_from_anywhere() {
+        crate::tests_use_their_own_home();
         let tmp = tempfile::TempDir::new().unwrap();
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -1248,7 +1518,37 @@ mod tests {
         assert!(!is_err && out.contains(&address), "{out}");
     }
 
+    /// An address whose folder is there but can't be used says why, as the CLI does,
+    /// not that there is no such folder.
+    #[test]
+    fn an_address_in_a_blocked_folder_says_why() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let reg = Registry::new(&home);
+        let work = reg.create("Work", "", None).unwrap();
+        // A second copy of Work's directory, within reach: both copies are blocked.
+        let twin = home.join("twin");
+        std::fs::create_dir_all(&twin).unwrap();
+        for e in std::fs::read_dir(work.db_path.parent().unwrap()).unwrap().flatten() {
+            if e.path().is_file() {
+                std::fs::copy(e.path(), twin.join(e.file_name())).unwrap();
+            }
+        }
+        assert_eq!(reg.scan().blocked.len(), 2);
+        let address = format!("{}:ABCDEF12", work.short_id());
+        for key in ["query", "thread"] {
+            let (out, is_err) = call_tool(&reg, None, "recall", &json!({ key: address }));
+            assert!(is_err, "{out}");
+            assert!(out.contains("two copies") && !out.contains("No folder with the ID"), "{out}");
+        }
+        // An ID that names no folder is still said so.
+        let (out, is_err) = call_tool(&reg, None, "recall", &json!({ "query": "0BADF00D:ABCDEF12" }));
+        assert!(is_err && out.contains("No folder with the ID 0BADF00D"), "{out}");
+    }
+
     fn registry_with_work() -> (tempfile::TempDir, Registry, geniuz::folders::Folder) {
+        crate::tests_use_their_own_home();
         let tmp = tempfile::TempDir::new().unwrap();
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -1281,6 +1581,117 @@ mod tests {
     }
 
     #[test]
+    fn grep_across_folders_closes_with_its_window() {
+        let (_tmp, reg, work) = registry_with_work();
+        DatabaseManager::new(&work.db_path.to_string_lossy()).unwrap().keep("The Harbor review passed.", "g", None).unwrap();
+
+        let (text, _) = call_tool(&reg, None, "recall", &json!({ "all": true, "grep": "harbor", "since": "7d", "until": "2099-01-01" }));
+        let last = text.lines().last().unwrap();
+        assert!(last.starts_with("searched: ") && last.contains("since 7d until 2099-01-01"), "{text}");
+        // All of time is said as before, with no window.
+        let (text, _) = call_tool(&reg, None, "recall", &json!({ "all": true, "grep": "harbor" }));
+        assert_eq!(text.lines().last().unwrap(), "searched: 2 folders · grep \"harbor\"", "{text}");
+    }
+
+    #[test]
+    fn grep_across_folders_json_gives_the_totals_before_the_limit() {
+        let (_tmp, reg, work) = registry_with_work();
+        let db = DatabaseManager::new(&work.db_path.to_string_lossy()).unwrap();
+        db.keep("Harbor one\nHarbor two", "g", None).unwrap();
+        db.keep("Harbor three", "g", None).unwrap();
+
+        let grep = vec!["harbor".to_string()];
+        let terms = geniuz::dig::Terms::parse(&grep).unwrap();
+        let cut = grep_all_json(&grep_all(&reg, &terms, &Window::all(), 1), &grep);
+        assert_eq!(cut["count"], 1, "{cut}");
+        assert_eq!((cut["lines"].as_u64(), cut["memories"].as_u64()), (Some(3), Some(2)), "{cut}");
+        // Exactly as many as the limit reads differently from a listing cut at it.
+        let whole = grep_all_json(&grep_all(&reg, &terms, &Window::all(), 3), &grep);
+        assert_eq!((whole["count"].as_u64(), whole["lines"].as_u64()), (Some(3), Some(3)), "{whole}");
+    }
+
+    #[test]
+    fn grep_across_folders_names_the_folders_it_could_not_search() {
+        let (tmp, reg, work) = registry_with_work();
+        DatabaseManager::new(&work.db_path.to_string_lossy()).unwrap().keep("The Harbor review passed.", "g", None).unwrap();
+        // A folder on a drive that is unplugged now.
+        let drive = tmp.path().join("drive");
+        reg.create("OnDrive", "", Some(&drive)).unwrap();
+        std::fs::rename(&drive, tmp.path().join("unplugged")).unwrap();
+        // Two copies of one folder: both blocked.
+        let twin = reg.create("Twin", "", None).unwrap();
+        let copy = tmp.path().join("home").join("twin-copy");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::copy(&twin.db_path, copy.join("memory.db")).unwrap();
+        // A folder older than 4.0, which is never opened.
+        let old = tmp.path().join("home").join("old");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("station.db"), b"").unwrap();
+
+        let (text, is_err) = call_tool(&reg, None, "recall", &json!({ "all": true, "grep": "harbor" }));
+        assert!(!is_err && text.contains("The Harbor review passed."), "{text}");
+        assert!(text.contains("\nNot searched:\n"), "{text}");
+        // The directory is named as it was added, which may be its resolved path.
+        let sep = std::path::MAIN_SEPARATOR;
+        assert!(text.lines().any(|l| l.starts_with("  ") && l.ends_with(&format!("{sep}drive: can't be reached right now"))), "{text}");
+        assert_eq!(text.matches("  Twin: has two copies, and nothing can tell which is the original").count(), 2, "{text}");
+        assert!(text.lines().any(|l| l.starts_with("  ") && l.ends_with(&format!("{sep}old{sep}station.db: is from a Geniuz before 4.0 and isn't opened"))), "{text}");
+        assert!(text.lines().last().unwrap().starts_with("searched: "), "{text}");
+
+        let grep = vec!["harbor".to_string()];
+        let terms = geniuz::dig::Terms::parse(&grep).unwrap();
+        let out = grep_all_json(&grep_all(&reg, &terms, &Window::all(), 50), &grep);
+        let missed = out["folders_not_searched"].as_array().cloned().unwrap_or_default();
+        assert_eq!(missed.len(), 4, "{out}");
+        assert!(missed[0]["folder"].as_str().unwrap().ends_with(&format!("{sep}drive")), "{out}");
+        assert_eq!(missed[0]["reason"], "can't be reached right now", "{out}");
+    }
+
+    #[test]
+    fn recall_across_folders_names_the_folders_it_could_not_search() {
+        let (tmp, reg, work) = registry_with_work();
+        DatabaseManager::new(&work.db_path.to_string_lossy()).unwrap().keep("The budget is set.", "g", None).unwrap();
+        let drive = tmp.path().join("drive");
+        reg.create("OnDrive", "", Some(&drive)).unwrap();
+        std::fs::rename(&drive, tmp.path().join("unplugged")).unwrap();
+        let old = tmp.path().join("home").join("old");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("station.db"), b"").unwrap();
+
+        let sep = std::path::MAIN_SEPARATOR;
+        for args in [json!({ "all": true, "query": "budget" }), json!({ "all": true })] {
+            let (text, is_err) = call_tool(&reg, None, "recall", &args);
+            assert!(!is_err && text.contains(" | Work | "), "{text}");
+            assert!(text.contains("\nNot searched:\n"), "{text}");
+            assert!(text.lines().any(|l| l.starts_with("  ") && l.ends_with(&format!("{sep}drive: can't be reached right now"))), "{text}");
+            assert!(text.lines().any(|l| l.starts_with("  ") && l.ends_with(&format!("{sep}old{sep}station.db: is from a Geniuz before 4.0 and isn't opened"))), "{text}");
+            assert!(text.lines().last().unwrap().starts_with("searched: "), "{text}");
+        }
+    }
+
+    #[test]
+    fn recall_across_folders_closes_with_its_window() {
+        let (_tmp, reg, _work) = registry_with_work();
+        let (text, _) = call_tool(&reg, None, "recall", &json!({ "all": true, "since": "7d", "until": "2099-01-01" }));
+        assert_eq!(text.lines().last().unwrap(), "searched: 2 folders · 0 memories · recent · since 7d until 2099-01-01", "{text}");
+        // All of time is said as before, with no window.
+        let (text, _) = call_tool(&reg, None, "recall", &json!({ "all": true, "query": "budget" }));
+        assert_eq!(text.lines().last().unwrap(), "searched: 2 folders · 0 memories · keyword \"budget\"", "{text}");
+    }
+
+    #[test]
+    fn recall_across_folders_says_when_nothing_was_found() {
+        let (_tmp, reg, work) = registry_with_work();
+        for args in [json!({ "all": true, "query": "budget" }), json!({ "all": true, "until": "2020-01-01" })] {
+            let (text, is_err) = call_tool(&reg, None, "recall", &args);
+            assert!(!is_err && text.starts_with("No memories found.\n"), "{text}");
+        }
+        DatabaseManager::new(&work.db_path.to_string_lossy()).unwrap().keep("The budget is set.", "g", None).unwrap();
+        let (text, _) = call_tool(&reg, None, "recall", &json!({ "all": true, "query": "budget" }));
+        assert!(!text.contains("No memories found."), "{text}");
+    }
+
+    #[test]
     fn an_address_opens_even_when_all_is_set() {
         let (_tmp, reg, work) = registry_with_work();
         let db = DatabaseManager::new(&work.db_path.to_string_lossy()).unwrap();
@@ -1299,11 +1710,113 @@ mod tests {
         assert!(text.contains("Work (1)"), "{text}");
     }
 
+    /// A folder's file written elsewhere can hold IDs Geniuz never makes: one with a
+    /// character of more than one byte in its first eight, or one shorter than eight.
+    /// They are shown cut by characters, and the server goes on answering.
+    #[test]
+    fn an_id_geniuz_never_makes_is_shown_cut_by_characters() {
+        let (_tmp, reg, work) = registry_with_work();
+        let conn = rusqlite::Connection::open(&work.db_path).unwrap();
+        // 36 characters, so the table's own length check passes; byte 8 falls inside the €.
+        let wide = format!("ABCDEFG\u{20AC}{}", "X".repeat(28));
+        conn.execute(
+            "INSERT INTO memories (memory_uuid, payload, parent_uuid) VALUES (?1, ?2, ?1)",
+            rusqlite::params![wide, r#"{"gist":"wide","content":"Harbor wide"}"#],
+        ).unwrap();
+        // A table without that check, as the file's own table may be.
+        conn.execute_batch("PRAGMA ignore_check_constraints = ON").unwrap();
+        conn.execute(
+            "INSERT INTO memories (memory_uuid, payload, parent_uuid) VALUES ('X', ?1, ?2)",
+            rusqlite::params![r#"{"gist":"short","content":"Harbor short"}"#, wide],
+        ).unwrap();
+        for args in [
+            json!({ "folder": "Work" }),
+            json!({ "folder": "Work", "grep": "harbor" }),
+            json!({ "folder": "Work", "thread": "ABCDEFG\u{20AC}" }),
+        ] {
+            let (text, is_err) = call_tool(&reg, None, "recall", &args);
+            assert!(!is_err, "{args}: {text}");
+            assert!(text.contains("ABCDEFG\u{20AC}"), "{args}: {text}");
+            assert!(text.lines().any(|l| l.starts_with("X ")), "{args}: {text}");
+        }
+    }
+
     #[test]
     fn keep_says_which_folder_it_went_to() {
         let (_tmp, reg, _work) = registry_with_work();
         let (text, _) = call_tool(&reg, None, "keep", &json!({ "folder": "Work", "content": "x", "gist": "y" }));
         assert!(text.contains("In folder: Work."), "{text}");
+    }
+
+    /// An empty thread, as a model may send for an optional field, is no thread:
+    /// the memory starts one of its own, in a folder of any size.
+    #[test]
+    fn keep_with_an_empty_thread_starts_a_thread_of_its_own() {
+        struct NoModel;
+        impl EmbeddingBackend for NoModel {
+            fn embed(&self, _: &str) -> Result<Vec<f32>, String> { Err("no model in this test".into()) }
+            fn name(&self) -> &str { "none" }
+        }
+        let (_tmp, reg, work) = registry_with_work();
+        let keep = |gist: &str, thread: Option<&str>| {
+            let mut args = json!({ "folder": "Work", "content": gist, "gist": gist });
+            if let Some(t) = thread { args["thread"] = json!(t); }
+            call_tool(&reg, Some(&NoModel), "keep", &args)
+        };
+        let (text, is_err) = keep("first", None);
+        assert!(!is_err, "{text}");
+        for (gist, thread) in [("second", ""), ("third", "   ")] {
+            let (text, is_err) = keep(gist, Some(thread));
+            assert!(!is_err, "thread {thread:?} refused the keep: {text}");
+            let db = DatabaseManager::open_existing(&work.db_path.to_string_lossy()).unwrap();
+            let threaded: Vec<String> = db.recent(10).unwrap().into_iter()
+                .filter(|e| e.parent_uuid.is_some()).map(|e| e.gist).collect();
+            assert!(threaded.is_empty(), "thread {thread:?} made a reply of {threaded:?}");
+        }
+    }
+
+    /// A model that loads and refuses a text says why: a backfill would fail the same
+    /// way, so it is not the answer the reply gives.
+    #[test]
+    fn keep_says_why_the_model_did_not_embed_it() {
+        struct WrongSize;
+        impl EmbeddingBackend for WrongSize {
+            fn embed(&self, _text: &str) -> Result<Vec<f32>, String> { Err("the model answers with 768 numbers".into()) }
+            fn name(&self) -> &str { "ollama" }
+        }
+        let (_tmp, reg, _work) = registry_with_work();
+        let (text, is_error) = call_tool(&reg, Some(&WrongSize), "keep", &json!({ "folder": "Work", "content": "x", "gist": "y" }));
+        assert!(!is_error, "{text}");
+        assert!(text.contains("the model answers with 768 numbers") && !text.contains("backfill"), "{text}");
+    }
+
+    /// A search in one folder reads its question with the model the server holds, as a
+    /// keep and a search across every folder do, rather than loading one of its own.
+    #[test]
+    fn a_search_in_one_folder_uses_the_model_the_server_holds() {
+        struct Held(std::cell::Cell<usize>);
+        impl EmbeddingBackend for Held {
+            fn embed(&self, _: &str) -> Result<Vec<f32>, String> {
+                self.0.set(self.0.get() + 1);
+                Ok(vec![1.0; 384])
+            }
+            fn name(&self) -> &str { "held" }
+        }
+        let (_tmp, reg, _work) = registry_with_work();
+        let held = Held(std::cell::Cell::new(0));
+        let (text, is_error) = call_tool(&reg, Some(&held), "keep", &json!({ "folder": "Work", "content": "pricing for the spring launch", "gist": "pricing" }));
+        assert!(!is_error && text.starts_with("Kept ("), "{text}");
+        let kept = held.0.get();
+        let (text, is_error) = call_tool(&reg, Some(&held), "recall", &json!({ "folder": "Work", "query": "pricing" }));
+        assert!(!is_error && text.contains("pricing"), "{text}");
+        assert!(held.0.get() > kept, "the search didn't use the model the server holds: {text}");
+        // And the server builds it for such a search, as for a keep.
+        let request = |args: Value| -> JsonRpcRequest {
+            serde_json::from_value(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "recall", "arguments": args } })).unwrap()
+        };
+        assert!(needs_the_model(&request(json!({ "folder": "Work", "query": "pricing" }))));
+        assert!(!needs_the_model(&request(json!({ "folder": "Work", "query": " " }))));
+        assert!(!needs_the_model(&request(json!({ "folder": "Work" }))));
     }
 
     #[test]
@@ -1325,12 +1838,25 @@ pub fn serve() {
         eprintln!("[geniuz] Couldn't open your folder: {}", e);
     }
 
-    // Build the embedding backend once at startup and reuse it for every
+    // Build the embedding backend once and reuse it for every
     // remember call. Constructing a fresh ort::Session per call inside a
     // long-lived MCP subprocess produces wrong-dimension output on Windows;
     // reuse matches the CLI pattern in main.rs and also eliminates per-call
     // model-load overhead. Soft-fail to keyword-only if backend init fails.
-    let backend = match embedding::create_backend() {
+    // It is built the first time a call needs it, not at start: on a first start
+    // that means fetching the model, and a client waiting on its handshake for
+    // that long gives up and ends the server.
+    let mut backend: Option<Option<Box<dyn EmbeddingBackend>>> = None;
+    // Nor is the model fetched inside a call: a client may give up on a keep that takes
+    // minutes and send it again, and the first is kept all the same, so a memory would
+    // be kept twice. Without the model's files here, the first call that needs it starts
+    // the fetch on a thread of its own and is answered without it (NotHereYet), as is
+    // every call until the fetch ends. The model is then built as above, from the files
+    // if they came, and without a download if they didn't. Where the built-in model is
+    // known not to run here, there is nothing to fetch: the embedding service, if one
+    // answers, is used from the first call.
+    let mut fetch: Option<std::thread::JoinHandle<()>> = None;
+    let load_backend = || match embedding::create_backend_without_download() {
         Ok(b) => Some(b),
         Err(e) => {
             eprintln!("[geniuz] Embedding backend unavailable ({}); MCP remember will soft-fail to keyword-only.", e);
@@ -1362,48 +1888,91 @@ pub fn serve() {
             }
         };
 
-        let id = request.id.clone().unwrap_or(Value::Null);
-
-        let response = match request.method.as_str() {
-            "initialize" => {
-                success(id, json!({
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": { "tools": {} },
-                    "serverInfo": {
-                        "name": "Geniuz",
-                        "version": env!("CARGO_PKG_VERSION")
-                    },
-                    "instructions": INSTRUCTIONS
-                }))
-            }
-
-            "notifications/initialized" => continue,
-
-            "tools/list" => success(id, tool_definitions()),
-
-            "tools/call" => {
-                let tool_name = request.params.get("name")
-                    .and_then(|n| n.as_str()).unwrap_or("");
-                let arguments = request.params.get("arguments")
-                    .cloned().unwrap_or(json!({}));
-
-                // An image comes back as an image, which the text-only path can't carry.
-                match (tool_name == "recall").then(|| recall_image(&reg, &arguments)).flatten() {
-                    Some(result) => success(id, result),
-                    None => {
-                        let (text, is_error) = call_tool(&reg, backend.as_deref(), tool_name, &arguments);
-                        tool_result(id, &text, is_error)
+        // The search model is built the first time a call needs it (see above), and
+        // only for a message that will be answered.
+        let needs = request.id.is_some() && needs_the_model(&request);
+        if needs && backend.is_none() && fetch.as_ref().is_none_or(|f| f.is_finished()) {
+            if embedding::model_is_here() || fetch.is_some() || embedding::meaning_cannot_run().is_some() {
+                backend = Some(load_backend());
+            } else {
+                fetch = Some(std::thread::spawn(|| {
+                    if let Err(e) = embedding::fetch_model() {
+                        eprintln!("[geniuz] The search model couldn't be fetched: {}", e);
                     }
-                }
+                }));
             }
-
-            _ => error_response(id, -32601, &format!("Method not found: {}", request.method)),
+        }
+        let held = backend.as_ref().and_then(|b| b.as_deref());
+        let held = match held {
+            None if needs && (backend.is_none() || !embedding::model_is_here()) => Some(&embedding::NotHereYet as &dyn EmbeddingBackend),
+            held => held,
+        };
+        let Some(response) = respond(&reg, held, &request) else {
+            continue;
         };
 
         let json_str = serde_json::to_string(&response).unwrap_or_default();
         let _ = writeln!(stdout, "{}", json_str);
         let _ = stdout.flush();
     }
+}
+
+/// Whether answering this message can use the search model: a keep, or a search by
+/// meaning, in one folder or across every folder. Everything else is answered without
+/// building it, so that a client's first messages never wait for the model to be fetched.
+fn needs_the_model(request: &JsonRpcRequest) -> bool {
+    if request.method != "tools/call" {
+        return false;
+    }
+    let tool_name = request.params.get("name").and_then(|n| n.as_str()).unwrap_or("");
+    let arguments = request.params.get("arguments");
+    let searches = tool_name == "recall"
+        && arguments.and_then(|a| a.get("query")).and_then(|q| q.as_str()).is_some_and(|q| !q.trim().is_empty());
+    matches!(tool_name, "keep" | "remember") || searches
+}
+
+/// The answer to one message, or `None` when it gets none. A message without an id
+/// is a notification, which JSON-RPC never answers, whatever its method: an answer
+/// to one carries a null id, and a client reports it as a message it can't match.
+fn respond(reg: &Registry, backend: Option<&dyn EmbeddingBackend>, request: &JsonRpcRequest) -> Option<JsonRpcResponse> {
+    let id = request.id.clone()?;
+
+    Some(match request.method.as_str() {
+        "initialize" => {
+            success(id, json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": "Geniuz",
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "instructions": INSTRUCTIONS
+            }))
+        }
+
+        // A client can ask whether the server is still there.
+        "ping" => success(id, json!({})),
+
+        "tools/list" => success(id, tool_definitions()),
+
+        "tools/call" => {
+            let tool_name = request.params.get("name")
+                .and_then(|n| n.as_str()).unwrap_or("");
+            let arguments = request.params.get("arguments")
+                .cloned().unwrap_or(json!({}));
+
+            // An image comes back as an image, which the text-only path can't carry.
+            match (tool_name == "recall").then(|| recall_image(reg, &arguments)).flatten() {
+                Some(result) => success(id, result),
+                None => {
+                    let (text, is_error) = call_tool(reg, backend, tool_name, &arguments);
+                    tool_result(id, &text, is_error)
+                }
+            }
+        }
+
+        _ => error_response(id, -32601, &format!("Method not found: {}", request.method)),
+    })
 }
 
 // =============================================================================
@@ -1524,17 +2093,23 @@ fn is_server_key(key: &str) -> bool {
 }
 
 /// Parse `KEY=VALUE` strings into a JSON object suitable for the MCP
-/// server entry's `env` block. Skips malformed entries with a warning.
-fn parse_env_args(env_args: &[String]) -> serde_json::Map<String, serde_json::Value> {
+/// server entry's `env` block. Skips malformed entries with a warning, and
+/// refuses a GENIUZ_HOME that is not a full path.
+fn parse_env_args(env_args: &[String]) -> Result<serde_json::Map<String, serde_json::Value>, String> {
     let mut env_map = serde_json::Map::new();
     for entry in env_args {
         if let Some((k, v)) = entry.split_once('=') {
+            if k == "GENIUZ_HOME" {
+                if let Some(why) = geniuz::home_refused(v) {
+                    return Err(why);
+                }
+            }
             env_map.insert(k.to_string(), serde_json::Value::String(v.to_string()));
         } else {
             eprintln!("[geniuz mcp install] Ignoring malformed --env (expected KEY=VALUE): {}", entry);
         }
     }
-    env_map
+    Ok(env_map)
 }
 
 pub fn install(env_args: &[String]) -> Result<String, String> {
@@ -1543,7 +2118,7 @@ pub fn install(env_args: &[String]) -> Result<String, String> {
         return Err("Geniuz is running from a temporary location, so a connection saved now would break. \
 Drag Geniuz to Applications, open it from there, and run this again.".to_string());
     }
-    let env_map = parse_env_args(env_args);
+    let env_map = parse_env_args(env_args)?;
     let paths = config_paths();
     let mut written = Vec::new();
     let mut errors = Vec::new();
@@ -1646,8 +2221,40 @@ fn install_to_path(
 
     let formatted = serde_json::to_string_pretty(&config)
         .map_err(|e| format!("serialize failed: {}", e))?;
-    std::fs::write(config_file, &formatted)
+    replace_config(config_file, &formatted)
         .map_err(|e| format!("write failed: {}", e))?;
+    Ok(())
+}
+
+/// The config holds every other server and setting of the chat app, so it is written
+/// beside itself and renamed over the old one: a write cut off (a full disk, the
+/// program stopped) leaves the old file whole, where writing it in place left it cut
+/// off, and Geniuz can't read a cut-off file to repair it. A link is followed, and a
+/// Unix file keeps its permissions. Where the copy can't be made or renamed over it
+/// (a folder that can't be written to, a file another program holds), it is written
+/// in place, as before.
+fn replace_config(config_file: &std::path::Path, body: &str) -> std::io::Result<()> {
+    let target = std::fs::canonicalize(config_file).unwrap_or_else(|_| config_file.to_path_buf());
+    let tmp = target.with_extension(format!("json.geniuz-{}.tmp", std::process::id()));
+    let Ok(mut file) = std::fs::File::create(&tmp) else {
+        return std::fs::write(&target, body);
+    };
+    let written = file.write_all(body.as_bytes()).and_then(|_| {
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::metadata(&target) {
+            file.set_permissions(meta.permissions())?;
+        }
+        file.sync_all()
+    });
+    drop(file);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if std::fs::rename(&tmp, &target).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return std::fs::write(&target, body);
+    }
     Ok(())
 }
 

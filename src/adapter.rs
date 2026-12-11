@@ -8,21 +8,30 @@ pub struct Section {
     pub content: String,
 }
 
-/// Split markdown content by ## headers into sections
+/// Split markdown content by ## headers into sections. A "## " line inside a fenced
+/// block (``` or ~~~), such as a comment in code, is part of the block.
 pub fn split_sections(content: &str) -> Vec<Section> {
     let mut sections = Vec::new();
     let mut current = String::new();
     let mut current_header: Option<String> = None;
+    let mut fence: Option<&str> = None;
 
     for line in content.lines() {
-        if line.starts_with("## ") && !current.trim().is_empty() {
+        let opens = ["```", "~~~"].into_iter().find(|m| line.trim_start().starts_with(m));
+        match (fence, opens) {
+            (None, Some(m)) => fence = Some(m),
+            (Some(f), Some(m)) if f == m => fence = None,
+            _ => {}
+        }
+        let heading = fence.is_none() && line.starts_with("## ");
+        if heading && !current.trim().is_empty() {
             sections.push(Section {
                 header: current_header.take(),
                 content: current.trim().to_string(),
             });
             current = String::new();
         }
-        if line.starts_with("## ") {
+        if heading {
             current_header = Some(line.trim_start_matches('#').trim().to_string());
         }
         current.push_str(line);
@@ -37,4 +46,19 @@ pub fn split_sections(content: &str) -> Vec<Section> {
     }
 
     sections
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_sections;
+
+    /// A "## " line inside a fenced block is part of the block, not a heading.
+    #[test]
+    fn a_heading_inside_a_fence_does_not_split() {
+        let text = "## Setup\n```python\n## a comment\nx = 1\n```\n~~~\n## quoted\n~~~\n## Use\nrun it";
+        let sections = split_sections(text);
+        let headers: Vec<_> = sections.iter().map(|s| s.header.as_deref()).collect();
+        assert_eq!(headers, vec![Some("Setup"), Some("Use")]);
+        assert!(sections[0].content.contains("## a comment") && sections[0].content.contains("## quoted"));
+    }
 }
