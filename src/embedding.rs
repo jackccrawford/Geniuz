@@ -17,7 +17,7 @@ use ort::value::Tensor;
 /// The snapshot's revision on Hugging Face. A revision is a commit: what it names
 /// cannot change, unlike `main`.
 const HF_BASE_URL: &str = "https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2/resolve/e8f8c211226b894fcb81acc59f3b34ba3efd5f42";
-const EMBEDDING_DIM: usize = 384;
+pub(crate) const EMBEDDING_DIM: usize = 384;
 
 /// One file of the snapshot: where it is fetched from, and what it must be.
 #[derive(Clone, Copy)]
@@ -55,12 +55,29 @@ fn default_models_dir() -> PathBuf {
 
 /// Where the search model's files live: `GENIUZ_MODELS_PATH`, or `models` in the data directory.
 pub(crate) fn models_dir() -> PathBuf {
+    #[cfg(test)]
+    crate::tests::own_search_setup();
     std::env::var("GENIUZ_MODELS_PATH").map(PathBuf::from).unwrap_or_else(|_| default_models_dir())
 }
 
 pub trait EmbeddingBackend {
     fn embed(&self, text: &str) -> Result<Vec<f32>, String>;
     fn name(&self) -> &str;
+    /// Whether it embeds at all. Only [`NotHereYet`] doesn't.
+    fn embeds(&self) -> bool { true }
+}
+
+/// What a program that mustn't wait for the search model to be fetched (the MCP server:
+/// a client may give up on a call that takes minutes) uses while the model's files aren't
+/// on this computer. It embeds nothing: a memory kept meanwhile is kept at once without
+/// an embedding, as when no model can be loaded, and a search reads its question by its
+/// words.
+pub struct NotHereYet;
+
+impl EmbeddingBackend for NotHereYet {
+    fn embed(&self, _: &str) -> Result<Vec<f32>, String> { Err("The search model isn't on this computer yet".to_string()) }
+    fn name(&self) -> &str { "not here yet" }
+    fn embeds(&self) -> bool { false }
 }
 
 // =============================================================================
@@ -85,8 +102,7 @@ impl BuiltinBackend {
         // Said once, the first time the model arrives; every later load is quiet, so a
         // keep prints only what it kept.
         let first_time = !model_path.exists();
-        ensure_verified(&model_path, pinned_model(), "model", HF_BASE_URL)?;
-        ensure_verified(&tokenizer_path, PINNED_TOKENIZER, "tokenizer", HF_BASE_URL)?;
+        have_model_files(&models_dir, HF_BASE_URL, crate::engine::starts)?;
 
         // The engine is started here only once a throwaway copy of this program has
         // started it and lived (see `engine`): on a processor it doesn't expect it can
@@ -121,7 +137,7 @@ impl BuiltinBackend {
     }
 
     fn infer(&self, text: &str) -> Result<Vec<f32>, String> {
-        let encoding = self.tokenizer.encode(text.trim(), true)
+        let encoding = self.tokenizer.encode(for_the_model(text), true)
             .map_err(|e| format!("Tokenization failed: {}", e))?;
 
         let input_ids: Vec<i64> = encoding.get_ids().iter().map(|&id| id as i64).collect();
@@ -177,16 +193,57 @@ impl BuiltinBackend {
     }
 }
 
-/// Load the model and run it once. This is the whole of the engine check, run in
-/// the throwaway copy: if the engine can't work on this computer, it is this call
-/// that never returns.
-pub(crate) fn run_model_once() -> Result<(), String> {
+/// What of a text the model reads. It reads the first 512 tokens, a few kilobytes of
+/// ordinary text, so the tokenizer is given the first 64 KB at most: handed a whole
+/// file of hundreds of megabytes, it would use many times that in memory before
+/// cutting it to 512 tokens.
+fn for_the_model(text: &str) -> &str {
+    const ENOUGH: usize = 64 * 1024;
+    let text = text.trim();
+    if text.len() <= ENOUGH {
+        return text;
+    }
+    let mut end = ENOUGH;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Have the model and its tokenizer in `models_dir`, each exactly the snapshot.
+/// Where they aren't here yet, `engine_starts` is asked first whether the engine
+/// starts on this computer at all: on a processor that can't run it, the engine stops
+/// while its library loads, before any model is read, so a computer that can't use
+/// the model finds that out without downloading it.
+fn have_model_files(
+    models_dir: &Path, base_url: &str, engine_starts: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let model_path = models_dir.join("model.onnx");
+    let tokenizer_path = models_dir.join("tokenizer.json");
+    if !(model_path.is_file() && tokenizer_path.is_file()) {
+        engine_starts(models_dir)?;
+    }
+    ensure_verified(&model_path, pinned_model(), "model", base_url)?;
+    ensure_verified(&tokenizer_path, PINNED_TOKENIZER, "tokenizer", base_url)?;
+    Ok(())
+}
+
+/// Start the engine, then load the model and run it once. This is the whole of the
+/// engine check, run in the throwaway copy: if the engine can't work on this computer,
+/// it is this call that never returns. Without the model here yet, only the engine is
+/// started, and the answer is `false`: the model is fetched once that has lived.
+pub(crate) fn run_model_once() -> Result<bool, String> {
+    load_engine_library()?;
+    drop(ort::session::Session::builder().map_err(|e| format!("Failed to start the search engine: {}", e))?);
+    if !model_is_here() {
+        return Ok(false);
+    }
     let backend = BuiltinBackend::new()?;
     let meaning = backend.infer("Is the search engine working on this computer?")?;
     if meaning.len() != EMBEDDING_DIM {
         return Err(format!("the search model answered with {} numbers where {} were expected", meaning.len(), EMBEDDING_DIM));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// On Linux the engine is a library file shipped beside Geniuz, opened here the first
@@ -314,11 +371,12 @@ pub(crate) fn is_pinned(path: &Path, pinned: Pinned) -> Result<bool, String> {
     let note = checked_note(path);
     let expected = format!("{} {}", pinned.sha256, now);
     let trust_note = path.parent().map(only_we_can_write).unwrap_or(false);
-    if trust_note && std::fs::read_to_string(&note).map(|s| s.trim() == expected).unwrap_or(false) {
+    // A note never vouches for a file of the wrong size, whatever it says.
+    let right_size = std::fs::metadata(path).map(|m| m.len() == pinned.bytes).unwrap_or(false);
+    if trust_note && right_size && std::fs::read_to_string(&note).map(|s| s.trim() == expected).unwrap_or(false) {
         return Ok(true);
     }
-    let matches = std::fs::metadata(path).map(|m| m.len() == pinned.bytes).unwrap_or(false)
-        && sha256_file(path)? == pinned.sha256;
+    let matches = right_size && sha256_file(path)? == pinned.sha256;
     if matches {
         if trust_note {
             write_checked_note(&note, &format!("{}\n", expected));
@@ -333,6 +391,11 @@ pub(crate) fn is_pinned(path: &Path, pinned: Pinned) -> Result<bool, String> {
 /// A file that doesn't match is never loaded. It is set aside, not deleted, and the
 /// pinned one is fetched in its place.
 pub(crate) fn ensure_verified(path: &Path, pinned: Pinned, what: &str, base_url: &str) -> Result<(), String> {
+    if path.exists() && is_pinned(path, pinned)? {
+        return Ok(());
+    }
+    // Another program may be fetching it this moment: wait for it, then look again.
+    let one_at_a_time = path.parent().and_then(|dir| one_download_at_a_time(dir, what));
     if path.exists() {
         if is_pinned(path, pinned)? {
             return Ok(());
@@ -349,39 +412,101 @@ pub(crate) fn ensure_verified(path: &Path, pinned: Pinned, what: &str, base_url:
     }
     let url = format!("{}/{}", base_url, pinned.remote);
     eprintln!("[geniuz] Downloading the search {} from {}...", what, url);
-    download_verified(&url, path, pinned)?;
+    // While this program alone may download here, the file being fetched has one name;
+    // otherwise each download has its own, so none can move or remove another's.
+    let tmp_path = if one_at_a_time.is_some() {
+        path.with_extension("tmp")
+    } else {
+        static DOWNLOADS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = DOWNLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        path.with_extension(format!("{}-{}.tmp", std::process::id(), n))
+    };
+    // Where nobody else can write, what a try that was cut short got is kept, and the
+    // next try asks only for the rest: on a slow line no one try may fetch it all.
+    let carry_on = one_at_a_time.is_some() && path.parent().map(only_we_can_write).unwrap_or(false);
+    download_verified(&url, path, pinned, &tmp_path, carry_on)?;
     eprintln!("[geniuz] Saved and checked: {}", path.display());
     Ok(())
 }
 
-/// Fetch `url` to `dest`, and put it in place only if it is exactly the pinned file.
-/// Whatever goes wrong, no partial download is left behind.
-fn download_verified(url: &str, dest: &Path, pinned: Pinned) -> Result<(), String> {
-    let result = download_verified_inner(url, dest, pinned);
-    if result.is_err() {
-        let _ = std::fs::remove_file(dest.with_extension("tmp"));
+/// One download at a time into `dir`, among all of Geniuz's programs: held until what
+/// this returns is dropped, or the program ends however it ends. `None` where the system
+/// can't lock a file there.
+fn one_download_at_a_time(dir: &Path, what: &str) -> Option<std::fs::File> {
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(libc::O_NOFOLLOW);
+    }
+    let lock = open.open(dir.join("download.lock")).ok()?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            eprintln!("[geniuz] Another Geniuz program is downloading the search {}; waiting for it to finish...", what);
+            lock.lock().ok()?;
+        }
+        Err(_) => return None,
+    }
+    Some(lock)
+}
+
+/// Fetch `url` to `dest` by way of `tmp_path`, and put it in place only if it is exactly
+/// the pinned file. Whatever goes wrong, nothing partial is left behind, except, with
+/// `carry_on`, the part of the file that arrived before the line failed.
+fn download_verified(url: &str, dest: &Path, pinned: Pinned, tmp_path: &Path, carry_on: bool) -> Result<(), String> {
+    let result = download_verified_inner(url, dest, pinned, tmp_path, carry_on);
+    if result.is_err() && !carry_on {
+        let _ = std::fs::remove_file(tmp_path);
     }
     result
 }
 
-fn download_verified_inner(url: &str, dest: &Path, pinned: Pinned) -> Result<(), String> {
+fn download_verified_inner(url: &str, dest: &Path, pinned: Pinned, tmp_path: &Path, carry_on: bool) -> Result<(), String> {
     use sha2::{Digest, Sha256};
     use std::io::{Read, Write};
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(300)))
         .build()
         .new_agent();
-    let mut response = agent.get(url).call()
-        .map_err(|e| format!("Download failed: {}", e))?;
-    let tmp_path = dest.with_extension("tmp");
-    // Made fresh, never through a link someone left in its place.
-    let _ = std::fs::remove_file(&tmp_path);
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp_path)
-        .map_err(|e| format!("Failed to create temp file: {}", e))?;
-    let mut reader = response.body_mut().as_reader();
+    let have = if carry_on { std::fs::metadata(tmp_path).map(|m| m.len()).unwrap_or(0) } else { 0 };
+    let have = if have < pinned.bytes { have } else { 0 };
+    let mut request = agent.get(url);
+    if have > 0 {
+        request = request.header("Range", format!("bytes={}-", have));
+    }
+    let mut response = request.call().map_err(|e| {
+        // A server that won't give the rest gets asked for the whole file next time.
+        if have > 0 && matches!(e, ureq::Error::StatusCode(_)) {
+            let _ = std::fs::remove_file(tmp_path);
+        }
+        format!("Download failed: {}", e)
+    })?;
+    let rest = response.status() == 206
+        && response.headers().get("content-range").and_then(|v| v.to_str().ok())
+            .is_some_and(|r| r.starts_with(&format!("bytes {}-", have)));
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];
     let mut total: u64 = 0;
+    let mut file = if have > 0 && rest {
+        // What arrived before counts towards the checksum, read back from the file.
+        let mut file = std::fs::OpenOptions::new().read(true).append(true).open(tmp_path)
+            .map_err(|e| format!("Failed to open temp file: {}", e))?;
+        loop {
+            let n = file.read(&mut buf).map_err(|e| format!("Failed to read temp file: {}", e))?;
+            if n == 0 { break; }
+            total += n as u64;
+            hasher.update(&buf[..n]);
+        }
+        file
+    } else {
+        // Made fresh, never through a link someone left in its place.
+        let _ = std::fs::remove_file(tmp_path);
+        std::fs::OpenOptions::new().write(true).create_new(true).open(tmp_path)
+            .map_err(|e| format!("Failed to create temp file: {}", e))?
+    };
+    let mut reader = response.body_mut().as_reader();
     loop {
         let n = reader.read(&mut buf).map_err(|e| format!("Download failed partway: {}", e))?;
         if n == 0 { break; }
@@ -430,6 +555,8 @@ struct OllamaResp { embeddings: Vec<Vec<f32>> }
 
 impl OllamaBackend {
     pub fn new() -> Self {
+        #[cfg(test)]
+        crate::tests::own_search_setup();
         Self {
             url: std::env::var("GENIUZ_EMBED_URL")
                 .unwrap_or_else(|_| "http://localhost:11434/api/embed".to_string()),
@@ -452,6 +579,8 @@ impl EmbeddingBackend for OllamaBackend {
         // Geniuz's index holds 384 numbers a memory. A model of another size (Ollama's
         // default here answers with 768) was stored anyway until 5.2.0, and every search
         // then skipped it as corrupted while the keep reported it searchable by meaning.
+        // Kept through the helper, it was worse: the client took the first 384 numbers,
+        // which search ranks as if they meant something (the client now refuses them).
         if embedding.len() != EMBEDDING_DIM {
             return Err(format!(
                 "Ollama's model {} answers with {} numbers a text, and Geniuz's index holds {}. Search by meaning needs a {}-number model (GENIUZ_EMBED_MODEL)",
@@ -487,25 +616,48 @@ pub fn create_backend() -> Result<Box<dyn EmbeddingBackend>, String> {
             if !known {
                 eprintln!("[geniuz] The built-in search model couldn't load ({}); trying Ollama.", e);
             }
-            let backend = OllamaBackend::new();
-            // Verify ollama is reachable before claiming ready
-            let agent = ureq::Agent::config_builder()
-                .timeout_global(Some(std::time::Duration::from_secs(2)))
-                .build()
-                .new_agent();
-            // Reachability probe targets /api/tags regardless of which embed
-            // endpoint the user configured — handles both /api/embed (current)
-            // and /api/embeddings (legacy) URL shapes.
-            let tags_url = backend.url
-                .replace("/api/embed", "/api/tags")
-                .replace("/api/tagsdings", "/api/tags"); // fix over-replace on legacy URL
-            match agent.get(&tags_url).call() {
-                Ok(_) => Ok(Box::new(backend)),
-                // Only the host is named: the configured address may carry a password
-                // or token, and this message can end up in logs.
-                Err(_) => Err(format!("Search by meaning is unavailable: Ollama didn't answer at {}", host_of(&tags_url))),
-            }
+            ollama_if_it_answers()
         }
+    }
+}
+
+/// Fetch the search model's files, each exactly the snapshot, and check that the engine
+/// runs them, without loading the model here: for a program that runs the download beside
+/// its work rather than inside it (see [`NotHereYet`]). Afterwards [`model_is_here`], and
+/// loading the model takes a second or two.
+pub fn fetch_model() -> Result<(), String> {
+    let models_dir = models_dir();
+    std::fs::create_dir_all(&models_dir)
+        .map_err(|e| format!("Failed to create models directory: {}", e))?;
+    have_model_files(&models_dir, HF_BASE_URL, crate::engine::starts)?;
+    crate::engine::ready(&models_dir)
+}
+
+/// The same choice as [`create_backend`], for work done in the background: it never
+/// begins a download. Without the built-in model's files on this computer, only the
+/// embedding service is tried.
+pub fn create_backend_without_download() -> Result<Box<dyn EmbeddingBackend>, String> {
+    if model_is_here() { create_backend() } else { ollama_if_it_answers() }
+}
+
+fn ollama_if_it_answers() -> Result<Box<dyn EmbeddingBackend>, String> {
+    let backend = OllamaBackend::new();
+    // Verify ollama is reachable before claiming ready
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(2)))
+        .build()
+        .new_agent();
+    // Reachability probe targets /api/tags regardless of which embed
+    // endpoint the user configured — handles both /api/embed (current)
+    // and /api/embeddings (legacy) URL shapes.
+    let tags_url = backend.url
+        .replace("/api/embed", "/api/tags")
+        .replace("/api/tagsdings", "/api/tags"); // fix over-replace on legacy URL
+    match agent.get(&tags_url).call() {
+        Ok(_) => Ok(Box::new(backend)),
+        // Only the host is named: the configured address may carry a password
+        // or token, and this message can end up in logs.
+        Err(_) => Err(format!("Search by meaning is unavailable: Ollama didn't answer at {}", host_of(&tags_url))),
     }
 }
 
@@ -562,6 +714,18 @@ mod host_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A note written for a file cut short (by a download that was put in place before
+    /// it finished, as two at once could) vouches for nothing: the size is wrong.
+    #[test]
+    fn a_note_does_not_vouch_for_a_file_of_the_wrong_size() {
+        let dir = scratch("short");
+        let file = dir.join("hello.txt");
+        std::fs::write(&file, "hel").unwrap();
+        std::fs::write(dir.join("hello.txt.verified"), format!("{} {}\n", HELLO.sha256, super::stamp(&file).unwrap())).unwrap();
+        assert!(!super::is_pinned(&file, HELLO).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_wrong_file_is_set_aside_and_never_left_in_place() {
         let dir = scratch("aside");
@@ -575,6 +739,175 @@ mod host_tests {
             .filter(|e| e.file_name().to_string_lossy().contains("unverified-")).collect();
         assert_eq!(kept.len(), 1, "it is kept, not deleted");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stand-in for the server the model comes from, on this computer. Each request is
+    /// answered with the first half of HELLO; the rest follows when the test sends on the
+    /// channel that request's turn arrives with. A request for the part from byte 3 on
+    /// is answered with just that part. Every request's head is kept.
+    fn serve_in_halves() -> (String, std::sync::mpsc::Receiver<std::sync::mpsc::Sender<()>>, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (turns_tx, turns) = std::sync::mpsc::channel();
+        let kept = asked.clone();
+        std::thread::spawn(move || for stream in listener.incoming() {
+            let Ok(mut s) = stream else { return };
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && s.read(&mut byte).map(|n| n == 1).unwrap_or(false) {
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            kept.lock().unwrap().push(head.clone());
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            let _ = turns_tx.send(go);
+            std::thread::spawn(move || {
+                if head.contains("range: bytes=3-") {
+                    let _ = s.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 3-5/6\r\nConnection: close\r\n\r\n");
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nhel");
+                }
+                let _ = s.flush();
+                if wait.recv().is_ok() {
+                    let _ = s.write_all(b"lo\n");
+                }
+            });
+        });
+        (base, turns, asked)
+    }
+
+    /// Two programs fetching the model at the same moment (two chat apps starting on a
+    /// fresh install, say) once shared one partial file: the first to finish put the
+    /// other's half-written file in place, with a note vouching for it.
+    #[test]
+    fn two_downloads_at_once_never_put_a_partial_file_in_place() {
+        use std::time::Duration;
+        let dir = scratch("together");
+        let file = dir.join("hello.txt");
+        let (base, turns, _) = serve_in_halves();
+        let (f, b) = (file.clone(), base.clone());
+        let first = std::thread::spawn(move || super::ensure_verified(&f, HELLO, "model", &b));
+        let first_turn = turns.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(200)); // its first half is written
+        let (f, b) = (file.clone(), base.clone());
+        let second = std::thread::spawn(move || super::ensure_verified(&f, HELLO, "model", &b));
+        let second_turn = turns.recv_timeout(Duration::from_millis(500)).ok();
+        std::thread::sleep(Duration::from_millis(200)); // a second download, if one began, has its file
+        first_turn.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), Ok(()));
+        assert_eq!(std::fs::read(&file).unwrap(), b"hello\n", "what was put in place is the whole file");
+        let second_fetched = second_turn.is_some();
+        if let Some(turn) = second_turn {
+            let _ = turn.send(());
+        }
+        assert_eq!(second.join().unwrap(), Ok(()), "the second has the file too");
+        assert!(!second_fetched, "it waited for the first and fetched nothing");
+        assert!(super::is_pinned(&file, HELLO).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On a line too slow to fetch the model within one try, each try once threw away
+    /// what it had and the next began again from nothing, so the model never arrived.
+    #[test]
+    fn a_download_cut_short_is_carried_on_from_where_it_stopped() {
+        let dir = scratch("resume");
+        let file = dir.join("hello.txt");
+        let (base, turns, asked) = serve_in_halves();
+        let (f, b) = (file.clone(), base.clone());
+        let first = std::thread::spawn(move || super::ensure_verified(&f, HELLO, "model", &b));
+        drop(turns.recv().unwrap()); // the line drops after the first half
+        let err = first.join().unwrap().unwrap_err();
+        assert!(err.contains("Download failed partway"), "{}", err);
+        assert!(!file.exists(), "nothing unfinished is put in place");
+        let (f, b) = (file.clone(), base.clone());
+        let second = std::thread::spawn(move || super::ensure_verified(&f, HELLO, "model", &b));
+        turns.recv().unwrap().send(()).unwrap();
+        assert_eq!(second.join().unwrap(), Ok(()));
+        assert_eq!(std::fs::read(&file).unwrap(), b"hello\n");
+        let asked = asked.lock().unwrap();
+        assert!(asked[1].contains("range: bytes=3-"), "the second try asked only for the rest: {}", asked[1]);
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert!(!names.iter().any(|n| n.ends_with(".tmp")), "nothing partial is left: {:?}", names);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_model_is_not_fetched_where_the_engine_cannot_start() {
+        let dir = scratch("nofetch");
+        // Nothing listens on port 9: had a fetch been tried, it would say "Download failed".
+        let err = super::have_model_files(&dir, "http://127.0.0.1:9", |asked| {
+            assert_eq!(asked, dir.as_path());
+            Err("The built-in search model can't run on this computer".to_string())
+        }).unwrap_err();
+        assert_eq!(err, "The built-in search model can't run on this computer", "the engine is asked before any fetch");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing was fetched or started");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn where_the_engine_starts_the_model_is_fetched() {
+        let dir = scratch("fetch");
+        let mut asked = 0;
+        let err = super::have_model_files(&dir, "http://127.0.0.1:9", |_| { asked += 1; Ok(()) }).unwrap_err();
+        assert_eq!(asked, 1);
+        assert!(err.contains("Download failed"), "{}", err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The helper answers a search as it answers a keep; without it the model is loaded
+    /// here, as before.
+    #[test]
+    fn a_search_asks_the_helper_and_loads_the_model_only_when_it_does_not_answer() {
+        use super::EmbeddingBackend;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LOADS: AtomicUsize = AtomicUsize::new(0);
+        struct Here;
+        impl EmbeddingBackend for Here {
+            fn embed(&self, _: &str) -> Result<Vec<f32>, String> { Ok(vec![2.0; 384]) }
+            fn name(&self) -> &str { "here" }
+        }
+        fn load() -> Result<Box<dyn EmbeddingBackend>, String> {
+            LOADS.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(Here))
+        }
+        fn helper(text: &str) -> Option<Vec<f32>> { (text != "after the helper left").then(|| vec![1.0; 384]) }
+        fn no_helper(_: &str) -> Option<Vec<f32>> { None }
+        fn no_model() -> Result<Box<dyn EmbeddingBackend>, String> { Err("Search by meaning is unavailable".to_string()) }
+
+        let be = super::search_backend_with("pricing", helper, load).unwrap();
+        assert_eq!(be.embed("pricing").unwrap()[0], 1.0, "the query is the helper's");
+        assert_eq!(be.embed("a gist to fill in").unwrap()[0], 1.0, "and so are the gists");
+        assert_eq!(LOADS.load(Ordering::SeqCst), 0, "no model is loaded here while the helper answers");
+        assert!(be.embed("after the helper left").is_err(), "a helper gone mid-search is not mixed with a model loaded here");
+
+        let be = super::search_backend_with("pricing", no_helper, load).unwrap();
+        assert_eq!(be.embed("pricing").unwrap()[0], 2.0, "without the helper, the model loaded here");
+        assert_eq!(LOADS.load(Ordering::SeqCst), 1);
+        assert_eq!(super::search_backend_with("pricing", no_helper, no_model).err().as_deref(), Some("Search by meaning is unavailable"));
+    }
+
+    /// The model reads 512 tokens of a memory. The tokenizer, handed a whole text,
+    /// works through all of it before cutting it to 512, using many times its size in
+    /// memory: a keep of a file of hundreds of megabytes could run out of memory first.
+    #[test]
+    fn the_tokenizer_is_given_only_the_part_of_a_long_text_the_model_reads() {
+        use std::str::FromStr;
+        let mut tokenizer = tokenizers::Tokenizer::from_str(r#"{
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null, "pre_tokenizer": {"type": "WhitespaceSplit"},
+            "post_processor": null, "decoder": null,
+            "model": {"type": "WordLevel", "vocab": {"[UNK]": 0, "a": 1, "b": 2, "é": 3}, "unk_token": "[UNK]"}
+        }"#).unwrap();
+        tokenizer.with_truncation(Some(tokenizers::TruncationParams { max_length: 512, ..Default::default() })).unwrap();
+        let long = format!("  x{}", "é a b ".repeat(10_000) + &"é ".repeat(400_000)); // 1.3 MB; 64 KB falls inside an é
+        let read = super::for_the_model(&long);
+        assert!(read.len() <= 64 * 1024, "the tokenizer was handed {} bytes", read.len());
+        assert!(long.trim().starts_with(read));
+        let ids = |t: &str| tokenizer.encode(t, true).unwrap().get_ids().to_vec();
+        assert_eq!(ids(read), ids(long.trim()), "the model reads the same tokens");
+        assert_eq!(super::for_the_model("  short text \n"), "short text");
     }
 
     #[test]
@@ -644,6 +977,41 @@ pub fn embed_content(text: &str) -> Result<Vec<f32>, String> {
     backend.embed(text)
 }
 
+/// What embeds a search's query and the gists it fills in: the helper, where it is in
+/// use and answers the query (see `embed_content`), and otherwise the model loaded
+/// here, exactly as `create_backend` does.
+pub fn search_backend(query: &str) -> Result<Box<dyn EmbeddingBackend>, String> {
+    search_backend_with(query, crate::embed_client::embed_via_socket, create_backend)
+}
+
+fn search_backend_with(
+    query: &str, ask: fn(&str) -> Option<Vec<f32>>, load: fn() -> Result<Box<dyn EmbeddingBackend>, String>,
+) -> Result<Box<dyn EmbeddingBackend>, String> {
+    match ask(query) {
+        Some(meaning) => Ok(Box::new(Helper { ask, query: query.to_string(), meaning })),
+        None => load(),
+    }
+}
+
+/// The helper, once it has answered a search's query. If it stops answering, the gists
+/// it would have filled in wait for a later search: they are not mixed with vectors from
+/// a model loaded here, which may not be the one the helper runs.
+struct Helper {
+    ask: fn(&str) -> Option<Vec<f32>>,
+    query: String,
+    meaning: Vec<f32>,
+}
+
+impl EmbeddingBackend for Helper {
+    fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
+        if text == self.query {
+            return Ok(self.meaning.clone());
+        }
+        (self.ask)(text).ok_or_else(|| "The search helper stopped answering".to_string())
+    }
+    fn name(&self) -> &str { "helper" }
+}
+
 /// Whether the search model's files are already on this computer. Background work
 /// asks this first, so that it never starts a download: two downloads at once
 /// (a search beginning while a backfill does) would share one partial file.
@@ -659,14 +1027,18 @@ pub fn gist_text(gist: &str) -> String {
 }
 
 /// Embed a memory's body and its gist with one model load: the helper if it is
-/// running, else the model loaded here once for both.
-pub fn embed_pair(body: &str, gist: &str) -> (Option<Vec<f32>>, Option<Vec<f32>>) {
+/// running, else the model loaded here once for both. The third is what a model that
+/// loaded said when it refused the body; None when it embedded or none loaded.
+pub fn embed_pair(body: &str, gist: &str) -> (Option<Vec<f32>>, Option<Vec<f32>>, Option<String>) {
     if let Some(b) = crate::embed_client::embed_via_socket(body) {
-        return (Some(b), crate::embed_client::embed_via_socket(gist));
+        return (Some(b), crate::embed_client::embed_via_socket(gist), None);
     }
     match create_backend() {
-        Ok(be) => (be.embed(body).ok(), be.embed(gist).ok()),
-        Err(_) => (None, None),
+        Ok(be) => match be.embed(body) {
+            Ok(v) => (Some(v), be.embed(gist).ok(), None),
+            Err(e) => (None, None, Some(e)),
+        },
+        Err(_) => (None, None, None),
     }
 }
 

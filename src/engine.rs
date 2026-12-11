@@ -7,7 +7,8 @@
 //! (found 4 Dec 2026). Geniuz must not be taken down by that. So the engine is never
 //! started in this process until a throwaway copy of the program has started it,
 //! run the model once, and lived. What that check found is written down beside the
-//! model, and asked again only when the program or the engine's library changes.
+//! model (in the data directory, where the models folder can't be written to), and
+//! asked again only when the program or the engine's library changes.
 //!
 //! Where the engine can't run, keeping, recent and word search work as before, and
 //! `create_backend` says once why the built-in model is unavailable.
@@ -24,6 +25,10 @@ const ASKED: &str = "GENIUZ_ENGINE_CHECK";
 /// What the copy prints when the model ran. A program that doesn't know about the
 /// check would exit without it, and must not be taken for a pass.
 const RAN: &str = "geniuz-engine-ran";
+/// What the copy prints when its engine started and there was no model yet to run:
+/// asked before the model is fetched, so a computer that can't run the engine doesn't
+/// download it first.
+const STARTED: &str = "geniuz-engine-started";
 /// What the copy prints before an ordinary error, one Geniuz reported itself.
 const SAID: &str = "geniuz-engine-said: ";
 /// Long enough for a slow card to read the model; a healthy check takes under a second.
@@ -50,6 +55,8 @@ pub enum Found {
 enum Noted {
     Found(Found),
     NotNow { at: u64, why: String },
+    /// The engine started, before there was a model to run: the model may be fetched.
+    Starts,
 }
 
 /// What a finished copy means.
@@ -57,6 +64,8 @@ enum Noted {
 pub(crate) enum Verdict {
     /// The model ran.
     Works,
+    /// The engine started; there was no model yet to run.
+    Starts,
     /// The engine can't run on this computer: remembered until the program, the engine
     /// or the processor changes.
     Fails(String),
@@ -82,6 +91,8 @@ fn still_waiting(at: u64) -> bool {
 pub(crate) enum Ended {
     /// It exited 0. `ran` is whether it printed the mark.
     Clean { ran: bool },
+    /// It exited 0 having started the engine, with no model yet to run.
+    Started,
     /// It reported an error of its own and exited.
     Said(String),
     /// It exited with another code, printing this last.
@@ -117,8 +128,8 @@ pub fn answer_check_if_asked() {
         std::process::exit(4);
     });
     match crate::embedding::run_model_once() {
-        Ok(()) => {
-            println!("{}", RAN);
+        Ok(ran) => {
+            println!("{}", if ran { RAN } else { STARTED });
             std::process::exit(0);
         }
         Err(e) => {
@@ -131,6 +142,17 @@ pub fn answer_check_if_asked() {
 /// Whether the engine may be started in this process. `Err` carries what to tell
 /// the person. The first failing check also explains itself on stderr, once.
 pub fn ready(models_dir: &Path) -> Result<(), String> {
+    check(models_dir, false)
+}
+
+/// Whether the model may be fetched: asked before it is downloaded, with the same
+/// check run before there is a model to run. Only an engine that has started here
+/// lets the download go ahead; a check that learns nothing lets it go ahead as before.
+pub fn starts(models_dir: &Path) -> Result<(), String> {
+    check(models_dir, true)
+}
+
+fn check(models_dir: &Path, before_model: bool) -> Result<(), String> {
     // The copy is the one finding out. Under `cargo test` this program is the test
     // runner, which has no check to answer and would run every test again as the copy.
     if cfg!(test) || std::env::var(ASKED).ok().as_deref() == Some("1") {
@@ -139,45 +161,79 @@ pub fn ready(models_dir: &Path) -> Result<(), String> {
     // One check at a time: a second caller in this process waits here, then reads the
     // note the first one wrote. (A poisoned lock only means a caller panicked; go on.)
     let _one_at_a_time = CHECKING.lock().unwrap_or_else(|e| e.into_inner());
-    let who = fingerprint();
-    let note = note_path(models_dir);
-    match read_note(&note, &who) {
+    check_here(models_dir, &crate::data_dir(), &fingerprint(), before_model, |dir| {
+        let exe = std::env::current_exe().map_err(|e| format!("Couldn't find this program to check the search engine: {}", e))?;
+        Ok(run_copy(&exe, dir, PATIENCE))
+    })
+}
+
+/// The check itself, for this program (`who`). `run` starts the copy, its output kept in
+/// the directory it is given. `own` is this user's own data directory: where the copy's
+/// output and the note go when they can't be put beside the model, as in a models
+/// folder someone else set up. A note written nowhere would have every keep check again.
+fn check_here(
+    models_dir: &Path, own: &Path, who: &str, before_model: bool,
+    run: impl Fn(&Path) -> Result<Ended, String>,
+) -> Result<(), String> {
+    let elsewhere = own != models_dir;
+    let note = |noted: &Noted| {
+        if !write_note(&note_path(models_dir), who, noted) && elsewhere {
+            write_note(&note_path(own), who, noted);
+        }
+    };
+    match read_notes(models_dir, own, who) {
         Some(Noted::Found(Found::Works)) => return Ok(()),
+        Some(Noted::Starts) if before_model => return Ok(()),
         Some(Noted::Found(Found::Fails(why))) => return Err(why),
         Some(Noted::NotNow { at, why }) if still_waiting(at) => return Err(why),
         _ => {}
     }
-    let exe = std::env::current_exe().map_err(|e| format!("Couldn't find this program to check the search engine: {}", e))?;
-    match judge(run_copy(&exe, models_dir, PATIENCE)) {
+    let mut ended = run(models_dir)?;
+    if matches!(ended, Ended::NotStarted(_)) && elsewhere {
+        ended = run(own)?;
+    }
+    let not_started = match &ended {
+        Ended::NotStarted(e) => format!("The built-in search model couldn't be checked: {}. It will be tried again next time.", e.trim_end_matches('.')),
+        _ => NOT_CHECKED.to_string(),
+    };
+    match judge(ended) {
         Verdict::Works => {
-            write_note(&note, &who, &Noted::Found(Found::Works));
+            note(&Noted::Found(Found::Works));
             Ok(())
         }
+        Verdict::Starts => {
+            note(&Noted::Starts);
+            if before_model { Ok(()) } else { Err(NOT_CHECKED.to_string()) }
+        }
         Verdict::Fails(why) => {
-            write_note(&note, &who, &Noted::Found(Found::Fails(why.clone())));
+            note(&Noted::Found(Found::Fails(why.clone())));
             eprintln!("[geniuz] {}", why);
             eprintln!("[geniuz] Keeping, recent memories and word search work as before. Geniuz will check again when it, its engine or this computer's processor changes.");
             Err(why)
         }
         // Not a verdict on this computer, but not something to repeat on every keep.
         Verdict::NotNow(why) => {
-            write_note(&note, &who, &Noted::NotNow { at: now(), why: why.clone() });
+            note(&Noted::NotNow { at: now(), why: why.clone() });
             eprintln!("[geniuz] {}", why);
             eprintln!("[geniuz] Keeping, recent memories and word search work as before.");
             Err(why)
         }
-        // Nothing learned and nothing written: the next use asks again.
-        Verdict::Nothing => Err("The built-in search model couldn't be checked just now; it will be tried again next time.".to_string()),
+        // Nothing learned and nothing written: the next use asks again. Before the
+        // model is fetched that is no reason to hold the download back.
+        Verdict::Nothing if before_model => Ok(()),
+        Verdict::Nothing => Err(not_started),
     }
 }
 
+const NOT_CHECKED: &str = "The built-in search model couldn't be checked just now; it will be tried again next time.";
+
 /// What a check found, in a line for `geniuz status`. `None` before any check.
 pub fn status_line(models_dir: &Path) -> Option<String> {
-    match read_note(&note_path(models_dir), &fingerprint())? {
+    match read_notes(models_dir, &crate::data_dir(), &fingerprint())? {
         Noted::Found(Found::Works) => None,
         Noted::Found(Found::Fails(why)) => Some(why),
         Noted::NotNow { at, why } if still_waiting(at) => Some(why),
-        Noted::NotNow { .. } => None,
+        Noted::NotNow { .. } | Noted::Starts => None,
     }
 }
 
@@ -206,6 +262,7 @@ pub(crate) fn judge(ended: Ended) -> Verdict {
         Ended::Clean { ran: true } => Verdict::Works,
         // A program without the check started instead (an older helper, say): no verdict.
         Ended::Clean { ran: false } => Verdict::Nothing,
+        Ended::Started => Verdict::Starts,
         Ended::Said(e) => Verdict::NotNow(format!("{}: {}. Geniuz will try again in a day.", NOT_NOW, e.trim_end_matches('.'))),
         // 9 and 15 are the system or a person ending it, not the processor refusing it.
         Ended::Stopped(signal @ (9 | 15), _) => Verdict::NotNow(format!(
@@ -261,7 +318,7 @@ pub(crate) fn run_as_copy(mut command: Command, models_dir: &Path, patience: Dur
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let open = |p: &Path| std::fs::File::create(p).map_err(|e| format!("{}: {}", p.display(), e));
+    let open = |p: &Path| fresh_file(p).map_err(|e| format!("{}: {}", p.display(), e));
     let (out, err) = match (open(&out_path), open(&err_path)) {
         (Ok(o), Ok(e)) => (o, e),
         (Err(e), _) | (_, Err(e)) => return Ended::NotStarted(e),
@@ -303,7 +360,11 @@ pub(crate) fn run_as_copy(mut command: Command, models_dir: &Path, patience: Dur
         return Ended::Said(said.trim().to_string());
     }
     if status.success() {
-        return Ended::Clean { ran: printed.lines().any(|l| l.trim() == RAN) };
+        let ran = printed.lines().any(|l| l.trim() == RAN);
+        if !ran && printed.lines().any(|l| l.trim() == STARTED) {
+            return Ended::Started;
+        }
+        return Ended::Clean { ran };
     }
     let last = last_line(&complained);
     #[cfg(unix)]
@@ -502,6 +563,16 @@ pub(crate) mod linux {
     }
 }
 
+/// What this program's note says: beside the model, or, where none there settles it, in
+/// this user's own data directory (see `check_here`).
+fn read_notes(models_dir: &Path, own: &Path, who: &str) -> Option<Noted> {
+    let beside = read_note(&note_path(models_dir), who);
+    match beside {
+        None | Some(Noted::Starts) if own != models_dir => read_note(&note_path(own), who).or(beside),
+        _ => beside,
+    }
+}
+
 fn read_note(note: &Path, who: &str) -> Option<Noted> {
     let text = std::fs::read_to_string(note).ok()?;
     let mut lines = text.lines();
@@ -511,6 +582,8 @@ fn read_note(note: &Path, who: &str) -> Option<Noted> {
     let verdict = lines.next()?;
     if verdict == "works" {
         Some(Noted::Found(Found::Works))
+    } else if verdict == "starts" {
+        Some(Noted::Starts)
     } else if let Some(why) = verdict.strip_prefix("fails: ") {
         Some(Noted::Found(Found::Fails(why.to_string())))
     } else {
@@ -519,18 +592,27 @@ fn read_note(note: &Path, who: &str) -> Option<Noted> {
     }
 }
 
-/// Written whole or not at all, so a reader never sees half a note.
-fn write_note(note: &Path, who: &str, noted: &Noted) {
+/// A new, empty file at `path`, made fresh, never through a link someone left in its
+/// place: the models folder may be one others can write in.
+fn fresh_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let _ = std::fs::remove_file(path);
+    std::fs::OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+/// Written whole or not at all, so a reader never sees half a note. `false` if it
+/// couldn't be written.
+fn write_note(note: &Path, who: &str, noted: &Noted) -> bool {
     let verdict = match noted {
         Noted::Found(Found::Works) => "works".to_string(),
+        Noted::Starts => "starts".to_string(),
         Noted::Found(Found::Fails(why)) => format!("fails: {}", why.replace('\n', " ")),
         Noted::NotNow { at, why } => format!("not now at {}: {}", at, why.replace('\n', " ")),
     };
     let tmp = note.with_extension(format!("checked.{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, format!("{}\n{}\n", who, verdict)).is_ok() {
-        let _ = std::fs::rename(&tmp, note);
-    }
+    let written = fresh_file(&tmp).and_then(|mut f| std::io::Write::write_all(&mut f, format!("{}\n{}\n", who, verdict).as_bytes())).is_ok()
+        && std::fs::rename(&tmp, note).is_ok();
     let _ = std::fs::remove_file(&tmp);
+    written
 }
 
 #[cfg(test)]
@@ -580,6 +662,31 @@ mod tests {
         assert_eq!(other.join().unwrap(), Ended::Clean { ran: true });
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// In a models folder someone else can write in, a link left under the name the
+    /// check writes to would have the check write over whatever it points at (a
+    /// folder's memory.db, say). The names are easy to guess: the process ID and a count.
+    #[cfg(unix)]
+    #[test]
+    fn the_check_never_writes_through_a_link_left_in_its_place() {
+        let dir = scratch("links");
+        let victim = dir.with_extension("victim");
+        std::fs::write(&victim, "every memory").unwrap();
+        let next = CHECKS_STARTED.load(Ordering::Relaxed);
+        for n in next..next + 64 { // other tests start checks too
+            for end in ["out", "err"] {
+                let _ = std::os::unix::fs::symlink(&victim, dir.join(format!("engine.check.{}-{}.{}", std::process::id(), n, end)));
+            }
+        }
+        let _ = run_as_copy(sh("echo geniuz-engine-ran; echo said >&2"), &dir, Duration::from_secs(20));
+        let note = dir.join("engine-geniuz.checked");
+        std::os::unix::fs::symlink(&victim, note.with_extension(format!("checked.{}.tmp", std::process::id()))).unwrap();
+        write_note(&note, "v2 this program", &Noted::Found(Found::Works));
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "every memory");
+        assert_eq!(read_note(&note, "v2 this program"), Some(Noted::Found(Found::Works)), "the note is written all the same");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&victim);
     }
 
     #[test]
@@ -659,8 +766,21 @@ mod tests {
 
     #[cfg(unix)]
     fn sh(script: &str) -> Command {
+        use std::os::unix::process::CommandExt;
         let mut c = Command::new("/bin/sh");
         c.arg("-c").arg(script);
+        // Some of these scripts end themselves with a signal that dumps core. A core limit
+        // of exactly 1 is Linux's own mark for "hand this to no crash handler". Without it
+        // Ubuntu's crash reporter takes the staged crash of /bin/sh for a real one, keeps a
+        // report, and shows "System program problem detected" on the desktop of whoever
+        // ran the tests.
+        unsafe {
+            c.pre_exec(|| {
+                let one = libc::rlimit { rlim_cur: 1, rlim_max: 1 };
+                libc::setrlimit(libc::RLIMIT_CORE, &one);
+                Ok(())
+            });
+        }
         c
     }
 
@@ -689,6 +809,72 @@ mod tests {
         assert_eq!(ended, Ended::Said("no library".into()));
         let ended = run_as_copy(sh("echo boom >&2; exit 7"), &dir, Duration::from_secs(20));
         assert_eq!(ended, Ended::Code(7, "boom".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A models folder this user can't write in (one set up by someone else, say): the
+    /// check still runs, what it found is kept in the user's own data directory, and the
+    /// next keep reads it there instead of checking again.
+    #[cfg(unix)]
+    #[test]
+    fn a_note_that_cannot_be_written_beside_the_model_is_kept_in_the_users_own_place() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // a read-only folder doesn't stop the superuser
+        }
+        let models = scratch("theirs");
+        let own = scratch("mine");
+        std::fs::set_permissions(&models, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let runs = std::cell::Cell::new(0);
+        let copy = |dir: &Path| {
+            runs.set(runs.get() + 1);
+            Ok(run_as_copy(sh("kill -ILL $$"), dir, Duration::from_secs(20)))
+        };
+        let first = check_here(&models, &own, "v2 this program", false, copy);
+        let ran = runs.get();
+        let second = check_here(&models, &own, "v2 this program", false, copy);
+        std::fs::set_permissions(&models, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let why = first.unwrap_err();
+        assert!(why.contains("can't run on this computer"), "the check ran: {}", why);
+        assert_eq!(second.unwrap_err(), why, "the second use reads what the first found");
+        assert_eq!(runs.get(), ran, "the check ran once, not on every use");
+        assert_eq!(std::fs::read_dir(&models).unwrap().count(), 0, "nothing was left in the models folder");
+        assert!(matches!(read_notes(&models, &own, "v2 this program"), Some(Noted::Found(Found::Fails(_)))), "status reads it too");
+        assert_eq!(std::fs::read_dir(&own).unwrap().count(), 1, "the note, and none of the copy's output, is left in the user's own");
+        let _ = std::fs::remove_dir_all(&models);
+        let _ = std::fs::remove_dir_all(&own);
+    }
+
+    /// Where nothing can be written, the check can't run, and the message says why.
+    #[cfg(unix)]
+    #[test]
+    fn a_check_that_cannot_be_started_says_why() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let models = scratch("closed");
+        std::fs::set_permissions(&models, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let why = check_here(&models, &models, "v2 this program", false, |dir| Ok(run_as_copy(sh("true"), dir, Duration::from_secs(20))));
+        std::fs::set_permissions(&models, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let why = why.unwrap_err();
+        assert!(why.starts_with("The built-in search model couldn't be checked: ") && why.contains(&models.display().to_string()), "{}", why);
+        let _ = std::fs::remove_dir_all(&models);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_whose_engine_started_with_no_model_yet_lets_the_model_be_fetched() {
+        let dir = scratch("started");
+        let ended = run_as_copy(sh("echo geniuz-engine-started"), &dir, Duration::from_secs(20));
+        assert_eq!(ended, Ended::Started);
+        assert_eq!(judge(ended), Verdict::Starts);
+        // Starting is not running the model: only the mark that it ran counts as working.
+        let ended = run_as_copy(sh("echo geniuz-engine-started; echo geniuz-engine-ran"), &dir, Duration::from_secs(20));
+        assert_eq!(ended, Ended::Clean { ran: true });
+        let note = dir.join("engine.checked");
+        write_note(&note, "v2 this program", &Noted::Starts);
+        assert_eq!(read_note(&note, "v2 this program"), Some(Noted::Starts));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

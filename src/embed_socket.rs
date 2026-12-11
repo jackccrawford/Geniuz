@@ -56,6 +56,8 @@ const MAX_SOCKET_PATH: usize = 100;
 /// The name within the directory. `GENIUZ_EMBED_SOCKET` may choose it (tests run several
 /// helpers side by side), but only a bare file name: it can never point elsewhere.
 fn file_name() -> String {
+    #[cfg(test)]
+    crate::tests::own_search_setup();
     match std::env::var("GENIUZ_EMBED_SOCKET") {
         Ok(name) if valid_file_name(&name) => name,
         _ => FILE_NAME.to_string(),
@@ -84,6 +86,9 @@ mod pipe {
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
+    use windows_sys::Win32::System::IO::CancelIoEx;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
 
     /// How long a client waits for a busy pipe. Without a limit, someone holding the name
     /// with every instance busy could keep a keep or a recall waiting for ever.
@@ -234,6 +239,84 @@ mod pipe {
         peer_is_me(stream)
     }
 
+    /// Ends whatever read or write is waiting on a connection once its time is up.
+    ///
+    /// A pipe takes no time limit here (the library's `set_recv_timeout` says so), so a
+    /// helper that has been stopped, or a caller that connects and sends nothing, would be
+    /// waited for for ever (measured on Windows by a reviewer, 10 Dec 2026). A thread waits beside
+    /// the connection. When the time is up it cancels the read or write in progress, which
+    /// then returns an error, and it goes on cancelling every few milliseconds until the
+    /// watch is dropped: a cancel reaches only what is waiting at that moment.
+    ///
+    /// So the watch ends a wait. It does not refuse a read begun between two cancels that
+    /// finds its bytes already there: that one returns them. Whoever reads in a loop checks
+    /// the time before each read, as the client and the helper do.
+    ///
+    /// Dropping the watch ends the thread before returning. The connection must outlive
+    /// the watch, so that the handle the thread cancels on is never one the system has
+    /// handed to something else: `within` (below) is the only user, and lends the
+    /// connection out without giving it away, so it cannot be closed or swapped meanwhile.
+    pub(super) struct Watch {
+        state: Arc<(Mutex<bool>, Condvar)>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    pub(super) fn watch(stream: &Stream, limit: Duration) -> Option<Watch> {
+        // As a number: a handle is not a thing the compiler lets cross to another thread.
+        let h = handle(stream)? as usize;
+        let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let theirs = Arc::clone(&state);
+        let thread = std::thread::Builder::new()
+            .spawn(move || {
+                let (done, wake) = &*theirs;
+                let mut finished = done.lock().unwrap_or_else(|e| e.into_inner());
+                let end = Instant::now() + limit;
+                loop {
+                    if *finished {
+                        return;
+                    }
+                    let left = end.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    finished = wake.wait_timeout(finished, left).unwrap_or_else(|e| e.into_inner()).0;
+                }
+                while !*finished {
+                    // SAFETY: the connection is still open (see `Watch`), and a null second
+                    // argument means every read and write waiting on it, from any thread.
+                    unsafe { CancelIoEx(h as HANDLE, std::ptr::null()) };
+                    finished = wake
+                        .wait_timeout(finished, Duration::from_millis(20))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+            })
+            .ok()?;
+        Some(Watch { state, thread: Some(thread) })
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            let (done, wake) = &*self.state;
+            *done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            wake.notify_all();
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// Let a connection be closed at once, whatever was sent on it. Without this the
+    /// library keeps a pipe that was written to open on a background thread until the
+    /// other end has read everything, which a stopped helper never does.
+    pub(super) fn abandon(stream: &Stream) {
+        #[allow(unreachable_patterns)]
+        match stream {
+            Stream::NamedPipe(s) => s.inner().assume_flushed(),
+            _ => {}
+        }
+    }
+
     pub(super) fn connect(file: &str) -> Option<Stream> {
         let name = name(file)?;
         let stream = ConnectOptions::new()
@@ -259,7 +342,7 @@ mod pipe {
         let name = name(file).ok_or("this user's identifier could not be read")?;
         let ns = name.as_str().to_ns_name::<GenericNamespaced>().map_err(|e| e.to_string())?;
         // The library creates the first instance with FILE_FLAG_FIRST_PIPE_INSTANCE and with
-        // PIPE_REJECT_REMOTE_CLIENTS (interprocess 2.4.0, named_pipe/listener/create_instance.rs),
+        // PIPE_REJECT_REMOTE_CLIENTS (interprocess 2.4.2, named_pipe/listener/create_instance.rs),
         // so this fails if the name is already held, by anyone.
         match ListenerOptions::new().name(ns).security_descriptor(descriptor()?).create_sync() {
             Ok(listener) => Ok(listener),
@@ -325,7 +408,14 @@ mod place {
     /// The directory to use: the system's per-user runtime directory when it has one and
     /// it is private, otherwise `run` inside the data directory.
     fn dir() -> Option<PathBuf> {
-        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
+        #[cfg(test)]
+        crate::tests::own_search_setup();
+        dir_with(std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from))
+    }
+
+    /// `dir`, given what XDG_RUNTIME_DIR holds.
+    pub(super) fn dir_with(runtime: Option<PathBuf>) -> Option<PathBuf> {
+        if let Some(runtime) = runtime {
             if runtime.is_absolute() && is_private_dir(&runtime) {
                 let d = runtime.join("geniuz");
                 if private_dir(&d) {
@@ -345,7 +435,20 @@ mod place {
 
     /// Whether the other end of this connection is the same user.
     pub(super) fn same_user(stream: &Stream) -> bool {
-        matches!(stream.peer_creds().ok().and_then(|c| c.euid()), Some(uid) if uid == me())
+        is_me(stream.peer_creds().ok().and_then(|c| c.euid()))
+    }
+
+    /// Whether a peer's user, as the system reported it, is this one. Not knowing is a no.
+    pub(super) fn is_me(uid: Option<u32>) -> bool {
+        matches!(uid, Some(uid) if uid == me())
+    }
+
+    /// Connect to the socket at `path`, and keep the connection only if this user is
+    /// listening there.
+    pub(super) fn connect_at(path: &Path) -> Option<Stream> {
+        use interprocess::local_socket::GenericFilePath;
+        let stream = Stream::connect(path.as_os_str().to_fs_name::<GenericFilePath>().ok()?).ok()?;
+        same_user(&stream).then_some(stream)
     }
 
     /// Whether `path` is a socket of ours (and not a link to something else).
@@ -386,10 +489,7 @@ mod place {
 pub fn connect() -> Option<Stream> {
     #[cfg(unix)]
     {
-        use interprocess::local_socket::GenericFilePath;
-        let path = place::path()?;
-        let stream = Stream::connect(path.as_os_str().to_fs_name::<GenericFilePath>().ok()?).ok()?;
-        place::same_user(&stream).then_some(stream)
+        place::connect_at(&place::path()?)
     }
     #[cfg(windows)]
     {
@@ -409,32 +509,8 @@ pub const ALREADY_RUNNING: &str = "already running";
 pub fn listen() -> Result<Listener, String> {
     #[cfg(unix)]
     {
-        use interprocess::local_socket::GenericFilePath;
-        use std::os::unix::fs::PermissionsExt;
         let path = place::path().ok_or("no private place for the socket (the path may be too long)")?;
-        // One helper at a time decides: look for a live one, clear a dead one's socket, bind.
-        // Without the lock two helpers could each find nobody listening, and one would
-        // remove the other's socket: so no lock, no helper.
-        let _lock = place::start_lock(&path).ok_or("couldn't take the start lock in the socket's directory")?;
-        if connect().is_some() {
-            return Err(ALREADY_RUNNING.to_string());
-        }
-        place::clear_stale(&path);
-        let name = path.as_os_str().to_fs_name::<GenericFilePath>().map_err(|e| e.to_string())?;
-        // The socket must never be open to others, even for the moment between its
-        // creation and a chmod: so it is created under a umask that allows only its owner.
-        // (The library's own `mode` option changes the mode through the open socket, which
-        // macOS doesn't support.) Geniuz's programs already run under this umask
-        // (`private::by_default`); setting it here keeps this function safe on its own.
-        // A umask belongs to the whole process, which is harmless here for that reason.
-        let before = unsafe { libc::umask(0o077) };
-        let made = ListenerOptions::new().name(name).create_sync();
-        unsafe { libc::umask(before) };
-        let listener = made.map_err(|e| format!("{}: {}", path.display(), e))?;
-        if place::is_our_socket(&path) {
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
-        Ok(listener)
+        listen_at(&path)
     }
     #[cfg(windows)]
     {
@@ -444,6 +520,67 @@ pub fn listen() -> Result<Listener, String> {
     {
         Err("no helper on this system".to_string())
     }
+}
+
+/// `listen`, at a socket path already found to be in a private place.
+#[cfg(unix)]
+fn listen_at(path: &std::path::Path) -> Result<Listener, String> {
+    use interprocess::local_socket::GenericFilePath;
+    use std::os::unix::fs::PermissionsExt;
+    // One helper at a time decides: look for a live one, clear a dead one's socket, bind.
+    // Without the lock two helpers could each find nobody listening, and one would
+    // remove the other's socket: so no lock, no helper.
+    let _lock = place::start_lock(path).ok_or("couldn't take the start lock in the socket's directory")?;
+    if place::connect_at(path).is_some() {
+        return Err(ALREADY_RUNNING.to_string());
+    }
+    place::clear_stale(path);
+    let name = path.as_os_str().to_fs_name::<GenericFilePath>().map_err(|e| e.to_string())?;
+    // The socket must never be open to others, even for the moment between its
+    // creation and a chmod: so it is created under a umask that allows only its owner.
+    // (The library's own `mode` option changes the mode through the open socket, which
+    // macOS doesn't support.) Geniuz's programs already run under this umask
+    // (`private::by_default`); setting it here keeps this function safe on its own.
+    // A umask belongs to the whole process, which is harmless here for that reason.
+    let before = unsafe { libc::umask(0o077) };
+    let made = ListenerOptions::new().name(name).create_sync();
+    unsafe { libc::umask(before) };
+    let listener = made.map_err(|e| format!("{}: {}", path.display(), e))?;
+    if place::is_our_socket(path) {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(listener)
+}
+
+/// Do `work` on a connection, with a read or write that is still waiting after `limit`
+/// brought to an end. None means no limit could be had, and `work` was not run.
+///
+/// On Mac and Linux the connection's own time limits do this (the caller sets them), and
+/// this only runs `work`. A Windows pipe takes no such limits, so there the connection is
+/// watched from beside it (see `pipe::Watch`): once `limit` has passed, a read or write
+/// that is waiting returns an error. If the watch can't be started, nothing is asked of
+/// the connection at all: the same rule as on Mac and Linux, where a helper or a caller
+/// that can't be given a limit is left alone.
+///
+/// `work` is lent the connection and cannot close or replace it; reading and writing
+/// need no more than that.
+pub fn within<T>(stream: &Stream, limit: std::time::Duration, work: impl FnOnce(&Stream) -> T) -> Option<T> {
+    #[cfg(windows)]
+    let _watch = pipe::watch(stream, limit)?;
+    #[cfg(not(windows))]
+    let _ = limit;
+    // `_watch` is dropped when this returns, while the caller still holds the connection.
+    Some(work(stream))
+}
+
+/// Let a connection be closed without waiting for the other end to read what was sent:
+/// for an exchange that has been given up on. Only Windows pipes wait; elsewhere this
+/// does nothing.
+pub fn abandon(stream: &Stream) {
+    #[cfg(windows)]
+    pipe::abandon(stream);
+    #[cfg(not(windows))]
+    let _ = stream;
 }
 
 /// Whether whoever connected to the helper may be served: only this user.
@@ -509,6 +646,86 @@ mod tests {
         assert!(!is_private_dir(&d.join("missing")));
         let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_open_or_borrowed_runtime_directory_is_not_used() {
+        // XDG_RUNTIME_DIR is given as an argument: the environment is shared by all tests.
+        use super::place::dir_with;
+        let rt = scratch("rt");
+        std::fs::set_permissions(&rt, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(dir_with(Some(rt.clone())), Some(rt.join("geniuz")));
+
+        std::fs::set_permissions(&rt, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let open = dir_with(Some(rt.clone())).expect("the data directory's run folder instead");
+        assert!(!open.starts_with(&rt), "an open runtime directory was used: {}", open.display());
+
+        std::fs::set_permissions(&rt, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = rt.with_extension("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&rt, &link).unwrap();
+        let linked = dir_with(Some(link.clone())).expect("the data directory's run folder instead");
+        assert!(!linked.starts_with(&link) && !linked.starts_with(&rt), "a link was followed: {}", linked.display());
+
+        let relative = dir_with(Some("run/user".into())).expect("the data directory's run folder instead");
+        assert!(relative.is_absolute() && relative.ends_with("run"), "{}", relative.display());
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir_all(&rt);
+    }
+
+    #[test]
+    fn only_this_user_at_the_other_end_will_do() {
+        let me = unsafe { libc::geteuid() };
+        assert!(super::place::is_me(Some(me)));
+        assert!(!super::place::is_me(Some(me.wrapping_add(1))), "another user");
+        assert!(!super::place::is_me(None), "a peer the system could not name");
+    }
+
+    #[test]
+    fn our_own_socket_is_closed_to_others_and_carries_text_both_ways() {
+        use interprocess::local_socket::traits::Listener as _;
+        use std::io::{Read, Write};
+        use std::os::unix::fs::MetadataExt;
+        let rt = scratch("ln");
+        std::fs::set_permissions(&rt, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = rt.join("s.sock");
+
+        let listener = super::listen_at(&path).expect("listen");
+        let mode = std::fs::symlink_metadata(&path).unwrap().mode();
+        assert_eq!(mode & 0o777, 0o600, "the socket's mode is {:o}", mode & 0o777);
+        assert!(super::place::is_our_socket(&path));
+
+        let server = std::thread::spawn(move || {
+            let mut stream = listener.accept().expect("accept");
+            let served = super::may_serve(&stream);
+            let mut got = [0u8; 5];
+            stream.read_exact(&mut got).expect("read");
+            stream.write_all(b"world").expect("write");
+            (listener, served, got)
+        });
+        let mut client = super::place::connect_at(&path).expect("the client accepts this user's own helper");
+        assert!(super::place::same_user(&client));
+        client.write_all(b"hello").unwrap();
+        let mut back = [0u8; 5];
+        client.read_exact(&mut back).unwrap();
+        let (listener, served, got) = server.join().unwrap();
+        assert!(served, "the helper serves this user");
+        assert_eq!(&got, b"hello");
+        assert_eq!(&back, b"world");
+
+        // A second helper finds the first one answering, and leaves its socket alone.
+        assert_eq!(super::listen_at(&path).err().as_deref(), Some(super::ALREADY_RUNNING));
+        assert!(super::place::is_our_socket(&path));
+        drop(listener);
+
+        // A socket left by a helper that is gone is cleared, and a new helper listens.
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert!(super::place::is_our_socket(&path), "the old socket is still there");
+        assert!(super::place::connect_at(&path).is_none(), "and nobody answers at it");
+        let again = super::listen_at(&path).expect("listen where a dead helper was");
+        assert!(super::place::connect_at(&path).is_some());
+        drop(again);
+        let _ = std::fs::remove_dir_all(&rt);
     }
 
     #[test]
@@ -591,5 +808,49 @@ mod windows_tests {
         let started = std::time::Instant::now();
         assert!(pipe::connect(&unique("nobody")).is_none());
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "and it does not wait long to say so");
+    }
+
+    #[test]
+    fn a_read_still_waiting_when_its_time_is_up_is_ended() {
+        // The other end is connected and sends nothing: a stopped helper, or a caller
+        // that never asks. A pipe takes no time limit, so the read is ended from beside it.
+        use std::time::{Duration, Instant};
+        let file = unique("watch");
+        let listener = pipe::listen(&file).expect("listen");
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            use interprocess::local_socket::traits::Listener as _;
+            let stream = listener.accept().expect("accept");
+            let _ = held.recv(); // keep the connection open until the test is done with it
+            drop(stream);
+        });
+        let client = pipe::connect(&file).expect("connect");
+        let started = Instant::now();
+        let got = super::within(&client, Duration::from_millis(300), |mut stream| {
+            let mut one = [0u8; 1];
+            stream.read(&mut one)
+        });
+        let took = started.elapsed();
+        drop(release);
+        server.join().unwrap();
+        let got = got.expect("the watch started");
+        assert!(!matches!(got, Ok(n) if n > 0), "nothing was sent, yet something was read: {:?}", got);
+        assert!(took >= Duration::from_millis(250), "the read ended before its time was up, after {:?}: {:?}", took, got);
+        assert!(took < Duration::from_secs(5), "the read went on for {:?} past a 300 ms limit", took);
+
+        // Inside its time, a connection is left alone.
+        let file = unique("watch-ok");
+        let listener = pipe::listen(&file).expect("listen");
+        let server = std::thread::spawn(move || {
+            use interprocess::local_socket::traits::Listener as _;
+            let mut stream = listener.accept().expect("accept");
+            stream.write_all(b"hello").expect("write");
+        });
+        let client = pipe::connect(&file).expect("connect");
+        let mut back = [0u8; 5];
+        let got = super::within(&client, Duration::from_secs(5), |mut stream| stream.read_exact(&mut back));
+        server.join().unwrap();
+        assert!(matches!(got, Some(Ok(()))), "{:?}", got);
+        assert_eq!(&back, b"hello");
     }
 }

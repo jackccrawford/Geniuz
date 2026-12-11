@@ -3,7 +3,16 @@
 
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has opened a folder's file read-only, which is how a
+    /// listing opens it, so a test can say which files a listing opened.
+    pub(super) static OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn open_read_only(db: &Path) -> Result<Connection, String> {
+    #[cfg(test)]
+    OPENED.with(|n| n.set(n.get() + 1));
     Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .map_err(|e| format!("Couldn't open {}: {}", db.display(), e))
 }
@@ -33,7 +42,11 @@ pub(super) fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<(), 
 /// history survives every edit.
 pub(super) fn replace_meta(db: &Path, key: &str, value: &str) -> Result<(), String> {
     let mut conn = open_read_write(db)?;
-    let tx = conn.transaction().map_err(|e| format!("Couldn't save {}: {}", key, e))?;
+    // Write-locked from the start: SQLite waits for another writer only before a
+    // transaction's first statement, never when a read inside one turns into a write.
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("Couldn't save {}: {}", key, e))?;
     if let Some(old) = get_meta(&tx, key) {
         // The earlier wording is kept under key@time. Two changes in the same second
         // would share that key, so a later one is numbered (#2, #3) rather than lost.
@@ -67,9 +80,9 @@ pub(super) fn read_identity(db: &Path) -> Option<Folder> {
 pub(super) fn identity_from(conn: &Connection, db: &Path) -> Option<Folder> {
     let uuid = get_meta(conn, KEY_UUID)?;
     Some(Folder {
-        name: get_meta(conn, KEY_NAME).unwrap_or_else(|| uuid.chars().take(SHORT_ID).collect()),
-        description: get_meta(conn, KEY_DESCRIPTION).unwrap_or_default(),
-        face: get_meta(conn, KEY_FACE).unwrap_or_default(),
+        name: as_shown(&get_meta(conn, KEY_NAME).unwrap_or_else(|| uuid.chars().take(SHORT_ID).collect()), &[]),
+        description: as_shown(&get_meta(conn, KEY_DESCRIPTION).unwrap_or_default().replace("\r\n", "\n"), &['\n', '\t']),
+        face: as_shown(&get_meta(conn, KEY_FACE).unwrap_or_default(), &[]),
         created: get_meta(conn, KEY_CREATED).unwrap_or_default(),
         uuid,
         db_path: db.to_path_buf(),

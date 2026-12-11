@@ -7,7 +7,7 @@
 //! so moving a folder into `archive/` is all it takes to retire it.
 //!
 //! The list decides what Geniuz shows. File permissions decide who can read,
-//! so an unreadable file is simply left out.
+//! so an unreadable file is left out of the folders, and named with the reason.
 //!
 //! A folder can be relocated but not copied. Its UUID and the UUID of every
 //! memory in it are permanent, and addresses throughout other memories depend
@@ -108,7 +108,9 @@ pub struct Blocked {
 pub struct Scan {
     pub folders: Vec<Folder>,
     pub blocked: Vec<Blocked>,
-    /// Added directories that can't be reached right now, such as an unplugged drive.
+    /// Added directories that can't be reached right now, such as an unplugged drive,
+    /// or that are there but empty: see [`out_of_reach_why`]. One that is there but
+    /// can't be listed is in `unreadable`, as a directory Geniuz can't look in.
     pub unavailable: Vec<PathBuf>,
     /// Why the first folder couldn't be opened, when it couldn't (a file from before
     /// Geniuz 4.0, say), so lists can say so rather than just "unavailable".
@@ -118,6 +120,11 @@ pub struct Scan {
     pub old_format: Vec<PathBuf>,
     /// Interrupted moves whose original can't be reached, so can't be settled yet.
     pub pending_moves: Vec<PathBuf>,
+    /// Folders whose file is there but can't be opened or read, or whose move is final
+    /// but can't be finished yet, each with the reason, so they don't vanish from lists
+    /// without a word. The first folder's is said in `first_folder_problem` instead.
+    /// Directories Geniuz can't look in where a folder could be are here too.
+    pub unreadable: Vec<(PathBuf, String)>,
 }
 
 /// The result of a move. `left_behind` is set when it crossed drives.
@@ -141,6 +148,11 @@ impl Registry {
         Self::new(crate::data_dir())
     }
 
+    /// The data directory this registry reads.
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
     fn added_path(&self) -> PathBuf {
         self.home.join(ADDED_FILE)
     }
@@ -158,6 +170,14 @@ impl Registry {
         // memory.db beside it would hide its memories without a word, so it's refused
         // with the way forward instead.
         let old = self.home.join(OLD_DB_FILE);
+        if !db.exists() && old.exists() && in_current_format(&old) {
+            return Err(format!(
+                "Your first folder is {}, under the name an older Geniuz gave it. It is already in the current \
+                 format, so it needs only its new name: quit everything that has it open, then rename it memory.db, \
+                 with its -wal and -shm files if they are there.",
+                old.display()
+            ));
+        }
         if !db.exists() && old.exists() {
             return Err(format!(
                 "Your first folder is {}, from a Geniuz before 4.0. Back it up and run {} on it, \
@@ -188,6 +208,16 @@ impl Registry {
 
     /// Everything visible right now, resolving duplicates by list order.
     pub fn scan(&self) -> Scan {
+        self.scan_with(None)
+    }
+
+    /// The same, for a program that asks again and again: a folder's file is opened
+    /// only when it has changed since `seen` last read it. See [`Remembered`].
+    pub fn scan_remembering(&self, seen: &mut Remembered) -> Scan {
+        self.scan_with(Some(seen))
+    }
+
+    fn scan_with(&self, mut seen: Option<&mut Remembered>) -> Scan {
         let mut out = Scan::default();
         if let Err(e) = self.ensure_default() {
             out.unavailable.push(self.home.clone());
@@ -195,8 +225,19 @@ impl Registry {
         }
 
         let mut roots = vec![self.home.clone()];
+        let mut unlisted = Vec::new();
         for dir in self.added() {
-            if dir.is_dir() {
+            // A directory on the list that holds nothing at all is most often a mount
+            // point with its drive not mounted, which stays behind empty: out of reach,
+            // not an empty place. (One emptied by a move leaves the list; see relocate.)
+            let listing = std::fs::read_dir(&dir).map(|mut es| es.next().is_none());
+            let empty = matches!(listing, Ok(true));
+            // One that is there but can't be listed is a directory Geniuz can't look in:
+            // named as one it can list but not search is, and still read for what can be.
+            if let (true, Err(e)) = (dir.is_dir(), &listing) {
+                unlisted.push((dir.clone(), format!("Couldn't look in {}: {}", dir.display(), e)));
+            }
+            if dir.is_dir() && !empty {
                 roots.push(dir);
             } else {
                 out.unavailable.push(dir);
@@ -212,6 +253,11 @@ impl Registry {
             }
             for dir in dirs {
                 if canonical(&dir) == canonical(&self.home) {
+                    // One beside the first folder's memory.db holds memories that no
+                    // list shows: an older Geniuz made that memory.db beside it, empty.
+                    if dir.join(OLD_DB_FILE).is_file() && dir.join(DB_FILE).is_file() {
+                        out.old_format.push(dir.join(OLD_DB_FILE));
+                    }
                     continue;
                 }
                 if dir.join(OLD_DB_FILE).is_file() && !dir.join(DB_FILE).exists() {
@@ -220,12 +266,25 @@ impl Registry {
             }
         }
 
-        let (found, paused) = read_all(&roots);
+        let (found, paused, unreadable) = read_all(&roots, seen.as_deref_mut());
         let mut changed = false;
+        let mut stuck = Vec::new();
         for root in &roots {
-            changed |= finish_interrupted_moves(root, &found, &paused, &mut out.pending_moves);
+            changed |= finish_interrupted_moves(root, &found, &paused, &mut out.pending_moves, &mut stuck);
         }
-        let found = if changed { read_all(&roots).0 } else { found };
+        let (found, unreadable) = if changed {
+            let (found, _, unreadable) = read_all(&roots, seen.as_deref_mut());
+            (found, unreadable)
+        } else {
+            (found, unreadable)
+        };
+        let first = canonical(&self.default_db());
+        out.unreadable = unreadable
+            .into_iter()
+            .filter(|(db, _)| out.first_folder_problem.is_none() || canonical(db) != first)
+            .collect();
+        out.unreadable.extend(unlisted);
+        out.unreadable.extend(stuck);
         self.settle(&mut out, found);
         out
     }
@@ -296,19 +355,34 @@ impl Registry {
             let u = uuid.to_lowercase();
             u == q || (q.len() == SHORT_ID && u.starts_with(&q))
         };
-        // IDs first: a persisted UUID must always mean that folder, whatever
-        // anything else is named.
-        if let Some(b) = scan.blocked.iter().find(|b| id_hit(&b.uuid) || name_key(&b.name) == name_key(query)) {
-            return Err(format!(
+        let blocked = |b: &Blocked| {
+            Err(format!(
                 "\"{}\" {}: {} and {}. Move one of them out of Geniuz's reach first.",
                 b.name,
                 b.reason,
                 b.db_path.display(),
                 b.other.display()
-            ));
+            ))
+        };
+        // IDs first, the short form too: a persisted ID must always mean that folder,
+        // whatever anything else is named. A name is read from its file, which anyone
+        // who can write to an added directory can change.
+        if let Some(b) = scan.blocked.iter().find(|b| id_hit(&b.uuid)) {
+            return blocked(b);
         }
         if let Some(f) = scan.folders.iter().find(|f| f.uuid.to_lowercase() == q) {
             return Ok(f.clone());
+        }
+        if q.len() == SHORT_ID {
+            let hits: Vec<_> = scan.folders.iter().filter(|f| f.uuid.to_lowercase().starts_with(&q)).collect();
+            match hits.as_slice() {
+                [one] => return Ok((*one).clone()),
+                [] => {}
+                _ => return Err(format!("\"{}\" matches more than one folder. Use its name.", query)),
+            }
+        }
+        if let Some(b) = scan.blocked.iter().find(|b| name_key(&b.name) == name_key(query)) {
+            return blocked(b);
         }
         let named: Vec<_> = scan.folders.iter().filter(|f| name_key(&f.name) == name_key(query)).collect();
         match named.as_slice() {
@@ -318,14 +392,6 @@ impl Registry {
                 "More than one folder is called \"{}\". Use an ID from `geniuz folder list`, and rename one of them.",
                 query
             )),
-        }
-        if q.len() == SHORT_ID {
-            let hits: Vec<_> = scan.folders.iter().filter(|f| f.uuid.to_lowercase().starts_with(&q)).collect();
-            match hits.as_slice() {
-                [one] => return Ok((*one).clone()),
-                [] => {}
-                _ => return Err(format!("\"{}\" matches more than one folder. Use its name.", query)),
-            }
         }
         Err(format!(
             "No folder called \"{}\". Run `geniuz folder list` to see them.",
@@ -377,6 +443,7 @@ impl Registry {
 
     fn create_unlocked(&self, name: &str, description: &str, at: Option<&Path>) -> Result<Folder, String> {
         let name = validate_name(name)?;
+        let description = validate_description(description)?;
         self.check_name_free(&name, None)?;
 
         let parent = at.unwrap_or(&self.home);
@@ -388,8 +455,8 @@ impl Registry {
         set_meta(&conn, KEY_UUID, &uuid)?;
         set_meta(&conn, KEY_NAME, &name)?;
         set_meta(&conn, KEY_CREATED, &now())?;
-        if !description.trim().is_empty() {
-            set_meta(&conn, KEY_DESCRIPTION, description.trim())?;
+        if !description.is_empty() {
+            set_meta(&conn, KEY_DESCRIPTION, &description)?;
         }
         drop(conn);
 
@@ -426,6 +493,8 @@ impl Registry {
             .map(|f| (f.uuid.to_lowercase(), f.db_path.clone()))
             .collect();
         uuids.extend(existing.blocked.iter().map(|b| (b.uuid.to_lowercase(), b.db_path.clone())));
+        let mut shorts: HashMap<String, PathBuf> =
+            uuids.iter().map(|(u, db)| (u.chars().take(SHORT_ID).collect(), db.clone())).collect();
         let mut names: HashMap<String, PathBuf> = existing
             .folders
             .iter()
@@ -442,16 +511,49 @@ impl Registry {
 
         // Check everything before writing anything.
         let mut to_stamp = Vec::new();
-        let mut found = 0;
+        let (mut found, mut inside_home) = (0, 0);
         for db in candidates(&dir) {
             if canonical(&db).starts_with(canonical(&self.home)) {
+                inside_home += 1;
                 continue;
             }
             let (uuid, name) = match read_identity(&db) {
+                Some(f) if !is_folder_id(&f.uuid) => {
+                    return Err(format!("Not added. {} has a folder ID Geniuz can't read.", db.display()));
+                }
                 Some(f) => (Some(f.uuid), f.name),
                 None if is_geniuz_store(&db) => (None, directory_name(&db)),
                 None => continue,
             };
+            // Used where it is, so what the file defines runs inside Geniuz: nothing in it
+            // may be of anyone else's making. Import makes a copy without its triggers and views.
+            let conn = open_read_only(&db)?;
+            let theirs = import::triggers_and_views_of_its_own(&conn).map_err(|e| format!("Not added. {}: {}", db.display(), e))?;
+            if !theirs.is_empty() {
+                let theirs: Vec<String> = theirs.iter().map(|n| n.escape_debug().to_string()).collect();
+                return Err(format!(
+                    "Not added. {} has triggers or views that Geniuz didn't write ({}), which would run inside Geniuz each time \
+                     the folder is written to. To use its memories, import a copy, which leaves them out: geniuz folder import \"{}\"",
+                    db.display(),
+                    theirs.join(", "),
+                    db.display()
+                ));
+            }
+            if let Some(why) = import::table_rules_of_its_own(&conn).map_err(|e| format!("Not added. {}: {}", db.display(), e))? {
+                return Err(format!(
+                    "Not added. In {}, {}: a rule Geniuz didn't write, which could remove or drop memories as they are kept.",
+                    db.display(),
+                    why
+                ));
+            }
+            if let Some(why) = import::schema_of_its_own(&conn).map_err(|e| format!("Not added. {}: {}", db.display(), e))? {
+                return Err(format!(
+                    "Not added. In {}, {}: something Geniuz never writes, which would change what Geniuz reads from the folder.",
+                    db.display(),
+                    why
+                ));
+            }
+            drop(conn);
             for id in memory_ids(&db) {
                 if let Some(other) = memories.insert(id, db.clone()) {
                     if other != db {
@@ -475,6 +577,15 @@ impl Registry {
                         other.display()
                     ));
                 }
+                let short: String = uuid.to_lowercase().chars().take(SHORT_ID).collect();
+                if let Some(other) = shorts.insert(short.clone(), db.clone()) {
+                    return Err(format!(
+                        "Not added. The folder ID in {} begins with {}, as the one in {} does, and an address names a folder by those eight characters alone. Move or retire one of them first.",
+                        db.display(),
+                        short.to_uppercase(),
+                        other.display()
+                    ));
+                }
             }
             if let Some(other) = names.insert(name_key(&name), db.clone()) {
                 return Err(format!(
@@ -485,9 +596,27 @@ impl Registry {
                 ));
             }
         }
+        if found == 0 && inside_home > 0 && dir.starts_with(canonical(&self.home)) {
+            return Err(format!(
+                "{} is inside Geniuz's data directory, which Geniuz already reads: a folder there is listed without \
+                 being added. A store there from before Geniuz 5.0 has no folder identity yet; to give it one, move its \
+                 directory out of the data directory, then add it.",
+                dir.display()
+            ));
+        }
         if found == 0 {
-            let old = dir.join(OLD_DB_FILE).is_file()
-                || std::fs::read_dir(&dir).map(|es| es.flatten().any(|e| e.path().join(OLD_DB_FILE).is_file())).unwrap_or(false);
+            let mut olds: Vec<PathBuf> = std::fs::read_dir(&dir)
+                .map(|es| es.flatten().map(|e| e.path().join(OLD_DB_FILE)).filter(|p| p.is_file()).collect())
+                .unwrap_or_default();
+            olds.extend(Some(dir.join(OLD_DB_FILE)).filter(|p| p.is_file()));
+            let old = !olds.is_empty();
+            if old && olds.iter().all(|p| in_current_format(p)) {
+                return Err(format!(
+                    "No folders Geniuz opens in {}. Its station.db files are in the current format under an older name: \
+                     rename each one to memory.db, with its -wal and -shm files, while nothing has it open, then add the directory again.",
+                    dir.display()
+                ));
+            }
             if old {
                 return Err(format!(
                     "No Geniuz folders from 4.0 or later in {}. Its station.db files are from an older Geniuz: back them up and run {} on each.",
@@ -539,8 +668,9 @@ impl Registry {
     }
 
     pub fn describe(&self, query: &str, description: &str) -> Result<Folder, String> {
+        let description = validate_description(description)?;
         let folder = self.find(query)?;
-        replace_meta(&folder.db_path, KEY_DESCRIPTION, description.trim())?;
+        replace_meta(&folder.db_path, KEY_DESCRIPTION, &description)?;
         self.find(&folder.uuid)
     }
 
@@ -613,9 +743,45 @@ impl Registry {
     }
 }
 
-/// How names are compared, everywhere: ignoring case, by Unicode rules.
+/// How names are compared, everywhere: ignoring case, by Unicode rules, and ignoring
+/// characters that show nothing, so a name with one added is the name it looks like.
 fn name_key(name: &str) -> String {
-    name.trim().to_lowercase()
+    name.chars().filter(|c| !shows_nothing(*c)).collect::<String>().trim().to_lowercase()
+}
+
+/// Unicode's default-ignorable characters: zero-width spaces and joiners, direction
+/// marks, invisible separators, variation selectors, tags.
+fn shows_nothing(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
+        | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}'
+        | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E0FFF}')
+}
+
+/// Characters that change how the text around them is shown: controls (a terminal
+/// acts on an escape sequence) and marks that reverse the direction of text.
+fn rearranges_text(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Text read from a folder's file, as it is shown. Geniuz refuses these characters when
+/// they are typed, but a file written elsewhere, or changed after it was added, can
+/// still carry them: each is shown as U+FFFD, apart from those in `keep`. A memory's
+/// words are stored as they were given, so the command line and the terminal app show
+/// them through this too.
+pub fn as_shown(text: &str, keep: &[char]) -> String {
+    text.chars().map(|c| if rearranges_text(c) && !keep.contains(&c) { '\u{FFFD}' } else { c }).collect()
+}
+
+/// A description is shown beside the name, on more than one line if it likes. A
+/// carriage return alone would send the terminal back over the start of its line.
+fn validate_description(description: &str) -> Result<String, String> {
+    let description = description.replace("\r\n", "\n");
+    if description.chars().any(|c| rearranges_text(c) && !matches!(c, '\n' | '\t')) {
+        return Err("A description can't contain control characters, or marks that change the direction of text.".into());
+    }
+    Ok(description.trim().to_string())
 }
 
 /// A name is short, one line, and can't be mistaken for an address or a path.
@@ -626,6 +792,9 @@ pub fn validate_face(face: &str) -> Result<String, String> {
     let face = face.trim();
     if face.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("A face is one emoji, with no spaces or line breaks.".into());
+    }
+    if face.chars().any(rearranges_text) {
+        return Err("A face is one emoji, with no marks that change the direction of text.".into());
     }
     // A digit is part of an emoji only in a keycap (1️⃣); a letter never is.
     let keycap = face.contains('\u{20E3}');
@@ -646,8 +815,11 @@ pub fn validate_face(face: &str) -> Result<String, String> {
 
 pub fn validate_name(name: &str) -> Result<String, String> {
     let name = name.trim();
-    if name.is_empty() {
+    if name_key(name).is_empty() {
         return Err("A folder needs a name.".into());
+    }
+    if name.chars().any(|c| rearranges_text(c) && !matches!(c, '\n' | '\r')) {
+        return Err("A folder name can't contain control characters, or marks that change the direction of text.".into());
     }
     if name.chars().count() > MAX_NAME {
         return Err(format!("Keep the name to {} characters. Longer notes belong in its description.", MAX_NAME));
@@ -662,6 +834,22 @@ pub fn validate_name(name: &str) -> Result<String, String> {
         return Err(format!("\"{}\" looks like a folder ID. Choose a word.", name));
     }
     Ok(name.to_string())
+}
+
+/// Whether this is a folder ID as Geniuz writes it: a UUID with hyphens, in either case.
+/// Any other spelling (the short ID alone, no hyphens, a path) would pass for another
+/// folder wherever IDs are compared as text, and a move builds a path from it.
+fn is_folder_id(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).map(|u| u.hyphenated().to_string().eq_ignore_ascii_case(id)).unwrap_or(false)
+}
+
+/// Whether a station.db is already in the format Geniuz reads today: a Geniuz that used
+/// one in place converted it, and kept its name. Read only; one that can't be read isn't.
+fn in_current_format(old: &Path) -> bool {
+    let Ok(conn) = open_read_only(old) else { return false };
+    let has = |sql: &str| conn.query_row(sql, [], |_| Ok(())).optional().ok().flatten().is_some();
+    has("SELECT 1 FROM pragma_table_info('memories') WHERE name = 'memory_uuid'")
+        && !has("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'signals'")
 }
 
 /// The databases directly in `root` and one level below it.
@@ -692,25 +880,120 @@ fn candidates(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Everything in these places: folders in use, and those fenced mid-move.
-fn read_all(roots: &[PathBuf]) -> (Vec<Folder>, Vec<Folder>) {
-    let mut seen = HashSet::new();
-    let (mut found, mut paused) = (Vec::new(), Vec::new());
+/// The places [`candidates`] looks for a database but can't look in, such as a folder's
+/// directory another user owns, each with the reason: each may hold a folder. Only the
+/// root and directories named as Geniuz names a folder's are said, not every directory
+/// someone isn't allowed into (lost+found at the root of a drive, say). A folder in a
+/// directory with any other name, as `folder add` can find one, is left out without a
+/// word when that directory can't be looked in. (A root that can't be listed at all is
+/// named by the scan.)
+fn unsearchable(root: &Path) -> Vec<(PathBuf, String)> {
+    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
+    let mut dirs = vec![root.to_path_buf()];
+    dirs.extend(entries.flatten().map(|e| e.path()).filter(|p| {
+        p.is_dir() && p.file_name().map(|n| is_folder_id(&n.to_string_lossy())).unwrap_or(false)
+    }));
+    dirs.into_iter()
+        .filter_map(|dir| match std::fs::metadata(dir.join(DB_FILE)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound && e.kind() != std::io::ErrorKind::NotADirectory => {
+                Some((dir.clone(), format!("Couldn't look in {}: {}", dir.display(), e)))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Everything in these places: folders in use, those fenced mid-move, and files that
+/// couldn't be opened or read, with the reason.
+fn read_all(roots: &[PathBuf], mut seen: Option<&mut Remembered>) -> (Vec<Folder>, Vec<Folder>, Vec<(PathBuf, String)>) {
+    let mut found_at = HashSet::new();
+    let (mut found, mut paused, mut unreadable) = (Vec::new(), Vec::new(), Vec::new());
     for root in roots {
+        for (dir, why) in unsearchable(root) {
+            if found_at.insert(canonical(&dir)) {
+                unreadable.push((dir, why));
+            }
+        }
         for db in candidates(root) {
-            if !seen.insert(canonical(&db)) {
+            if !found_at.insert(canonical(&db)) {
                 continue;
             }
-            let Ok(conn) = open_read_only(&db) else { continue };
-            let Some(folder) = identity_from(&conn, &db) else { continue };
-            if fenced(&conn) {
-                paused.push(folder);
-            } else {
-                found.push(folder);
+            // A file that is as it was when last read is not opened again.
+            let before = seen.is_some().then(|| remembered::Stamp::of(&db));
+            if let (Some(seen), Some(before)) = (seen.as_deref(), &before) {
+                if let Some(folder) = seen.folder(&db, before) {
+                    found.push(folder);
+                    continue;
+                }
+            }
+            let one = read_one(&db, root);
+            if let (Some(seen), Some(before)) = (seen.as_deref_mut(), before) {
+                seen.keep_folder(&db, before, if let One::Found(f) = &one { Some(f) } else { None });
+            }
+            match one {
+                One::Found(folder) => found.push(folder),
+                One::Paused(folder) => paused.push(folder),
+                One::Unreadable(why) => unreadable.push((db, why)),
+                One::Nothing => {}
             }
         }
     }
-    (found, paused)
+    (found, paused, unreadable)
+}
+
+/// What one file in a place Geniuz reads turned out to be.
+enum One {
+    /// A folder in use.
+    Found(Folder),
+    /// A folder closed for a move: see [`fenced`].
+    Paused(Folder),
+    /// A file that may be a folder and can't be used, with the reason.
+    Unreadable(String),
+    /// Another program's database, which is no folder and says nothing.
+    Nothing,
+}
+
+/// Open one file, read what it is, and close it again before returning.
+fn read_one(db: &Path, root: &Path) -> One {
+    let conn = match open_read_only(db) {
+        Ok(conn) => conn,
+        Err(e) => return One::Unreadable(e),
+    };
+    let Some(folder) = identity_from(&conn, db) else {
+        // Another program's database is no folder and says nothing; a file that
+        // can't be read at all may be one, and is named.
+        if let Err(e) = conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)) {
+            return One::Unreadable(format!("Couldn't read {}: {}", db.display(), e));
+        } else if get_meta(&conn, "product").is_some_and(|p| crate::db::OWN_PRODUCTS.contains(&p.as_str())) {
+            // A store from before folders had identities, which only `add` gives,
+            // and `add` doesn't look inside the data directory, nor take a directory
+            // already on the list again.
+            let why = if db == root.join(DB_FILE) {
+                format!(
+                    "{} has no folder identity yet, as a store from before Geniuz 5.0 has none. `geniuz folder add` \
+                     gives it one, and {} is already on the list: take it off with `geniuz folder remove`, then add it again.",
+                    db.display(),
+                    root.display()
+                )
+            } else {
+                format!(
+                    "{} has no folder identity yet, as a store from before Geniuz 5.0 has none. `geniuz folder add` \
+                     gives it one: add the directory it is in, and if that is inside Geniuz's data directory, move it out first.",
+                    db.display()
+                )
+            };
+            return One::Unreadable(why);
+        }
+        return One::Nothing;
+    };
+    if !is_folder_id(&folder.uuid) {
+        return One::Unreadable(format!("{} has a folder ID Geniuz can't read, so it isn't used.", db.display()));
+    }
+    if fenced(&conn) {
+        One::Paused(folder)
+    } else {
+        One::Found(folder)
+    }
 }
 
 /// Whether two paths are hard links to one file.
@@ -737,7 +1020,24 @@ pub const NO_DEFAULT_FOLDER: &str = "Geniuz 5.0.8 has no default folder: every k
 fn read_dotfile(start: &Path) -> Option<(PathBuf, String)> {
     for dir in start.ancestors() {
         let file = dir.join(DOTFILE);
-        if let Ok(body) = std::fs::read_to_string(&file) {
+        if !followed(&file) {
+            continue;
+        }
+        // Whoever can write to the directory can put something else there after the
+        // check: on Unix it is opened without waiting for a pipe's writer, and what was
+        // opened is checked again before it is read.
+        let mut open = std::fs::OpenOptions::new();
+        open.read(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+        let Ok(opened) = open.open(&file) else { continue };
+        if !opened.metadata().is_ok_and(|m| plain_and_ours(&m)) {
+            continue;
+        }
+        // It holds one name or ID; a few kilobytes is far more than that.
+        let mut body = String::new();
+        let read = std::io::Read::read_to_string(&mut std::io::Read::take(opened, 4096), &mut body);
+        if read.is_ok() {
             let q = body.trim().to_string();
             if !q.is_empty() {
                 return Some((file, q));
@@ -745,6 +1045,39 @@ fn read_dotfile(start: &Path) -> Option<(PathBuf, String)> {
         }
     }
     None
+}
+
+/// Whether a `.geniuz-folder` is one to follow: a plain file, and on Unix this user's
+/// (or the system's), the link to it too if it is one. A parent everyone can write to,
+/// such as /tmp, can hold one another account put there to choose which of this
+/// user's folders is read; a pipe would be waited on for ever, and a device read
+/// without end. Any other is passed over, as if it weren't there.
+fn followed(file: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(file) else { return false };
+    if !plain_and_ours(&meta) {
+        return false;
+    }
+    #[cfg(unix)]
+    if !std::fs::symlink_metadata(file).is_ok_and(|m| ours(&m)) {
+        return false;
+    }
+    true
+}
+
+/// A plain file, and on Unix this user's or the system's.
+fn plain_and_ours(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    if !ours(meta) {
+        return false;
+    }
+    meta.is_file()
+}
+
+#[cfg(unix)]
+fn ours(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let me = unsafe { libc::geteuid() };
+    meta.uid() == me || meta.uid() == 0
 }
 
 fn directory_name(db: &Path) -> String {
@@ -781,8 +1114,21 @@ fn write_atomic(path: &Path, body: &str) -> Result<(), String> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), n));
-    std::fs::write(&tmp, body).map_err(|e| format!("Couldn't write {}: {}", tmp.display(), e))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("Couldn't write {}: {}", path.display(), e))
+    // On disk before the rename: on some file systems a crash after it could otherwise
+    // bring the list back empty, and the folders it names would drop out of every list.
+    std::fs::File::create(&tmp)
+        .and_then(|mut f| {
+            std::io::Write::write_all(&mut f, body.as_bytes())?;
+            f.sync_all()
+        })
+        .map_err(|e| format!("Couldn't write {}: {}", tmp.display(), e))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("Couldn't write {}: {}", path.display(), e))?;
+    // The new name, on disk too.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().and_then(|p| std::fs::File::open(p).ok()) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 mod across;
@@ -790,11 +1136,13 @@ mod archive;
 mod identity;
 mod import;
 mod moving;
+mod remembered;
 
 pub use across::*;
 pub use identity::identity_at;
 pub use import::Imported;
 pub use moving::backup_to;
+pub use remembered::Remembered;
 use identity::*;
 use moving::*;
 

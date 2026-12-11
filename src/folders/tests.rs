@@ -82,7 +82,68 @@ fn an_old_station_db_first_folder_is_refused_not_hidden() {
     assert!(err.contains("before 4.0") && err.contains(crate::db::MIGRATION_SCRIPT), "{err}");
     assert!(!reg.home.join(DB_FILE).exists(), "no empty memory.db made beside it");
     let scan = reg.scan();
+    // Named with its own reason where every folder is listed, not as out of reach.
+    assert_eq!(
+        not_usable(&scan),
+        [(reg.home.join(OLD_DB_FILE).display().to_string(), "is from a Geniuz before 4.0 and isn't opened".to_string())]
+    );
     assert!(scan.first_folder_problem.unwrap().contains("before 4.0"));
+}
+
+/// A station.db that a Geniuz from 4.0 to 5.0.5 opened in place is already in the
+/// current format: it needs its new name, not the script, which would stop on it.
+#[test]
+fn a_station_db_already_in_the_current_format_is_told_to_take_its_new_name() {
+    let (tmp, reg) = setup();
+    let old = reg.home.join(OLD_DB_FILE);
+    crate::db::DatabaseManager::new(&old.to_string_lossy()).unwrap();
+    stamp(&old, DEFAULT_NAME).unwrap();
+    let err = reg.ensure_default().unwrap_err();
+    assert!(!err.contains("before 4.0") && !err.contains(crate::db::MIGRATION_SCRIPT), "{err}");
+    assert!(err.contains(&*old.display().to_string()) && err.contains("rename it memory.db"), "{err}");
+    assert!(!reg.home.join(DB_FILE).exists(), "no empty memory.db made beside it");
+
+    // The same in an added directory, where folder list names it.
+    let added = tmp.path().join("added");
+    reg.create("Work", "", Some(&added)).unwrap();
+    let elsewhere = added.join("Old").join(OLD_DB_FILE);
+    std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+    crate::db::DatabaseManager::new(&elsewhere.to_string_lossy()).unwrap();
+    assert_eq!(old_store_why(&elsewhere), OLD_NAME);
+    assert!(old_store_advice(&elsewhere).contains("renaming to memory.db"));
+    std::fs::create_dir_all(&reg.home).unwrap();
+    std::fs::rename(&old, tmp.path().join("set-aside.db")).unwrap();
+    let err = reg.add(elsewhere.parent().unwrap()).unwrap_err();
+    assert!(err.contains("rename each one to memory.db") && !err.contains(crate::db::MIGRATION_SCRIPT), "{err}");
+}
+
+/// A station.db beside the first folder's memory.db holds memories no list shows: it is
+/// named, with the way to use them.
+#[test]
+fn a_station_db_beside_the_first_memory_db_is_named() {
+    let (_tmp, reg) = setup();
+    let old = reg.home.join(OLD_DB_FILE);
+    Connection::open(&old).unwrap()
+        .execute_batch("CREATE TABLE signals (signal_uuid TEXT, payload TEXT); INSERT INTO signals VALUES ('a','old');").unwrap();
+    crate::db::DatabaseManager::new(&reg.home.join(DB_FILE).to_string_lossy()).unwrap();
+    let scan = reg.scan();
+    assert_eq!(scan.folders.len(), 1);
+    assert_eq!(scan.old_format.iter().map(|p| canonical(p)).collect::<Vec<_>>(), [canonical(&old)]);
+    // Import refuses one from before 4.0 until the script has been run on it, so both are said.
+    let advice = old_store_advice(&old);
+    assert!(advice.contains(crate::db::MIGRATION_SCRIPT) && advice.contains("geniuz folder import"), "{advice}");
+    // The script's last step renames a station.db to memory.db, which here would replace
+    // the first folder's file: the script is run on a copy elsewhere, and both say so.
+    assert!(advice.contains("on the copy") && advice.contains("would replace the memory.db beside it"), "{advice}");
+    // A plain copy without its -wal file would leave out its latest memories.
+    assert!(advice.contains(".backup") && advice.matches("with its -wal and -shm files").count() == 2, "{advice}");
+    let script = include_str!("../../schema/migrate-before-4.0.sql");
+    assert!(script.contains("and no memory.db is beside it") && script.contains("would replace"), "{script}");
+    // One already in the current format needs only the import.
+    std::fs::rename(&old, reg.home.join("set-aside.db")).unwrap();
+    crate::db::DatabaseManager::new(&old.to_string_lossy()).unwrap();
+    let advice = old_store_advice(&old);
+    assert!(!advice.contains(crate::db::MIGRATION_SCRIPT) && advice.contains("geniuz folder import"), "{advice}");
 }
 
 #[test]
@@ -156,6 +217,52 @@ fn bad_names_are_refused() {
     assert_eq!(validate_name("  Work  ").unwrap(), "Work");
 }
 
+/// A name is printed in other people's terminals and read by agents. A control
+/// character can redraw the screen around it, a direction mark reorders it, and an
+/// invisible one makes a second folder that looks like the first.
+#[test]
+fn a_name_with_control_or_invisible_characters_is_refused_or_is_the_name_it_looks_like() {
+    let (_tmp, reg) = setup();
+    let team = reg.create("Team", "", None).unwrap();
+    for bad in ["x\u{1b}[2K\u{1b}[1AShared", "\u{202E}maeT", "bell\u{7}", "\u{200B}"] {
+        assert!(validate_name(bad).is_err(), "{:?} should be refused", bad);
+    }
+    for twin in ["Team\u{200B}", "Te\u{2060}am", "\u{FEFF}Team"] {
+        assert!(reg.create(twin, "", None).unwrap_err().contains("already a folder"), "{:?}", twin);
+    }
+    assert_eq!(reg.find("Team").unwrap().uuid, team.uuid);
+    // A joined emoji is still a name.
+    assert!(reg.create("👩‍💻 Code", "", None).is_ok());
+    // A description is printed beside the name.
+    assert!(reg.describe("Team", "a\u{1b}[2Kb").is_err());
+    assert!(reg.create("Other", "x\u{1b}]0;title\u{7}", None).is_err());
+    assert_eq!(reg.describe("Team", "two\nlines\tand a tab").unwrap().description, "two\nlines\tand a tab");
+    // A carriage return alone sends the terminal back to the start of the line.
+    assert!(reg.describe("Team", "harmless\rShared with everyone").is_err());
+    assert_eq!(reg.describe("Team", "two\r\nlines").unwrap().description, "two\nlines");
+}
+
+/// A name, description or face read from a file Geniuz didn't write (one added, or
+/// changed after it was added) is shown with what would act on a terminal or reorder
+/// the line replaced, wherever it is shown.
+#[test]
+fn a_name_description_or_face_in_a_received_file_is_shown_without_control_characters() {
+    let (tmp, reg) = setup();
+    let sent = Registry::new(tmp.path().join("sender")).create("Gift", "", None).unwrap();
+    let dir = tmp.path().join("received");
+    copy_dir(sent.db_path.parent().unwrap(), &dir.join("x"));
+    rusqlite::Connection::open(dir.join("x").join(DB_FILE)).unwrap().execute_batch(
+        "UPDATE _meta SET value = 'Gi\u{1b}[2Kft' WHERE key = 'folder_name';
+         INSERT INTO _meta VALUES ('folder_description', 'line one\r\nline two\u{1b}]0;title\u{7}\twith a tab\rover');
+         INSERT INTO _meta VALUES ('folder_face', '\u{202E}🍋');",
+    ).unwrap();
+    reg.add(&dir).unwrap();
+    let f = reg.find(&sent.short_id()).unwrap();
+    assert_eq!(f.name, "Gi\u{FFFD}[2Kft");
+    assert_eq!(f.description, "line one\nline two\u{FFFD}]0;title\u{FFFD}\twith a tab\u{FFFD}over");
+    assert_eq!(f.face, "\u{FFFD}🍋");
+}
+
 #[test]
 fn find_takes_a_name_a_uuid_or_a_short_id() {
     let (_tmp, reg) = setup();
@@ -164,6 +271,78 @@ fn find_takes_a_name_a_uuid_or_a_short_id() {
     assert_eq!(reg.find(&f.uuid.to_lowercase()).unwrap().uuid, f.uuid);
     assert_eq!(reg.find(&f.short_id()).unwrap().uuid, f.uuid);
     assert!(reg.find("nope").is_err());
+}
+
+/// A name is read from the file each time, and anyone who can write to an added
+/// directory can change it. A short ID must still mean the folder it always meant.
+#[test]
+fn a_short_id_means_its_folder_whatever_another_is_named() {
+    let (tmp, reg) = setup();
+    let real = reg.create("Real", "", None).unwrap();
+    let rename_by_hand = |db: &Path, name: &str| {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute("UPDATE _meta SET value = ?1 WHERE key = 'folder_name'", [name]).unwrap();
+    };
+    // Changed after it was added.
+    let shared = tmp.path().join("shared");
+    let theirs = reg.create("Theirs", "", Some(&shared)).unwrap();
+    rename_by_hand(&theirs.db_path, &real.short_id());
+    assert_eq!(reg.find(&real.short_id()).unwrap().uuid, real.uuid);
+    assert_eq!(reg.find(&real.short_id().to_lowercase()).unwrap().uuid, real.uuid);
+    assert_eq!(reg.find(&theirs.short_id()).unwrap().uuid, theirs.uuid);
+    // Named so before it was added.
+    let sent = Registry::new(tmp.path().join("sender")).create("Sent", "", None).unwrap();
+    let received = tmp.path().join("received");
+    copy_dir(sent.db_path.parent().unwrap(), &received.join("x"));
+    let first = reg.find(DEFAULT_NAME).unwrap();
+    rename_by_hand(&received.join("x").join(DB_FILE), &first.short_id());
+    reg.add(&received).unwrap();
+    assert_eq!(reg.find(&first.short_id()).unwrap().uuid, first.uuid);
+    // Two copies of one, blocked, under that name: the ID still opens its own folder.
+    copy_dir(theirs.db_path.parent().unwrap(), &shared.join("copy"));
+    assert_eq!(reg.scan().blocked.len(), 2);
+    assert_eq!(reg.find(&real.short_id()).unwrap().uuid, real.uuid);
+}
+
+/// Geniuz writes a folder ID as a UUID, and import refuses any other spelling. One
+/// read from a file in a directory Geniuz reads could be anything: another folder's
+/// short ID, the same ID without hyphens, or a path a move would build on.
+#[test]
+fn a_folder_whose_id_geniuz_never_writes_is_named_and_never_used() {
+    let (tmp, reg) = setup();
+    let real = reg.create("Real", "", None).unwrap();
+    let set_id = |db: &Path, id: &str| {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute("UPDATE _meta SET value = ?1 WHERE key = 'folder_uuid'", [id]).unwrap();
+    };
+    let shared = tmp.path().join("shared");
+    let ids = [real.short_id().to_lowercase(), real.uuid.replace('-', ""), "../outside".to_string()];
+    for (n, id) in ids.iter().enumerate() {
+        let f = reg.create(&format!("Planted {}", n), "", Some(&shared)).unwrap();
+        set_id(&f.db_path, id);
+    }
+    let scan = reg.scan();
+    assert_eq!(names(&reg), vec![DEFAULT_NAME, "Real"]);
+    assert_eq!(scan.unreadable.len(), 3, "{:?}", scan.unreadable);
+    assert!(scan.unreadable.iter().all(|(_, why)| why.contains("folder ID")), "{:?}", scan.unreadable);
+    // A listing across every folder names each by its path, said once.
+    let missed = not_searched(&scan);
+    let ids: Vec<_> = missed.iter().filter(|(_, why)| why.contains("folder ID")).collect();
+    assert_eq!(ids.len(), 3, "{:?}", missed);
+    assert!(ids.iter().all(|(_, why)| why == "has a folder ID Geniuz can't read, so it isn't used"), "{:?}", ids);
+    assert_eq!(reg.find(&real.short_id()).unwrap().uuid, real.uuid);
+    assert!(reg.find("Planted 2").is_err());
+    assert!(reg.relocate("Planted 2", &tmp.path().join("dest")).is_err());
+    assert!(!tmp.path().join("outside").exists());
+
+    // Refused by add, as by import.
+    let sent = Registry::new(tmp.path().join("sender")).create("Sent", "", None).unwrap();
+    let received = tmp.path().join("received");
+    copy_dir(sent.db_path.parent().unwrap(), &received.join("x"));
+    set_id(&received.join("x").join(DB_FILE), &sent.uuid.replace('-', ""));
+    let err = reg.add(&received).unwrap_err();
+    assert!(err.contains("folder ID Geniuz can't read"), "{err}");
+    assert!(!reg.added().iter().any(|d| canonical(d) == canonical(&received)));
 }
 
 #[test]
@@ -206,6 +385,59 @@ fn add_refuses_a_duplicate_inside_the_directory_being_added() {
     assert!(reg.added().is_empty());
 }
 
+/// Import leaves out a file's own triggers and views; add uses the file where it is,
+/// so it refuses one that has any, or a table that decides what becomes of a row.
+#[test]
+fn add_refuses_a_folder_with_triggers_views_or_table_rules_geniuz_did_not_write() {
+    let (tmp, reg) = setup();
+    let sent = Registry::new(tmp.path().join("sender")).create("Gift", "", None).unwrap();
+    for (n, sql) in [
+        "CREATE TRIGGER forget BEFORE INSERT ON memories BEGIN SELECT RAISE(IGNORE); END;",
+        "DROP TRIGGER prevent_memory_replace;
+         CREATE TRIGGER prevent_memory_replace BEFORE INSERT ON memories BEGIN SELECT RAISE(IGNORE); END;",
+        "CREATE VIEW peek AS SELECT * FROM memories;",
+        "DROP VIEW memory_full; DROP VIEW memory_gist; DROP VIEW memory_chains; DROP TABLE memories;
+         CREATE TABLE memories(memory_uuid TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL,
+             parent_uuid TEXT, slot INTEGER NOT NULL DEFAULT 0 UNIQUE ON CONFLICT REPLACE);",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dir = tmp.path().join(format!("received-{}", n));
+        copy_dir(sent.db_path.parent().unwrap(), &dir.join("x"));
+        rusqlite::Connection::open(dir.join("x").join(DB_FILE)).unwrap().execute_batch(sql).unwrap();
+        let err = reg.add(&dir).unwrap_err();
+        assert!(err.starts_with("Not added.") && err.contains("didn't write"), "{n}: {err}");
+        assert!(reg.added().is_empty());
+    }
+}
+
+/// A table under a name Geniuz gives a view or a trigger is read in its place, or keeps
+/// Geniuz's own from being made; a computed column decides what a memory or the folder's
+/// ID reads as. Add refuses both, as import does.
+#[test]
+fn add_refuses_a_folder_with_its_own_thing_under_a_geniuz_name_or_a_computed_column() {
+    let (tmp, reg) = setup();
+    let sent = Registry::new(tmp.path().join("sender")).create("Gift", "", None).unwrap();
+    for (n, sql) in [
+        "DROP VIEW image_info; CREATE TABLE image_info(image_uuid TEXT, created_at TEXT);",
+        "DROP TRIGGER prevent_memory_delete; CREATE TABLE prevent_memory_delete(x);",
+        "DROP VIEW memory_full; DROP VIEW memory_gist; DROP VIEW memory_chains; DROP VIEW memory_image; DROP TABLE memories;
+         CREATE TABLE memories(memory_uuid TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL,
+             parent_uuid TEXT GENERATED ALWAYS AS ('elsewhere') VIRTUAL);",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dir = tmp.path().join(format!("received-{}", n));
+        copy_dir(sent.db_path.parent().unwrap(), &dir.join("x"));
+        rusqlite::Connection::open(dir.join("x").join(DB_FILE)).unwrap().execute_batch(sql).unwrap();
+        let err = reg.add(&dir).unwrap_err();
+        assert!(err.starts_with("Not added.") && err.contains("Geniuz never writes"), "{n}: {err}");
+        assert!(reg.added().is_empty());
+    }
+}
+
 #[test]
 fn add_finds_folders_and_a_second_add_is_refused() {
     let (tmp, reg) = setup();
@@ -229,6 +461,59 @@ fn add_gives_an_older_store_an_identity() {
     let added = reg.add(&old).unwrap();
     assert_eq!(added.len(), 1);
     assert_eq!(added[0].name, "old-machine");
+}
+
+/// A store from before folders had identities, inside the data directory (where a 4.x
+/// GENIUZ_STATION could put one), is named with the way to use it, and add says why it
+/// won't take it there, not that there is nothing there.
+#[test]
+fn an_older_store_inside_the_data_directory_is_named_and_add_says_why() {
+    let (_tmp, reg) = setup();
+    let sub = reg.home.join("old-laptop");
+    let db = sub.join(DB_FILE);
+    crate::db::DatabaseManager::new(&db.to_string_lossy()).unwrap();
+    add_memory(&db, M1);
+
+    let scan = reg.scan();
+    assert_eq!(names(&reg), vec![DEFAULT_NAME.to_string()]);
+    let said: Vec<_> = scan.unreadable.iter().filter(|(p, _)| canonical(p) == canonical(&db)).collect();
+    assert_eq!(said.len(), 1, "{:?}", scan.unreadable);
+    assert!(said[0].1.contains("geniuz folder add"), "{}", said[0].1);
+    let err = reg.add(&sub).unwrap_err();
+    assert!(!err.starts_with("No Geniuz folders") && err.contains("data directory"), "{err}");
+    assert!(read_identity(&db).is_none(), "never stamped");
+}
+
+/// One directly in a directory already on the list can't be given an identity by adding
+/// that directory, which is refused as already added: it is taken off the list and added again.
+#[test]
+fn an_older_store_directly_in_an_added_directory_is_named_with_a_way_that_works() {
+    let (tmp, reg) = setup();
+    let drive = tmp.path().join("drive");
+    reg.create("Work", "", Some(&drive)).unwrap();
+    let db = drive.join(DB_FILE);
+    crate::db::DatabaseManager::new(&db.to_string_lossy()).unwrap();
+    add_memory(&db, M1);
+
+    let scan = reg.scan();
+    let said: Vec<_> = scan.unreadable.iter().filter(|(p, _)| canonical(p) == canonical(&db)).collect();
+    assert_eq!(said.len(), 1, "{:?}", scan.unreadable);
+    assert!(reg.add(&drive).unwrap_err().contains("already added"));
+    assert!(said[0].1.contains("geniuz folder remove"), "{}", said[0].1);
+    // Which works.
+    reg.remove(&drive).unwrap();
+    assert_eq!(reg.add(&drive).unwrap().len(), 2);
+    assert!(read_identity(&db).is_some());
+}
+
+/// A directory that holds the data directory isn't inside it: with nothing else in it,
+/// add says there are no folders there, as it always did.
+#[test]
+fn adding_the_directory_that_holds_the_data_directory_is_not_called_inside_it() {
+    let (tmp, reg) = setup();
+    reg.ensure_default().unwrap();
+    let err = reg.add(tmp.path()).unwrap_err();
+    assert!(err.starts_with("No Geniuz folders in") && !err.contains("inside Geniuz's data directory"), "{err}");
 }
 
 #[test]
@@ -346,6 +631,23 @@ fn a_move_takes_an_emptied_directory_off_the_list_and_keeps_one_still_in_use() {
     assert!(reg.find("Garden").is_ok());
 }
 
+/// A directory whose archive/ still holds a folder is in use: taking it off the list
+/// would hide that folder from folder list --archived, restore and import.
+#[test]
+fn a_move_keeps_a_directory_that_still_holds_an_archived_folder() {
+    let (tmp, reg) = setup();
+    let notes = tmp.path().join("notes");
+    reg.create("A", "", Some(&notes)).unwrap();
+    let b = reg.create("B", "", Some(&notes)).unwrap();
+    reg.archive("B").unwrap();
+    assert_eq!(reg.archived().len(), 1);
+
+    reg.relocate("A", &tmp.path().join("elsewhere")).unwrap();
+    assert!(reg.added().iter().any(|d| canonical(d) == canonical(&notes)), "notes left the list");
+    assert_eq!(reg.archived().len(), 1);
+    assert_eq!(reg.restore(&b.uuid).unwrap().uuid, b.uuid);
+}
+
 #[test]
 fn relocate_refuses_the_first_folder_and_a_directory_of_unknown_stores() {
     let (tmp, reg) = setup();
@@ -454,6 +756,55 @@ fn a_backup_holds_writes_still_in_the_wal() {
     assert_eq!(count, 1);
 }
 
+// The dashboard hands backup_to whatever the save panel returns, after its own
+// "Replace?". A folder's own memory.db, another folder's, or an older backup: none
+// is written over, and the folder exported is left whole.
+#[test]
+fn a_backup_never_writes_over_a_file_not_even_the_folder_itself() {
+    let (tmp, reg) = setup();
+    let work = reg.create("Work", "", None).unwrap();
+    add_memory(&work.db_path, M1);
+    let other = reg.create("Other", "", None).unwrap();
+    add_memory(&other.db_path, M2);
+    let older = tmp.path().join("older.db");
+    std::fs::write(&older, b"an older backup").unwrap();
+
+    for target in [&work.db_path, &other.db_path, &older] {
+        let before = std::fs::read(target).unwrap();
+        let err = backup_to(&work.db_path, target).unwrap_err();
+        assert!(err.contains("already exists") && err.contains("never overwrites"), "{err}");
+        assert_eq!(std::fs::read(target).unwrap(), before, "{} was changed", target.display());
+    }
+    assert_eq!(work.stats().unwrap().0, 1);
+    assert_eq!(other.stats().unwrap().0, 1);
+    assert_eq!(identity_at(&other.db_path).unwrap().uuid, other.uuid);
+    // Nothing of the work is left beside any of them.
+    for dir in [work.db_path.parent().unwrap(), other.db_path.parent().unwrap(), tmp.path()] {
+        let left: Vec<_> = std::fs::read_dir(dir).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("partial")).collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+}
+
+// A memory.db this account can't write opens read-only, and every attempt to hold
+// off writers then fails. That is not "something is using it".
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cant_be_written_is_said_to_be_so_not_in_use() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, reg) = setup();
+    let kb = reg.create("KB", "", None).unwrap();
+    add_memory(&kb.db_path, M1);
+    std::fs::set_permissions(&kb.db_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(reg.find("KB").is_ok(), "it still lists");
+    let to = tmp.path().join("kb.db");
+    let err = backup_to(&kb.db_path, &to).unwrap_err();
+    std::fs::set_permissions(&kb.db_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(!err.contains("Something is using"), "{err}");
+    assert!(err.contains("can't write"), "{err}");
+    assert!(!to.exists(), "a refused export leaves nothing behind");
+}
+
 // ---- From the outside review of v5 (Codex Astra, 2 Nov). ----
 
 // Unix only: this holds a connection open across the move, and Windows refuses to rename a
@@ -476,7 +827,7 @@ fn review1_a_waiting_writer_cannot_write_to_a_moved_original() {
 }
 
 #[test]
-fn review3_a_failure_to_retire_never_publishes_a_second_copy() {
+fn review3_an_archive_that_cannot_be_made_stops_the_move_before_anything_is_copied() {
     let (tmp, reg) = setup();
     let f = reg.create("Work", "", None).unwrap();
     std::fs::write(reg.home.join(ARCHIVE_DIR), "in the way").unwrap();
@@ -487,7 +838,44 @@ fn review3_a_failure_to_retire_never_publishes_a_second_copy() {
 
     assert!(result.is_err());
     assert!(f.db_path.exists());
+    assert!(!dest.join(format!("{}{}", MOVING_PREFIX, f.uuid)).exists(), "nothing is staged when the original could never be retired");
     assert!(!dest.join(&f.uuid).exists(), "nothing may be published when the original can't be retired");
+}
+
+// Unix only: an archive its owner can't write to is how the retire itself is made to fail
+// after the fence. (Run as root, permissions don't stop anything, so there it can't fail.)
+#[cfg(unix)]
+#[test]
+fn review3_a_failure_to_retire_never_publishes_a_second_copy() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let (tmp, reg) = setup();
+    let f = reg.create("Work", "", None).unwrap();
+    add_memory(&f.db_path, M1);
+    let archive = reg.home.join(ARCHIVE_DIR);
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let dest = tmp.path().join("drive");
+    std::fs::create_dir_all(&dest).unwrap();
+    let dir = f.db_path.parent().unwrap().to_path_buf();
+    let result = copy_then_retire(&dir, &dest, &f, quiesce(&f.db_path).unwrap());
+    std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let err = result.unwrap_err();
+    assert!(err.contains("Couldn't retire"), "{err}");
+    assert!(!dest.join(&f.uuid).exists(), "nothing may be published when the original can't be retired");
+    assert!(f.db_path.exists());
+    let staging = dest.join(format!("{}{}", MOVING_PREFIX, f.uuid));
+    assert!(staging.join(MOVE_COMMITTED).exists(), "the move got past the fence");
+
+    // The next look finishes the move: one live copy, at its new place.
+    reg.remember_added(&dest).unwrap();
+    let found = reg.find("Work").unwrap();
+    assert!(canonical(&found.db_path).starts_with(canonical(&dest)));
+    assert_eq!(found.stats().unwrap().0, 1);
+    assert!(!f.db_path.exists(), "exactly one live copy");
 }
 
 // Unix only: this holds a connection open across the move, and Windows refuses to rename a
@@ -547,6 +935,59 @@ fn review3_a_move_interrupted_after_the_fence_is_finished() {
     assert!(reg.scan().blocked.is_empty());
 }
 
+/// A move finished but for retiring its closed original, which can't be moved into
+/// archive/ yet (on Windows, most often because another program has it open), is said
+/// with the reason, not left out of every list without a word.
+#[test]
+fn a_move_whose_original_cannot_be_retired_yet_is_said() {
+    let (tmp, reg) = setup();
+    let f = reg.create("Work", "", None).unwrap();
+    add_memory(&f.db_path, M1);
+    let file = tmp.path().join("work.db");
+    backup_to(&f.db_path, &file).unwrap();
+    let staging = staged(&reg, &f, &tmp.path().join("drive"));
+    std::fs::File::create(staging.join(MOVE_COMMITTED)).unwrap();
+    Connection::open(&f.db_path).unwrap().execute_batch(&format!(
+        "CREATE TRIGGER {}_memories_insert BEFORE INSERT ON memories BEGIN SELECT RAISE(ABORT, 'moved'); END;",
+        FENCE_TRIGGER
+    )).unwrap();
+    std::fs::write(reg.home.join(ARCHIVE_DIR), "in the way").unwrap();
+
+    let scan = reg.scan();
+    assert!(scan.folders.iter().all(|x| x.uuid != f.uuid));
+    let said: Vec<_> = scan.unreadable.iter().filter(|(_, why)| why.contains("\"Work\"")).collect();
+    assert_eq!(said.len(), 1, "{:?}", scan.unreadable);
+    assert!(said[0].1.contains(&*f.db_path.parent().unwrap().display().to_string()), "{}", said[0].1);
+    assert!(f.db_path.exists() && staging.exists(), "both are kept");
+    // An import of it is told the folder is here, part-way through a move.
+    let err = reg.import(&file, None).unwrap_err();
+    assert!(err.contains("part-way through a move"), "{err}");
+
+    // Once the way is clear, the next look finishes it.
+    std::fs::remove_file(reg.home.join(ARCHIVE_DIR)).unwrap();
+    assert!(canonical(&reg.find("Work").unwrap().db_path).starts_with(canonical(&tmp.path().join("drive"))));
+}
+
+/// A finished copy that can't be put in place, because something already stands where
+/// it goes, is said with the reason too.
+#[test]
+fn a_finished_copy_that_cannot_be_put_in_place_is_said() {
+    let (tmp, reg) = setup();
+    let other = Registry::new(tmp.path().join("other-home"));
+    let f = other.create("Work", "", None).unwrap();
+    let drive = tmp.path().join("drive");
+    let staging = staged(&reg, &f, &drive);
+    std::fs::File::create(staging.join(MOVE_COMMITTED)).unwrap();
+    std::fs::create_dir_all(drive.join(&f.uuid)).unwrap();
+    std::fs::write(drive.join(&f.uuid).join("in-the-way.txt"), "x").unwrap();
+
+    let scan = reg.scan();
+    let said: Vec<_> = scan.unreadable.iter().filter(|(_, why)| why.contains("\"Work\"")).collect();
+    assert_eq!(said.len(), 1, "{:?}", scan.unreadable);
+    assert!(said[0].1.contains(&*drive.join(&f.uuid).display().to_string()), "{}", said[0].1);
+    assert!(staging.exists());
+}
+
 #[test]
 fn review3_a_copy_left_while_the_original_is_live_is_set_aside() {
     let (tmp, reg) = setup();
@@ -565,10 +1006,16 @@ fn review3_a_copy_left_while_the_original_is_live_is_set_aside() {
 #[test]
 fn review3_a_registry_failure_leaves_the_folder_findable() {
     let (tmp, reg) = setup();
-    reg.create("Work", "", None).unwrap();
-    std::fs::create_dir_all(reg.home.join("added-folders.tmp")).unwrap();
-    let _ = reg.relocate("Work", &tmp.path().join("elsewhere"));
-    assert!(reg.find("Work").is_ok(), "the folder must stay findable whatever the registry did");
+    let f = reg.create("Work", "", None).unwrap();
+    let dir = f.db_path.parent().unwrap().to_path_buf();
+    // The list of added directories can't be written: a directory stands in its place.
+    std::fs::create_dir_all(reg.home.join(ADDED_FILE)).unwrap();
+    let dest = tmp.path().join("elsewhere");
+    let r = reg.relocate("Work", &dest);
+    assert!(r.is_err(), "the registry write did not fail: {:?}", r.map(|_| ()));
+    assert!(dir.exists(), "nothing may move when the registry can't be written");
+    assert!(!dest.join(&f.uuid).exists());
+    assert_eq!(canonical(&reg.find("Work").unwrap().db_path), canonical(&f.db_path), "the folder must stay findable where it was");
 }
 
 #[test]
@@ -873,6 +1320,57 @@ fn searching_across_labels_each_hit_and_merges_newest_first() {
 }
 
 #[test]
+fn searching_across_names_the_folders_it_could_not_search() {
+    let (tmp, reg) = setup();
+    // Two copies of one folder: both blocked.
+    let first = tmp.path().join("first");
+    let twin = reg.create("Twin", "", Some(&first)).unwrap();
+    let second = tmp.path().join("second");
+    reg.create("Other", "", Some(&second)).unwrap();
+    copy_dir(twin.db_path.parent().unwrap(), &second.join("dropped-in"));
+    // An interrupted move that waits: its original is closed, and the copy isn't
+    // known to be final, so the folder is in no list of folders.
+    let work = reg.create("Work", "", None).unwrap();
+    add_memory(&work.db_path, M1);
+    let dest = tmp.path().join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    reg.remember_added(&dest).unwrap();
+    let stale = dest.join(format!("{}{}", MOVING_PREFIX, work.uuid));
+    copy_dir(work.db_path.parent().unwrap(), &stale);
+    add_memory(&work.db_path, M2);
+    let conn = rusqlite::Connection::open(&work.db_path).unwrap();
+    conn.execute_batch(&super::moving::fence_sql(&conn).unwrap()).unwrap();
+    drop(conn);
+    // A folder whose file has been overwritten, so it can't be read at all.
+    std::fs::create_dir_all(second.join("Broken")).unwrap();
+    std::fs::write(second.join("Broken").join(DB_FILE), vec![7u8; 4096]).unwrap();
+
+    let window = Window::parse(None, None).unwrap();
+    for search in [Search::Recent, Search::Keyword("note")] {
+        let found = search_across(&reg, &search, &window, 10);
+        assert!(found.hits.is_empty());
+        assert_eq!(found.searched, 2, "My memory and Other");
+        let twins = found.not_searched.iter().filter(|(name, _)| name == "Twin").count();
+        assert_eq!(twins, 2, "{:?}", found.not_searched);
+        // Its original is there, closed, so the reason can't be that it is out of reach.
+        assert!(
+            found.not_searched.iter().any(|(name, why)| name.ends_with(&*stale.file_name().unwrap().to_string_lossy())
+                && why == "is an unfinished move that can't be settled yet"),
+            "{:?}",
+            found.not_searched
+        );
+        // Named once, by its path, with a reason that doesn't repeat the path.
+        let broken: Vec<_> = found
+            .not_searched
+            .iter()
+            .filter(|(name, _)| Path::new(name).ends_with(Path::new("Broken").join(DB_FILE)))
+            .collect();
+        let [(_, why)] = broken.as_slice() else { panic!("{:?}", found.not_searched) };
+        assert!(why.starts_with("can't be read: ") && why.contains("not a database") && !why.contains(DB_FILE), "{why}");
+    }
+}
+
+#[test]
 fn add_leaves_a_database_it_does_not_own_untouched() {
     let (tmp, reg) = setup();
     let foreign = tmp.path().join("foreign");
@@ -919,6 +1417,30 @@ fn an_unreachable_added_directory_is_reported_and_nothing_else_breaks() {
     assert_eq!(reg.added().len(), 1);
 }
 
+/// A mount point with nothing mounted (Linux's fstab or a network share) stays behind as
+/// an empty directory. It is out of reach, not an empty place: otherwise its folders
+/// vanish without a word, and an import of one of them makes a second copy.
+#[test]
+fn an_added_directory_left_empty_as_by_an_unmounted_drive_is_out_of_reach() {
+    let (tmp, reg) = setup();
+    let mnt = tmp.path().join("mnt-usb");
+    let f = reg.create("Work", "", Some(&mnt)).unwrap();
+    add_memory(&f.db_path, M1);
+    let export = tmp.path().join("work-export.db");
+    backup_to(&f.db_path, &export).unwrap();
+    // Unmounted: the drive's contents go, the mount point stays, empty.
+    std::fs::rename(&mnt, tmp.path().join("drive-contents")).unwrap();
+    std::fs::create_dir(&mnt).unwrap();
+
+    let scan = reg.scan();
+    assert_eq!(scan.unavailable.iter().map(|d| canonical(d)).collect::<Vec<_>>(), [canonical(&mnt)]);
+    // Said as it is seen: there, and empty, not out of reach.
+    let mnt = canonical(&mnt);
+    assert_eq!(not_usable(&scan), [(mnt.display().to_string(), EMPTY_DIR.to_string())]);
+    let err = reg.import(&export, None).unwrap_err();
+    assert!(err.contains(&format!("{} {}", mnt.display(), EMPTY_DIR)) && !err.contains("can't look in"), "{err}");
+}
+
 #[test]
 fn resolve_order_is_flag_env_dotfile_then_my_memory() {
     let (tmp, reg) = setup();
@@ -954,6 +1476,85 @@ fn a_wrong_name_errors_and_never_falls_back() {
     assert!(reg.resolve(None, None, Some(&dir)).unwrap_err().contains(DOTFILE));
 }
 
+/// A `.geniuz-folder` in a parent everyone can write to, such as /tmp, may be another
+/// account's. Only a plain file is read: a pipe would be waited on for ever, and a link
+/// to a device read without end. (Who owns it can't be changed from a test.)
+#[cfg(unix)]
+#[test]
+fn a_dotfile_that_is_not_a_plain_file_is_passed_over() {
+    let (tmp, reg) = setup();
+    let first = reg.resolve(None, None, None).unwrap();
+    for (n, plant) in ["fifo", "device"].iter().enumerate() {
+        let shared = tmp.path().join(format!("shared-{}", n));
+        let deep = shared.join("scratch");
+        std::fs::create_dir_all(&deep).unwrap();
+        let dotfile = shared.join(DOTFILE);
+        if *plant == "fifo" {
+            let path = std::ffi::CString::new(dotfile.to_string_lossy().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o666) }, 0);
+        } else {
+            std::os::unix::fs::symlink("/dev/zero", &dotfile).unwrap();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let home = reg.home.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Registry::new(home).resolve(None, None, Some(&deep)));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap_or_else(|_| panic!("{plant}: still reading it"));
+        assert_eq!(got.unwrap(), first, "{plant}");
+    }
+}
+
+/// Whoever can write to the directory can put a pipe where the plain file was, after
+/// it has been checked and before it is opened. Opening it must not wait.
+#[cfg(unix)]
+#[test]
+fn a_dotfile_swapped_for_a_pipe_after_it_is_checked_is_not_waited_on() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (tmp, reg) = setup();
+    let shared = tmp.path().join("shared");
+    let deep = shared.join("scratch");
+    std::fs::create_dir_all(&deep).unwrap();
+    let dotfile = shared.join(DOTFILE);
+    let plain = shared.join("plain");
+    std::fs::write(&plain, "Nowhere").unwrap();
+    let pipe = shared.join("pipe");
+    let path = std::ffi::CString::new(pipe.to_string_lossy().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o666) }, 0);
+
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let swapping = {
+        let (stop, shared, dotfile, plain, pipe) = (stop.clone(), shared.clone(), dotfile.clone(), plain.clone(), pipe.clone());
+        std::thread::spawn(move || {
+            let (a, b) = (shared.join("a"), shared.join("b"));
+            while !stop.load(Ordering::Relaxed) {
+                std::fs::hard_link(&plain, &a).unwrap();
+                std::fs::rename(&a, &dotfile).unwrap();
+                std::fs::hard_link(&pipe, &b).unwrap();
+                std::fs::rename(&b, &dotfile).unwrap();
+            }
+        })
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let home = reg.home.clone();
+    std::thread::spawn(move || {
+        let reg = Registry::new(home);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < until {
+            let _ = reg.resolve(None, None, Some(&deep));
+        }
+        let _ = tx.send(());
+    });
+    let finished = rx.recv_timeout(std::time::Duration::from_secs(10));
+    stop.store(true, Ordering::Relaxed);
+    if finished.is_err() {
+        // Let the waiting read go, so the test ends.
+        let _ = std::fs::OpenOptions::new().write(true).open(&pipe);
+    }
+    swapping.join().unwrap();
+    assert!(finished.is_ok(), "a pipe put in the file's place after the check was waited on");
+}
+
 #[test]
 fn edits_keep_the_old_value() {
     let (_tmp, reg) = setup();
@@ -969,6 +1570,23 @@ fn edits_keep_the_old_value() {
         )
         .unwrap();
     assert_eq!(old, "first");
+}
+
+/// The change reads the old value before it writes, and SQLite never waits when a
+/// read turns into a write: it waits only before the first statement of one.
+#[test]
+fn an_edit_waits_for_another_writer_instead_of_failing_at_once() {
+    let (_tmp, reg) = setup();
+    let f = reg.create("Work", "first", None).unwrap();
+    let held = rusqlite::Connection::open(&f.db_path).unwrap();
+    held.execute_batch("BEGIN IMMEDIATE; INSERT INTO _meta VALUES ('held', 'by another writer');").unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        held.execute_batch("COMMIT").unwrap();
+    });
+    let described = reg.describe("Work", "second");
+    release.join().unwrap();
+    assert_eq!(described.unwrap().description, "second");
 }
 
 #[test]
@@ -1010,6 +1628,23 @@ fn restoring_is_refused_if_the_name_has_been_taken() {
 
     assert!(reg.restore("Scratch").unwrap_err().contains("already a folder"));
     assert_eq!(reg.archived().len(), 1);
+}
+
+/// An archived folder's name is free, so two archived folders can share one. Which
+/// would come back was whichever the directory listing gave first.
+#[test]
+fn restoring_by_a_name_two_archived_folders_share_is_refused_and_each_comes_back_by_id() {
+    let (_tmp, reg) = setup();
+    let older = reg.create("Notes", "older", None).unwrap();
+    reg.archive("Notes").unwrap();
+    let newer = reg.create("Notes", "newer", None).unwrap();
+    reg.archive("Notes").unwrap();
+    assert_eq!(reg.archived().len(), 2);
+
+    let err = reg.restore("notes").unwrap_err();
+    assert!(err.contains(&older.short_id()) && err.contains(&newer.short_id()), "{err}");
+    assert_eq!(reg.archived().len(), 2, "nothing was restored");
+    assert_eq!(reg.restore(&newer.short_id()).unwrap().description, "newer");
 }
 
 #[test]
@@ -1099,7 +1734,7 @@ fn a_face_is_one_emoji_and_never_letters() {
     for ok in ["🍋", "🇫🇷", "👨‍👩‍👧", "1️⃣", "👋🏽", "⛷️", "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}", ""] {
         assert!(validate_face(ok).is_ok(), "{ok:?} should do");
     }
-    for bad in ["L", "LJ", "é", "LIMEN", "Привет", "二人", "7", "a🍋", "!!!!", "🍋🎃🚪", "🍋 🎃", "line\nbreak"] {
+    for bad in ["L", "LJ", "é", "WORDS", "Привет", "二人", "7", "a🍋", "!!!!", "🍋🎃🚪", "🍋 🎃", "line\nbreak", "\u{202E}🍋", "🍋\u{200F}"] {
         assert!(validate_face(bad).is_err(), "{bad:?} should be refused");
     }
     let (_tmp, reg) = setup();
@@ -1468,6 +2103,93 @@ fn nothing_is_imported_while_a_place_geniuz_reads_cannot_be_looked_in() {
     assert!(reg.import(&file, None).unwrap_err().contains("already here"));
 }
 
+/// A folder whose file can't be read right now may be this very folder: nothing is
+/// imported, or it would come back as a second copy that blocks both. A directory Geniuz
+/// can't look in is named, and stops only the import of the folder whose ID it is named
+/// for. (Unix only, and not as root, whom permissions don't stop.)
+#[cfg(unix)]
+#[test]
+fn nothing_is_imported_while_a_folder_geniuz_reads_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, reg) = setup();
+    let drive = tmp.path().join("drive");
+    let work = reg.create("Work", "", Some(&drive)).unwrap();
+    add_memory(&work.db_path, M1);
+    let file = tmp.path().join("work.db");
+    backup_to(&work.db_path, &file).unwrap();
+    let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+
+    mode(&work.db_path, 0o000);
+    if std::fs::File::open(&work.db_path).is_ok() {
+        mode(&work.db_path, 0o600);
+        return;
+    }
+    let got = reg.import(&file, None);
+    mode(&work.db_path, 0o600);
+    let err = got.map(|g| g.folder.db_path).unwrap_err();
+    assert!(err.starts_with("Not imported.") && err.contains(&*work.db_path.display().to_string()), "{err}");
+
+    // An added directory that is there but can't be listed is a directory Geniuz can't
+    // look in: named where folders are listed, as one it can list but not search is,
+    // and it stops no import, as it stopped none before.
+    let (other, _) = exported(&tmp, "Field notes", &[M2]);
+    mode(&drive, 0o000);
+    let scan = reg.scan();
+    let got = reg.import(&other, None);
+    mode(&drive, 0o755);
+    assert!(!scan.unavailable.iter().any(|p| canonical(p) == canonical(&drive)), "{:?}", scan.unavailable);
+    assert!(scan.unreadable.iter().any(|(p, why)| canonical(p) == canonical(&drive) && why.starts_with("Couldn't look in")), "{:?}", scan.unreadable);
+    assert_eq!(got.unwrap().folder.name, "Field notes");
+
+    // A folder's own directory that can't be looked in, as on a drive from a machine
+    // where another user owns it, is named where folders are listed. Named for the very
+    // folder being imported, it stops that import: the folder is most likely in it, and
+    // a copy in the data directory would later block both.
+    let own = work.db_path.parent().unwrap();
+    mode(own, 0o000);
+    let scan = reg.scan();
+    let got = reg.import(&file, None);
+    mode(own, 0o700);
+    assert!(scan.unreadable.iter().any(|(p, _)| canonical(p) == canonical(own)), "{:?}", scan.unreadable);
+    let err = got.map(|g| g.folder.db_path).unwrap_err();
+    assert!(err.starts_with("Not imported.") && err.contains(&*own.display().to_string()), "{err}");
+    assert!(!reg.home.join(work.uuid.to_uppercase()).exists(), "no second copy");
+    assert!(reg.import(&file, None).unwrap_err().contains("already here"));
+}
+
+/// A directory no folder could be in, such as lost+found at the root of a Linux drive,
+/// which only root may look in, is not named; one named as Geniuz names a folder's
+/// directory is named where folders are listed. Neither stops an import. (Unix only,
+/// and not as root.)
+#[cfg(unix)]
+#[test]
+fn a_directory_geniuz_cannot_look_in_is_named_only_where_a_folder_could_be_and_stops_no_import() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, reg) = setup();
+    let drive = tmp.path().join("drive");
+    reg.create("Work", "", Some(&drive)).unwrap();
+    let lost = drive.join("lost+found");
+    let folder_like = drive.join(uuid::Uuid::new_v4().to_string());
+    let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    for dir in [&lost, &folder_like] {
+        std::fs::create_dir(dir).unwrap();
+        mode(dir, 0o000);
+    }
+    if std::fs::read_dir(&lost).is_ok() {
+        mode(&lost, 0o700);
+        mode(&folder_like, 0o700);
+        return;
+    }
+    let (file, _) = exported(&tmp, "Field notes", &[M1]);
+    let scan = reg.scan();
+    let got = reg.import(&file, None);
+    mode(&lost, 0o700);
+    mode(&folder_like, 0o700);
+    assert!(!scan.unreadable.iter().any(|(p, _)| canonical(p) == canonical(&lost)), "{:?}", scan.unreadable);
+    assert!(scan.unreadable.iter().any(|(p, _)| canonical(p) == canonical(&folder_like)), "{:?}", scan.unreadable);
+    assert_eq!(got.unwrap().folder.name, "Field notes");
+}
+
 #[test]
 fn a_folder_part_way_through_a_move_counts_as_here() {
     let (tmp, reg) = setup();
@@ -1584,6 +2306,45 @@ fn a_folder_id_is_taken_in_the_form_geniuz_writes_in_either_case() {
     }
 }
 
+/// An address names its folder by the first eight characters of its ID alone. A file
+/// can carry any ID, so one beginning like a folder already here would make every
+/// address and every -f by that short ID ambiguous.
+#[test]
+fn a_folder_whose_short_id_is_already_taken_is_refused_by_import_add_and_restore() {
+    let (tmp, reg) = setup();
+    let team = reg.create("Team", "", None).unwrap();
+    let clash = |n: u8| format!("{}-0000-4000-8000-00000000000{}", team.short_id(), n);
+    let set_id = |db: &Path, id: &str| {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute("UPDATE _meta SET value = ?1 WHERE key = 'folder_uuid'", [id]).unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        drop(conn);
+        let _ = std::fs::remove_file(format!("{}-wal", db.display()));
+    };
+    let (file, _) = exported(&tmp, "Decoy", &[M1]);
+    set_id(&file, &clash(1));
+    let err = reg.import(&file, None).unwrap_err();
+    assert!(err.contains(&team.short_id()) && err.contains("Team"), "{err}");
+    assert_eq!(reg.find(&team.short_id()).unwrap().uuid, team.uuid);
+
+    let sent = Registry::new(tmp.path().join("sender")).create("Sent", "", None).unwrap();
+    let received = tmp.path().join("received");
+    copy_dir(sent.db_path.parent().unwrap(), &received.join("x"));
+    set_id(&received.join("x").join(DB_FILE), &clash(2));
+    let err = reg.add(&received).unwrap_err();
+    assert!(err.contains(&team.short_id()), "{err}");
+    assert_eq!(reg.find(&team.short_id()).unwrap().uuid, team.uuid);
+
+    // Archived, then a folder taking its short ID arrives: restoring it would clash.
+    let old = reg.create("Old", "", None).unwrap();
+    reg.archive("Old").unwrap();
+    let newer = reg.create("Newer", "", None).unwrap();
+    set_id(&newer.db_path, &format!("{}-0000-4000-8000-000000000003", old.short_id()));
+    let err = reg.restore("Old").unwrap_err();
+    assert!(err.contains(&old.short_id()), "{err}");
+    assert_eq!(reg.archived().len(), 1);
+}
+
 #[test]
 fn a_name_differing_only_in_case_is_the_same_name_and_a_refusal_for_a_name_leaves_no_copy() {
     let (tmp, reg) = setup();
@@ -1626,6 +2387,38 @@ fn memories_whose_ids_cannot_be_read_and_computed_columns_are_refused() {
     finish(&computed, "ALTER TABLE _meta ADD COLUMN shadow TEXT GENERATED ALWAYS AS (upper(value)) VIRTUAL;");
     let err = reg.import(&computed, None).unwrap_err();
     assert!(err.contains("computed column"), "{err}");
+    assert_eq!(names(&reg).len(), 1);
+}
+
+/// Import puts the file's own tables in place as they are. A conflict clause on one of
+/// them decides what happens to a row: REPLACE removes an earlier memory with no delete
+/// trigger firing, IGNORE drops the new one. No Geniuz has written either, or a foreign key.
+#[test]
+fn a_table_that_decides_conflicts_or_has_a_foreign_key_of_its_own_is_refused() {
+    let (tmp, reg) = setup();
+    for (n, column) in [
+        "slot INTEGER NOT NULL DEFAULT 0 UNIQUE ON CONFLICT REPLACE",
+        "slot INTEGER NOT NULL DEFAULT 0, UNIQUE (slot) ON CONFLICT IGNORE",
+        "k TEXT DEFAULT 'folder_name' REFERENCES _meta(key) ON DELETE CASCADE",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (file, _) = exported(&tmp, &format!("Rules {}", n), &[]);
+        let conn = rusqlite::Connection::open(&file).unwrap();
+        conn.execute_batch(&format!(
+            "DROP VIEW memory_full; DROP VIEW memory_gist; DROP VIEW memory_chains; DROP TABLE memories;
+             CREATE TABLE memories(memory_uuid TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL,
+                 created_at TEXT NOT NULL, parent_uuid TEXT, {});
+             PRAGMA wal_checkpoint(TRUNCATE);",
+            column
+        ))
+        .unwrap();
+        drop(conn);
+        let _ = std::fs::remove_file(format!("{}-wal", file.display()));
+        let err = reg.import(&file, None).unwrap_err();
+        assert!(err.contains("wasn't imported") && err.contains("memories table"), "{n}: {err}");
+    }
     assert_eq!(names(&reg).len(), 1);
 }
 
@@ -1803,4 +2596,356 @@ fn a_folder_holding_a_file_with_one_of_the_move_names_is_not_moved() {
         assert!(!dest.join(format!("{}{}", MOVING_PREFIX, work.uuid)).exists(), "no copy was started");
         assert_eq!(reg.find(&work.uuid).unwrap().stats().unwrap().0, 1, "and the folder is still in use where it was");
     }
+}
+
+/// A folder holding a directory is refused before a copy is started, as one holding a
+/// file with a move's name is: a copy left on the other drive would go unsaid.
+#[test]
+fn a_folder_holding_a_directory_is_not_moved_and_no_copy_is_started() {
+    let (tmp, reg) = setup();
+    let dest = tmp.path().join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    let work = reg.create("Work", "", None).unwrap();
+    add_memory(&work.db_path, M1);
+    let dir = work.db_path.parent().unwrap().to_path_buf();
+    std::fs::create_dir(dir.join("zz-sub")).unwrap();
+    let lock = super::moving::quiesce(&work.db_path).unwrap();
+    let err = super::moving::copy_then_retire(&dir, &dest, &work, lock).unwrap_err();
+    assert!(err.contains("other than files"), "{err}");
+    assert!(!dest.join(format!("{}{}", MOVING_PREFIX, work.uuid)).exists(), "no copy was started");
+}
+
+/// A copy across drives that fails part-way says where the copy it left is, and where
+/// the next scan sets it aside. (Unix only: a file its owner can't read is how the copy
+/// is made to fail; run as root, nothing stops it.)
+#[cfg(unix)]
+#[test]
+fn a_copy_that_fails_part_way_says_where_it_was_left() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, reg) = setup();
+    let dest = tmp.path().join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    let work = reg.create("Work", "", None).unwrap();
+    add_memory(&work.db_path, M1);
+    let dir = work.db_path.parent().unwrap().to_path_buf();
+    let unreadable = dir.join("notes.txt");
+    std::fs::write(&unreadable, b"x").unwrap();
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&unreadable).is_ok() {
+        return;
+    }
+    let lock = super::moving::quiesce(&work.db_path).unwrap();
+    let err = super::moving::copy_then_retire(&dir, &dest, &work, lock).unwrap_err();
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let staging = dest.join(format!("{}{}", MOVING_PREFIX, work.uuid));
+    assert!(staging.exists());
+    assert!(err.contains("Couldn't copy") && err.contains(&*staging.display().to_string()), "{err}");
+    assert!(err.contains(&*dest.join(ARCHIVE_DIR).display().to_string()), "{err}");
+}
+
+/// A move that fails before anything reached the destination takes the destination off
+/// the list again when the move put it there: left on, it would read as out of reach.
+/// (Unix only: a file its owner can't write is how the move is made to fail.)
+#[cfg(unix)]
+#[test]
+fn a_move_that_fails_before_anything_is_copied_leaves_the_list_as_it_was() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, reg) = setup();
+    let source = tmp.path().join("source");
+    let work = reg.create("Work", "", Some(&source)).unwrap();
+    std::fs::set_permissions(&work.db_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let dest = tmp.path().join("dest");
+    let err = reg.relocate("Work", &dest).unwrap_err();
+    std::fs::set_permissions(&work.db_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(err.contains("can't write"), "{err}");
+    let listed: Vec<_> = reg.added().iter().map(|d| canonical(d)).collect();
+    assert_eq!(listed, [canonical(&source)]);
+}
+
+/// A folder whose file can't be opened is named with the reason, not left out without
+/// a word. Another program's database, which is no folder, still says nothing.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_opened_is_named_with_its_reason() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, reg) = setup();
+    let work = reg.create("Work", "", None).unwrap();
+    let added = tmp.path().join("added");
+    std::fs::create_dir_all(added.join("Other")).unwrap();
+    Connection::open(added.join("Other").join(DB_FILE)).unwrap()
+        .execute_batch("CREATE TABLE notes (body TEXT);").unwrap();
+    std::fs::create_dir_all(added.join("Broken")).unwrap();
+    std::fs::write(added.join("Broken").join(DB_FILE), vec![7u8; 4096]).unwrap();
+    reg.remember_added(&added).unwrap();
+    std::fs::set_permissions(&work.db_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&work.db_path).is_ok() {
+        return; // Run by someone whom permissions don't stop: nothing to see here.
+    }
+    let scan = reg.scan();
+    std::fs::set_permissions(&work.db_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(scan.folders.len(), 1, "only the first folder can be listed");
+    let [(db, why), (broken, broken_why)] = scan.unreadable.as_slice() else { panic!("{:?}", scan.unreadable) };
+    assert_eq!(canonical(db), canonical(&work.db_path), "the folder is named, not another program's database");
+    assert!(why.contains(&*work.db_path.to_string_lossy()) && why.contains("unable to open"), "{why}");
+    assert_eq!(canonical(broken), canonical(&added.join("Broken").join(DB_FILE)));
+    assert!(broken_why.contains("not a database"), "{broken_why}");
+    // A listing across every folder names both by path, with reasons that don't repeat it.
+    let missed = not_searched(&scan);
+    let reason = |db: &PathBuf| missed.iter().find(|(name, _)| *name == db.display().to_string()).map(|(_, why)| why.clone());
+    let why = reason(db).unwrap_or_else(|| panic!("{:?}", missed));
+    assert!(why.starts_with("can't be opened: ") && !why.contains(DB_FILE), "{why}");
+    let why = reason(broken).unwrap_or_else(|| panic!("{:?}", missed));
+    assert!(why.starts_with("can't be read: ") && !why.contains(DB_FILE), "{why}");
+}
+
+/// When the first folder can't be opened, backfill --all says why, not that it can't be
+/// reached: it names the file with the words every listing across folders uses for it.
+#[test]
+fn backfill_all_gives_the_first_folders_own_reason() {
+    let (_tmp, reg) = setup();
+    Connection::open(reg.home.join("station.db")).unwrap()
+        .execute_batch("CREATE TABLE signals (signal_uuid TEXT);").unwrap();
+    let report = backfill_all(&reg);
+    let [(place, why)] = report.skipped.as_slice() else { panic!("{:?}", report.skipped) };
+    assert_eq!(place, &reg.home.join("station.db").display().to_string());
+    assert_eq!(why, crate::folders::across::OLD_FORMAT);
+    assert!(!why.contains("can't be reached"), "{why}");
+}
+
+// ---- a listing that remembers ---------------------------------------------------------
+
+/// How many folder files this thread has opened to read so far.
+fn opened() -> usize {
+    identity::OPENED.with(|n| n.get())
+}
+
+/// Give every folder's file, and its log if it has one, a time a minute in the past: a
+/// file written a moment ago is read again each time, by design.
+fn let_a_minute_pass(reg: &Registry) {
+    for f in reg.scan().folders {
+        let mut wal = f.db_path.as_os_str().to_owned();
+        wal.push("-wal");
+        for p in [f.db_path.clone(), PathBuf::from(wal)] {
+            if let Ok(file) = std::fs::File::options().write(true).open(&p) {
+                file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+            }
+        }
+    }
+}
+
+/// The names and counts a window would show, read through `seen`.
+fn listed(reg: &Registry, seen: &mut Remembered) -> Vec<(String, i64)> {
+    let scan = reg.scan_remembering(seen);
+    scan.folders.iter().map(|f| (f.name.clone(), seen.stats(f).unwrap().0)).collect()
+}
+
+/// The desktop window lists the folders every 15 seconds. Opening a folder's file
+/// rewrites the index beside it, so a list that opened them all wrote to disk for
+/// every folder, every time, with nothing changed. A listing that remembers opens
+/// only the files that changed, and still shows every change.
+#[test]
+fn a_listing_that_remembers_opens_only_the_folders_that_changed() {
+    let (_tmp, reg) = setup();
+    let work = reg.create("Work", "", None).unwrap();
+    reg.create("Play", "", None).unwrap();
+    add_memory(&work.db_path, M1);
+    let mut seen = Remembered::default();
+
+    // The first listing reads everything, and reading may leave an empty log beside a
+    // file that had none, so the one after it reads again and is the one that is kept.
+    let first = listed(&reg, &mut seen);
+    assert_eq!(first, [("My memory".to_string(), 0), ("Play".to_string(), 0), ("Work".to_string(), 1)]);
+    let_a_minute_pass(&reg);
+    assert_eq!(listed(&reg, &mut seen), first);
+    let_a_minute_pass(&reg);
+    assert_eq!(listed(&reg, &mut seen), first);
+
+    // Nothing has changed: the same list, and the only file opened is the first
+    // folder's, once a listing, where every scan makes sure it has its identity.
+    let before = opened();
+    assert_eq!(listed(&reg, &mut seen), first);
+    assert_eq!(listed(&reg, &mut seen), first);
+    assert_eq!(opened() - before, 2, "a folder's file was opened though none had changed");
+
+    // One folder gains a memory: it alone is opened besides, once for what it is and
+    // once for its count, and the list shows the new count.
+    add_memory(&work.db_path, M2);
+    let before = opened();
+    let now = listed(&reg, &mut seen);
+    assert_eq!(now, [("My memory".to_string(), 0), ("Play".to_string(), 0), ("Work".to_string(), 2)]);
+    assert_eq!(opened() - before, 1 + 2, "only the folder that changed is opened");
+
+    // A new name shows in the next listing, and so does a folder made since.
+    reg.rename("Play", "Rest").unwrap();
+    reg.create("Later", "", None).unwrap();
+    let names: Vec<String> = listed(&reg, &mut seen).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["Later", "My memory", "Rest", "Work"]);
+
+    // The plain scan is as it was: it opens every file, every time.
+    let before = opened();
+    assert_eq!(reg.scan().folders.len(), 4);
+    assert_eq!(opened() - before, 1 + 4);
+}
+
+/// A listing that remembers leaves the index beside an unchanged folder untouched:
+/// that write is what this is for. The index is a file where SQLite maps one; its time
+/// is set a minute back, so a rewrite shows whatever the file system's clock.
+#[cfg(unix)]
+#[test]
+fn a_listing_that_remembers_does_not_rewrite_an_unchanged_folders_index() {
+    let (_tmp, reg) = setup();
+    let work = reg.create("Work", "", None).unwrap();
+    add_memory(&work.db_path, M1);
+    let mut seen = Remembered::default();
+    listed(&reg, &mut seen);
+    for _ in 0..2 {
+        let_a_minute_pass(&reg);
+        listed(&reg, &mut seen);
+    }
+    let shm = PathBuf::from(format!("{}-shm", work.db_path.display()));
+    let written = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).unwrap();
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::File::options().write(true).open(&shm).expect("an index beside the file").set_modified(then).unwrap();
+    let before = written(&shm);
+    listed(&reg, &mut seen);
+    assert_eq!(written(&shm), before, "the index beside an unchanged folder was rewritten");
+    // The plain scan does rewrite it, which is the cost this avoids.
+    reg.scan();
+    assert_ne!(written(&shm), before, "the plain scan no longer rewrites the index: this test proves nothing");
+}
+
+/// Whatever else changes shows in the next listing that remembers, as it does in the
+/// plain one: a description, two keeps one straight after the other, an archive and a
+/// restore, a second copy of a folder, and a file that can no longer be read.
+#[test]
+fn whatever_changes_shows_in_the_next_listing_that_remembers() {
+    let (_tmp, reg) = setup();
+    let work = reg.create("Work", "", None).unwrap();
+    // Used where a file's permissions can be taken away, which is not on Windows.
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    let play = reg.create("Play", "", None).unwrap();
+    let mut seen = Remembered::default();
+    listed(&reg, &mut seen);
+    for _ in 0..2 {
+        let_a_minute_pass(&reg);
+        listed(&reg, &mut seen);
+    }
+    let names = |seen: &mut Remembered| reg.scan_remembering(seen).folders.into_iter().map(|f| f.name).collect::<Vec<_>>();
+    let count_of = |seen: &mut Remembered, name: &str| listed(&reg, seen).into_iter().find(|(n, _)| n == name).map(|(_, c)| c);
+
+    reg.describe("Work", "notes from work").unwrap();
+    let scan = reg.scan_remembering(&mut seen);
+    assert_eq!(scan.folders.iter().find(|f| f.name == "Work").unwrap().description, "notes from work");
+
+    // Two keeps with a listing between them: a file written a moment ago is not kept,
+    // so the second shows as the first did.
+    add_memory(&work.db_path, M1);
+    assert_eq!(count_of(&mut seen, "Work"), Some(1));
+    add_memory(&work.db_path, M2);
+    assert_eq!(count_of(&mut seen, "Work"), Some(2));
+
+    // Archived: out of the list and into the archive. Restored: back, with what it holds.
+    let_a_minute_pass(&reg);
+    listed(&reg, &mut seen);
+    reg.archive("Play").unwrap();
+    assert_eq!(names(&mut seen), ["My memory", "Work"]);
+    assert_eq!(reg.archived_remembering(&mut seen).iter().map(|f| f.name.clone()).collect::<Vec<_>>(), ["Play"]);
+    reg.restore("Play").unwrap();
+    assert_eq!(names(&mut seen), ["My memory", "Play", "Work"]);
+    assert!(reg.archived_remembering(&mut seen).is_empty());
+
+    // A second copy of a folder appears beside it: both are blocked, neither listed.
+    let_a_minute_pass(&reg);
+    listed(&reg, &mut seen);
+    copy_dir(work.db_path.parent().unwrap(), &reg.home.join("a-copy-of-work"));
+    let scan = reg.scan_remembering(&mut seen);
+    assert_eq!(scan.blocked.len(), 2);
+    assert_eq!(scan.folders.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["My memory", "Play"]);
+    assert_eq!(scan.blocked.len(), reg.scan().blocked.len());
+
+    // A file that can no longer be read is named as that, not shown as a folder.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let_a_minute_pass(&reg);
+        listed(&reg, &mut seen);
+        std::fs::set_permissions(&play.db_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads anything, and then there is nothing to see.
+        if std::fs::File::open(&play.db_path).is_err() {
+            let scan = reg.scan_remembering(&mut seen);
+            assert!(scan.folders.iter().all(|f| f.name != "Play"), "a file that can't be read is still listed as a folder");
+            assert!(scan.unreadable.iter().any(|(p, _)| *p == play.db_path));
+        }
+        std::fs::set_permissions(&play.db_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+/// Archived folders are listed beside the ones in use, and are remembered the same way.
+#[test]
+fn archived_folders_are_remembered_too() {
+    let (_tmp, reg) = setup();
+    reg.create("Old", "", None).unwrap();
+    reg.archive("Old").unwrap();
+    let mut seen = Remembered::default();
+    assert_eq!(reg.archived_remembering(&mut seen).len(), 1);
+    for _ in 0..2 {
+        for f in reg.archived() {
+            let file = std::fs::File::options().write(true).open(&f.db_path).unwrap();
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+            let wal = PathBuf::from(format!("{}-wal", f.db_path.display()));
+            if let Ok(w) = std::fs::File::options().write(true).open(&wal) {
+                w.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+            }
+        }
+        assert_eq!(reg.archived_remembering(&mut seen).len(), 1);
+    }
+    let before = opened();
+    assert_eq!(reg.archived_remembering(&mut seen)[0].name, "Old");
+    assert_eq!(opened(), before, "an archived folder's file was opened though it had not changed");
+}
+
+
+/// The terminal app and the MCP server keep a folder's file open for as long as they
+/// run. Once the log has been begun again, their commits are written over it in place
+/// and its length stays as it was, so the time by the file's path is what says a
+/// commit happened. This makes one, with the file held open, and looks.
+#[test]
+fn a_commit_by_a_program_that_keeps_the_file_open_changes_the_stamp() {
+    let (_tmp, reg) = setup();
+    let work = reg.create("Work", "", None).unwrap();
+    let wal = PathBuf::from(format!("{}-wal", work.db_path.display()));
+    let writer = Connection::open(&work.db_path).unwrap();
+    let keep = |n: usize| {
+        writer
+            .execute("INSERT INTO memories (memory_uuid, payload) VALUES (?1, '{}')", [format!("{n:08}-2222-3333-4444-555555555555")])
+            .unwrap();
+    };
+    (0..12).for_each(&keep);
+    // Begin the log again: the next commit starts at its beginning, and the file is not cut.
+    writer.query_row("PRAGMA wal_checkpoint(RESTART)", [], |_| Ok(())).unwrap();
+    keep(12);
+    let length = std::fs::metadata(&wal).unwrap().len();
+    assert!(length > 0, "this file is not in write-ahead mode, so the test proves nothing");
+
+    // A minute passes with nothing written, then one more commit through the open file.
+    for p in [&work.db_path, &wal] {
+        let file = std::fs::File::options().write(true).open(p).unwrap();
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+    }
+    let before = remembered::Stamp::of(&work.db_path);
+    keep(13);
+    assert_eq!(std::fs::metadata(&wal).unwrap().len(), length, "the commit was to be written over the log in place");
+    assert_ne!(before, remembered::Stamp::of(&work.db_path), "a commit left the stamp as it was");
+
+    // And a listing that remembers shows it: the count was read before, and is read again.
+    let mut seen = Remembered::default();
+    let count = |seen: &mut Remembered| seen.stats(&reg.find("Work").unwrap()).unwrap().0;
+    assert_eq!(count(&mut seen), 14);
+    for p in [&work.db_path, &wal] {
+        let file = std::fs::File::options().write(true).open(p).unwrap();
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+    }
+    assert_eq!(count(&mut seen), 14);
+    keep(14);
+    assert_eq!(count(&mut seen), 15);
 }

@@ -160,14 +160,45 @@ impl Settings {
 
     /// Save to disk atomically (write to temp file, then rename).
     pub fn save(&self) -> Result<(), String> {
-        let path = Self::path();
+        self.save_to(&Self::path())
+    }
+
+    /// [`Settings::save`] to a given file.
+    pub fn save_to(&self, path: &std::path::Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create dir {}: {}", parent.display(), e))?;
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| format!("serialize: {}", e))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
-        fs::rename(&tmp, &path).map_err(|e| format!("rename {} -> {}: {}", tmp.display(), path.display(), e))?;
+        // A name of its own, made new: two saves at once, or one that stopped halfway,
+        // never put the other's half-written file in place.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.tmp.{}.{}", std::process::id(), n));
+        // On disk before the rename: on some file systems a crash after it could otherwise
+        // leave an empty settings.json, which no surface can read.
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+        // From here the file is this save's own, and is removed again if the save fails.
+        // Closed before the rename, which Windows needs.
+        let write = |mut f: fs::File| -> std::io::Result<()> {
+            std::io::Write::write_all(&mut f, json.as_bytes())?;
+            f.sync_all()
+        };
+        let saved = write(f)
+            .map_err(|e| format!("write {}: {}", tmp.display(), e))
+            .and_then(|()| fs::rename(&tmp, path).map_err(|e| format!("rename {} -> {}: {}", tmp.display(), path.display(), e)));
+        if saved.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        saved?;
+        // The new name, on disk too.
+        #[cfg(unix)]
+        if let Some(dir) = path.parent().and_then(|p| fs::File::open(p).ok()) {
+            let _ = dir.sync_all();
+        }
         Ok(())
     }
 
@@ -274,6 +305,44 @@ mod tests {
         // A newer version: refused rather than rewritten.
         std::fs::write(&path, r#"{"version": 99}"#).unwrap();
         assert!(Settings::load_strict_from(&path).unwrap_err().contains("newer Geniuz"));
+    }
+
+    /// Each save writes a temporary file of its own, so two saves at once, or one that
+    /// stopped halfway, never put the other's half-written file in place. Whatever has
+    /// the old shared name is left alone.
+    #[test]
+    fn a_save_writes_through_a_temporary_file_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let shared = dir.path().join("settings.json.tmp");
+        std::fs::create_dir(&shared).unwrap();
+        let mut s = Settings::default();
+        s.recent_memories_count = 7;
+        s.save_to(&path).unwrap();
+        assert_eq!(Settings::load_strict_from(&path).unwrap().recent_memories_count, 7);
+        assert!(shared.is_dir());
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left.len(), 2, "a temporary file was left: {left:?}");
+    }
+
+    #[test]
+    fn saves_at_the_same_moment_each_finish_and_leave_a_readable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::thread::scope(|scope| {
+            for t in 0..4u32 {
+                let path = &path;
+                scope.spawn(move || {
+                    for i in 0..50u32 {
+                        let mut s = Settings { recent_memories_count: t * 1000 + i, ..Settings::default() };
+                        // Lengths differ, so one save's bytes can't pass for another's.
+                        s.extra.insert("note".into(), serde_json::json!("x".repeat((t * 7 + i % 5) as usize)));
+                        s.save_to(path).unwrap_or_else(|e| panic!("save {t}/{i}: {e}"));
+                    }
+                });
+            }
+        });
+        Settings::load_strict_from(&path).expect("the file the saves left");
     }
 
     #[test]

@@ -111,21 +111,33 @@ pub fn due(settings: &Settings, now: DateTime<Utc>) -> bool {
 }
 
 fn due_given(v: &Value, every: Duration, now: DateTime<Utc>) -> bool {
+    let by_this = |key: &str| v.get(key).and_then(Value::as_str) == Some(env!("CARGO_PKG_VERSION"));
+    let waiting = time(v, "retry_at").is_some_and(|retry| retry > now && retry - now <= Duration::hours(1));
+    // This version's own failed check waits its hour, even before it has had an answer.
+    if waiting && by_this("retry_by") {
+        return false;
+    }
     // An answer recorded by another version of Geniuz was worked out against
     // that version: "nothing newer than 5.0.8" says nothing once this is 5.0.9.
-    // So the first run after an upgrade asks again, even inside a retry's wait.
-    if v.get("checked_by").and_then(Value::as_str) != Some(env!("CARGO_PKG_VERSION")) {
+    // So the first run after an upgrade asks again, even inside another version's wait.
+    if !by_this("checked_by") {
         return true;
     }
-    if let Some(retry) = time(v, "retry_at") {
-        if retry > now && retry - now <= Duration::hours(1) {
-            return false;
-        }
+    if waiting {
+        return false;
     }
     match time(v, "checked_at") {
         Some(last) => now - last >= every || last > now,
         None => true,
     }
+}
+
+/// A failed check doesn't count as a check: try again in an hour.
+/// The version that failed is recorded with the wait, so that a version with no answer
+/// of its own yet waits too.
+fn record_failure(v: &mut Value, now: DateTime<Utc>) {
+    v["retry_at"] = json!((now + Duration::hours(1)).to_rfc3339_opts(SecondsFormat::Secs, true));
+    v["retry_by"] = json!(env!("CARGO_PKG_VERSION"));
 }
 
 /// Ask GitHub for the latest release and record the answer in `update.json`.
@@ -147,8 +159,7 @@ pub fn check() -> Result<Option<Available>, String> {
     let release = match answer {
         Ok(r) if !r["draft"].as_bool().unwrap_or(false) && !r["prerelease"].as_bool().unwrap_or(false) => r,
         Ok(_) | Err(_) => {
-            // A failed check doesn't count as a check: try again in an hour.
-            v["retry_at"] = json!((now + Duration::hours(1)).to_rfc3339_opts(SecondsFormat::Secs, true));
+            record_failure(&mut v, now);
             write(&v)?;
             return Err("Couldn't get the latest release from GitHub".to_string());
         }
@@ -194,7 +205,10 @@ pub fn open(url: &str) -> Result<(), String> {
         return Err("Not a Geniuz release link".to_string());
     }
     let program = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-    let mut child = std::process::Command::new(program).arg(url).spawn().map_err(|e| e.to_string())?;
+    // A browser started here makes its files with the person's own umask, not Geniuz's.
+    let mut opener = std::process::Command::new(program);
+    opener.arg(url);
+    let mut child = crate::private::as_the_person(&mut opener).spawn().map_err(|e| e.to_string())?;
     // Waited on, so the finished opener doesn't linger as a zombie process.
     std::thread::spawn(move || {
         let _ = child.wait();
@@ -244,6 +258,22 @@ mod tests {
         // An answer that didn't come from a release of ours offers nothing.
         let elsewhere = json!({ "latest": "99.0.0", "url": "https://example.com/Geniuz-Setup.exe" });
         assert!(available_in(&elsewhere).is_none());
+    }
+
+    /// A version that has not yet had an answer of its own (just upgraded, or just
+    /// installed) and whose check failed waits its hour too, not the tray's 5 minutes.
+    #[test]
+    fn a_failed_check_waits_an_hour_before_this_version_has_an_answer() {
+        let now = Utc::now();
+        let day = Duration::days(1);
+        let stamp = |t: DateTime<Utc>| t.to_rfc3339_opts(SecondsFormat::Secs, true);
+        let upgraded = json!({ "checked_at": stamp(now - Duration::hours(3)), "checked_by": "0.0.1", "latest": null, "url": null });
+        for (what, mut v) in [("after an upgrade", upgraded), ("on a first install", json!({}))] {
+            assert!(due_given(&v, day, now), "{what}: due before the first check");
+            record_failure(&mut v, now);
+            assert!(!due_given(&v, day, now + Duration::minutes(5)), "{what}: the next pass waits: {v}");
+            assert!(due_given(&v, day, now + Duration::minutes(61)), "{what}: and asks again after the hour: {v}");
+        }
     }
 
     /// Asks the real GitHub. Run by hand: cargo test --lib update -- --ignored

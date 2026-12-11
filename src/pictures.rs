@@ -108,15 +108,23 @@ pub fn prepare(bytes: &[u8]) -> Result<Picture, String> {
     limits.max_image_width = Some(16_384);
     limits.max_image_height = Some(16_384);
     limits.max_alloc = Some(384 * 1024 * 1024);
+    // The JPEG decoder paints what is missing from a file cut short grey, and calls the
+    // picture whole.
+    if reader.format() == Some(image::ImageFormat::Jpeg) && jpeg_is_cut_off(bytes) {
+        return Err("That JPEG is cut off: the file ends before its picture does, as when a download or a copy didn't finish.".to_string());
+    }
     reader.limits(limits);
-    let mut decoder = reader.into_decoder().map_err(|_| NOT_AN_IMAGE.to_string())?;
+    // The size is checked as the decoder is made (for some formats as the file's
+    // header is read), and again as the pixels are.
+    let unreadable = |e: image::ImageError| match e {
+        image::ImageError::Limits(_) => "That image is too large to read: more than 16,384 pixels on a side, or more pixels than Geniuz will hold at once.".to_string(),
+        _ => NOT_AN_IMAGE.to_string(),
+    };
+    let mut decoder = reader.into_decoder().map_err(unreadable)?;
     // A phone photo is stored sideways with a note saying which way is up. WebP
     // output drops the note, so turn the pixels now.
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut im = DynamicImage::from_decoder(decoder).map_err(|e| match e {
-        image::ImageError::Limits(_) => "That image is too large to read: more than 16,384 pixels on a side, or more pixels than Geniuz will hold at once.".to_string(),
-        _ => NOT_AN_IMAGE.to_string(),
-    })?;
+    let mut im = DynamicImage::from_decoder(decoder).map_err(unreadable)?;
     im.apply_orientation(orientation);
 
     let (w, h) = (im.width(), im.height());
@@ -146,6 +154,62 @@ pub fn prepare(bytes: &[u8]) -> Result<Picture, String> {
     }
     let sha256 = sha256_hex(&data);
     Ok(Picture { data, width, height, sha256 })
+}
+
+/// Whether a JPEG's bytes run out before its end marker. Its parts are followed by
+/// their lengths, and each scan's coded data to the marker after it, so a thumbnail's
+/// own end marker inside the EXIF part is passed over, and whatever follows the end
+/// (a phone's motion photo puts a video there) is not looked at. What this can't make
+/// out is left to the decoder.
+fn jpeg_is_cut_off(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(&[0xFF, 0xD8]) {
+        return false;
+    }
+    let mut i = 2;
+    loop {
+        // A marker: 0xFF, perhaps more 0xFF as fill, then its code.
+        if i >= bytes.len() {
+            return true;
+        }
+        if bytes[i] != 0xFF {
+            return false;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        let Some(&code) = bytes.get(i) else { return true };
+        i += 1;
+        match code {
+            0xD9 => return false,
+            // Markers with nothing after them.
+            0x01 | 0xD0..=0xD7 => continue,
+            _ => {}
+        }
+        let Some(len) = bytes.get(i..i + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize) else { return true };
+        if len < 2 {
+            return false;
+        }
+        i += len;
+        if code == 0xDA {
+            // A scan's coded data, to the next marker. In it a 0xFF is followed by 0x00
+            // or a restart marker.
+            loop {
+                if i >= bytes.len() {
+                    return true;
+                }
+                if bytes[i] == 0xFF {
+                    match bytes.get(i + 1) {
+                        None => return true,
+                        Some(0x00) | Some(0xD0..=0xD7) => i += 2,
+                        Some(0xFF) => i += 1,
+                        Some(_) => break,
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -194,6 +258,50 @@ mod tests {
         let mut cut = png(400, 300);
         cut.truncate(60);
         assert!(prepare(&cut).is_err());
+    }
+
+    fn jpeg(w: u32, h: u32) -> Vec<u8> {
+        let im = image::RgbImage::from_fn(w, h, |x, y| image::Rgb([(x % 251) as u8, (y % 241) as u8, 20]));
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgb8(im)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Jpeg)
+            .unwrap();
+        out
+    }
+
+    /// A JPEG cut off inside its picture data, as by a download that didn't finish, is
+    /// refused: the decoder would paint what is missing grey and call it whole. A whole
+    /// one is read, also with data after its end, as a phone's motion photo carries.
+    #[test]
+    fn a_jpeg_cut_off_is_refused_not_stored_grey() {
+        let full = jpeg(400, 300);
+        assert!(prepare(&full).is_ok());
+        for keep in [full.len() / 2, full.len() - 40] {
+            let r = prepare(&full[..keep]).map(|p| format!("kept, {} x {}", p.width, p.height));
+            assert!(r.as_ref().is_err_and(|e| e.contains("cut off")), "{keep} of {} bytes: {r:?}", full.len());
+        }
+        let mut trailer = full.clone();
+        trailer.extend_from_slice(b"\0\0\0\x18ftypmp42 and the video after it");
+        assert!(prepare(&trailer).is_ok());
+        // A thumbnail's own end marker, in the EXIF part, doesn't make a cut file whole.
+        let with_thumb = [&full[..2], &b"\xFF\xE1\x00\x0CExif\0\0\xFF\xD8\xFF\xD9"[..], &full[2..]].concat();
+        assert!(prepare(&with_thumb).is_ok());
+        assert!(prepare(&with_thumb[..with_thumb.len() / 2]).unwrap_err().contains("cut off"));
+    }
+
+    /// A file can claim any canvas. One more than 16,384 pixels on a side is refused
+    /// before its pixels are read; one of exactly that is read.
+    #[test]
+    fn a_canvas_longer_than_the_limit_on_a_side_is_refused() {
+        assert!(prepare(&png(16_384, 1)).is_ok());
+        assert!(prepare(&png(1, 16_384)).is_ok());
+        assert!(prepare(&png(16_385, 1)).is_err());
+        assert!(prepare(&png(1, 16_385)).is_err());
+        // Said as too large, not as something Geniuz can't read.
+        for (w, h) in [(16_385, 1), (1, 16_385)] {
+            let e = prepare(&png(w, h)).unwrap_err();
+            assert!(e.contains("too large"), "{w} x {h}: {e}");
+        }
     }
 
     #[test]

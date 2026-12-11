@@ -45,28 +45,26 @@ impl Registry {
     /// reads. A `.moved-` directory is the original of a folder that moved to
     /// another drive, not an archived folder: it duplicates one in use.
     pub fn archived(&self) -> Vec<Folder> {
+        self.archived_with(None)
+    }
+
+    /// The same, opening an archived folder's file only when it has changed since
+    /// `seen` last read it. See [`Remembered`].
+    pub fn archived_remembering(&self, seen: &mut Remembered) -> Vec<Folder> {
+        self.archived_with(Some(seen))
+    }
+
+    fn archived_with(&self, mut seen: Option<&mut Remembered>) -> Vec<Folder> {
         let mut roots = vec![self.home.clone()];
         roots.extend(self.added());
-        let mut out = Vec::new();
-        for root in roots {
-            let Ok(entries) = std::fs::read_dir(root.join(ARCHIVE_DIR)) else { continue };
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.contains(MOVED_MARK) || name.contains(ABANDONED_MARK) {
-                    continue;
-                }
-                let db = entry.path().join(DB_FILE);
-                if let Some(folder) = read_identity(&db) {
-                    out.push(folder);
-                }
-            }
-        }
+        let mut out: Vec<Folder> = roots.iter().flat_map(|root| archived_in(root, seen.as_deref_mut())).collect();
         out.sort_by_key(|f| f.name.to_lowercase());
         out
     }
 
     /// Bring an archived folder back to where it was. Refused if that would
-    /// duplicate a folder in use, by UUID or by name.
+    /// duplicate a folder in use, by UUID, short ID or name, or if more than one
+    /// archived folder answers to the query.
     pub fn restore(&self, query: &str) -> Result<Folder, String> {
         self.with_registry_lock(|| self.restore_unlocked(query))
     }
@@ -74,14 +72,39 @@ impl Registry {
     pub(super) fn restore_unlocked(&self, query: &str) -> Result<Folder, String> {
         let q = query.trim().to_lowercase();
         let archived = self.archived();
-        let folder = archived
+        // IDs first, as find does. An archived folder's name is free, so two archived
+        // folders can share one (or a short ID): then neither is guessed at.
+        let by_id: Vec<_> = archived.iter().filter(|f| f.uuid.to_lowercase() == q).collect();
+        let by_short: Vec<_> = archived
             .iter()
-            .find(|f| {
-                name_key(&f.name) == name_key(query)
-                    || f.uuid.to_lowercase() == q
-                    || (q.len() == SHORT_ID && f.uuid.to_lowercase().starts_with(&q))
-            })
-            .ok_or_else(|| format!("No archived folder called \"{}\".", query))?;
+            .filter(|f| q.len() == SHORT_ID && f.uuid.to_lowercase().starts_with(&q))
+            .collect();
+        // Folders a short ID can't tell apart are told apart by their whole IDs.
+        let (matches, whole) = if !by_id.is_empty() {
+            (by_id, true)
+        } else if !by_short.is_empty() {
+            (by_short, true)
+        } else {
+            (archived.iter().filter(|f| name_key(&f.name) == name_key(query)).collect(), false)
+        };
+        let folder = match matches.as_slice() {
+            [one] => *one,
+            [] => return Err(format!("No archived folder called \"{}\".", query)),
+            many => {
+                let which: Vec<String> = many
+                    .iter()
+                    .map(|f| if whole { f.uuid.clone() } else { format!("{} (created {})", f.short_id(), f.created) })
+                    .collect();
+                return Err(format!(
+                    "More than one archived folder matches \"{}\": {}. Restore one by its ID.",
+                    query,
+                    which.join(", ")
+                ));
+            }
+        };
+        if !is_folder_id(&folder.uuid) {
+            return Err(format!("Not restored. {} has a folder ID Geniuz can't read.", folder.db_path.display()));
+        }
 
         let scan = self.scan();
         let same_id = |u: &str| u.eq_ignore_ascii_case(&folder.uuid);
@@ -92,6 +115,16 @@ impl Registry {
             return Err(format!(
                 "Not restored. The same folder is in use at {}.",
                 other.db_path.display()
+            ));
+        }
+        // An address names a folder by the first eight characters of its ID alone.
+        let short = folder.short_id();
+        let same_short = |u: &str| u.chars().take(SHORT_ID).collect::<String>().eq_ignore_ascii_case(&short);
+        let mut taken = scan.folders.iter().map(|f| (&f.name, &f.uuid)).chain(scan.blocked.iter().map(|b| (&b.name, &b.uuid)));
+        if let Some((name, _)) = taken.find(|(_, u)| same_short(u)) {
+            return Err(format!(
+                "Not restored. Its ID begins with {}, as the ID of {} does, and an address names a folder by those eight characters alone.",
+                short, name
             ));
         }
         if scan.folders.iter().any(|f| name_key(&f.name) == name_key(&folder.name)) {
@@ -113,4 +146,32 @@ impl Registry {
         std::fs::rename(dir, &target).map_err(|e| format!("Couldn't move {}: {}", dir.display(), e))?;
         self.find(&folder.uuid)
     }
+}
+
+/// The folders archived in one place Geniuz reads, which can be restored.
+pub(super) fn archived_in(root: &Path, mut seen: Option<&mut Remembered>) -> Vec<Folder> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(root.join(ARCHIVE_DIR)) else { return out };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.contains(MOVED_MARK) || name.contains(ABANDONED_MARK) {
+            continue;
+        }
+        let db = entry.path().join(DB_FILE);
+        let before = seen.is_some().then(|| remembered::Stamp::of(&db));
+        if let (Some(seen), Some(before)) = (seen.as_deref(), &before) {
+            if let Some(folder) = seen.archived(&db, before) {
+                out.push(folder);
+                continue;
+            }
+        }
+        let read = read_identity(&db);
+        if let (Some(seen), Some(before)) = (seen.as_deref_mut(), before) {
+            seen.keep_archived(&db, before, read.as_ref());
+        }
+        if let Some(folder) = read {
+            out.push(folder);
+        }
+    }
+    out
 }

@@ -12,8 +12,12 @@
 --        sqlite3 old.db "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='signals';"
 --   4. Run this script:
 --        sqlite3 old.db < schema/migrate-before-4.0.sql
---   5. If the file is called station.db, rename it memory.db (and its -wal and -shm
---      files, if any, before anything opens it).
+--   5. If the file is called station.db and no memory.db is beside it, rename it
+--      memory.db (and its -wal and -shm files, if any, before anything opens it).
+--      A memory.db beside it is another folder, perhaps in use, and renaming over it
+--      would replace it: leave this file's name as it is, bring it in with
+--      `geniuz folder import /path/to/station.db` in place of step 6, then move it
+--      out of that directory.
 --   6. Open it with Geniuz, which adds the current views and triggers:
 --        GENIUZ_DB=/path/to/memory.db geniuz status
 --      then `geniuz recall -l 3` to see the newest memories are there.
@@ -24,6 +28,8 @@
 --        sqlite3 old.db "DROP VIEW IF EXISTS memory_chains; ALTER TABLE memories RENAME COLUMN signal_uuid TO memory_uuid;"
 --        sqlite3 old.db "ALTER TABLE memory_embeddings RENAME COLUMN signal_uuid TO memory_uuid;"
 --   (the second only if memory_embeddings has a signal_uuid column; check it the same way).
+-- If that prints 0 too, the file is already in the current format (a later Geniuz brought
+-- it forward when it opened it): don't run this script, and go straight on to step 5.
 -- If any step fails, stop and restore the backup: nothing else is changed.
 
 -- Stop at the first error, so nothing is half done: the transaction rolls back.

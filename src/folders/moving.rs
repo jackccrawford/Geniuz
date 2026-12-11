@@ -43,25 +43,34 @@ impl Registry {
         }
 
         // Put the destination on the list first. If that fails, nothing has moved.
-        // If a later step fails, an extra directory on the list does no harm.
+        // If a later step fails before anything reached the destination, it comes off
+        // the list again when this move put it there: left on, empty, it reads as out of
+        // reach. A copy left there keeps it on, so the next scan finds and sets it aside.
         let was_added_directly = self.added().iter().any(|d| canonical(d) == canonical(&dir));
         self.remember_added_unlocked(&dest)?;
+        let staging = dest.join(format!("{}{}", MOVING_PREFIX, folder.uuid));
+        let unlist = |e: String| {
+            if !known && !staging.exists() && !target.exists() {
+                let _ = self.remove_unlocked(&dest);
+            }
+            e
+        };
 
-        let lock = quiesce(&folder.db_path)?;
+        let lock = quiesce(&folder.db_path).map_err(unlist)?;
         let left_behind = match std::fs::rename(&dir, &target) {
             Ok(()) => {
                 drop(lock);
                 None
             }
             Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-                Some(copy_then_retire(&dir, &dest, &folder, lock)?)
+                Some(copy_then_retire(&dir, &dest, &folder, lock).map_err(unlist)?)
             }
             Err(_) => {
                 // Windows won't rename a directory holding an open file. Nothing
                 // has been lost, because the -wal file moves with the directory.
                 drop(lock);
                 std::fs::rename(&dir, &target)
-                    .map_err(|e| format!("Couldn't move {}: {}{}", dir.display(), e, held_open_hint(&e, false)))?;
+                    .map_err(|e| unlist(format!("Couldn't move {}: {}{}", dir.display(), e, held_open_hint(&e, false))))?;
                 None
             }
         };
@@ -70,11 +79,11 @@ impl Registry {
             let _ = self.remove_unlocked(&dir);
         }
         // The directory it moved out of stays on the list only while it still
-        // holds a folder. Otherwise the list keeps an empty entry, which reads
-        // as "unavailable" the day someone deletes that directory.
+        // holds a folder, in use or archived. Otherwise the list keeps an empty
+        // entry, which reads as "unavailable" the day someone deletes that directory.
         if let Some(old_parent) = dir.parent() {
             let listed = self.added().iter().any(|d| canonical(d) == canonical(old_parent));
-            if listed && candidates(old_parent).is_empty() {
+            if listed && candidates(old_parent).is_empty() && super::archive::archived_in(old_parent, None).is_empty() {
                 let _ = self.remove_unlocked(old_parent);
             }
         }
@@ -96,13 +105,77 @@ fn held_open_hint(e: &std::io::Error, finishes_later: bool) -> &'static str {
     }
 }
 
-/// Write a complete backup of a live database to one file: flush the `-wal`
+/// Write a complete backup of a live database to a new file: flush the `-wal`
 /// file and hold off writers first, since a plain copy can miss what is in it.
 /// The backup is a file to keep, not a folder to use: it carries the same UUIDs,
 /// so `add` refuses it while the original is present.
+///
+/// Never over a file that is already there: a backup that replaced an older backup
+/// by accident is worse than an error, and a copy onto a folder's own memory.db,
+/// or another folder's, would empty or replace that folder.
 pub fn backup_to(db: &Path, target: &Path) -> Result<u64, String> {
+    // Take the name first, in one step that fails if anything is there: looking and
+    // then copying would let a file that appeared in between be written over.
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(target) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(format!(
+                "{} already exists, and an export never overwrites a file. Choose another name.",
+                target.display()
+            ))
+        }
+        Err(e) => return Err(format!("Couldn't write {}: {}", target.display(), e)),
+    }
+    // Copy beside it, and put the whole file in place only when it is complete, so a
+    // copy that fails leaves nothing behind to block the next try.
+    let partial = target.with_file_name(format!(
+        ".{}.partial-{}",
+        target.file_name().and_then(|n| n.to_str()).unwrap_or("export"),
+        std::process::id()
+    ));
+    let done = copy_into_new(db, &partial).and_then(|bytes| {
+        std::fs::rename(&partial, target).map(|_| bytes).map_err(|e| {
+            let _ = std::fs::remove_file(&partial);
+            format!("Couldn't finish {}: {}", target.display(), e)
+        })
+    });
+    if done.is_err() {
+        let _ = std::fs::remove_file(target);
+    }
+    done
+}
+
+/// Copy a database, with writers held off, into a file made new at `partial`, and
+/// remove that file again if the copy fails. Made new, not opened: whatever is
+/// already at that name, such as a link put there by another account, is neither
+/// written through nor removed.
+fn copy_into_new(db: &Path, partial: &Path) -> Result<u64, String> {
+    let mut out = match std::fs::OpenOptions::new().write(true).create_new(true).open(partial) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(format!(
+                "{} is already there. An export writes its copy under that name first, and never through a file that is already there.",
+                partial.display()
+            ))
+        }
+        Err(e) => return Err(format!("Couldn't write {}: {}", partial.display(), e)),
+    };
+    let copied = copy_held(db, &mut out);
+    drop(out);
+    if copied.is_err() {
+        let _ = std::fs::remove_file(partial);
+    }
+    copied
+}
+
+fn copy_held(db: &Path, out: &mut std::fs::File) -> Result<u64, String> {
     let lock = quiesce(db)?;
-    let bytes = std::fs::copy(db, target).map_err(|e| format!("Copy failed: {}", e))?;
+    let failed = |e: std::io::Error| format!("Copy failed: {}", e);
+    let mut from = std::fs::File::open(db).map_err(failed)?;
+    // As a plain copy does: the backup is as private as the folder.
+    out.set_permissions(from.metadata().map_err(failed)?.permissions()).map_err(failed)?;
+    let bytes = std::io::copy(&mut from, out).map_err(failed)?;
+    out.sync_all().map_err(failed)?;
     drop(lock);
     Ok(bytes)
 }
@@ -116,6 +189,14 @@ pub(super) fn quiesce(db: &Path) -> Result<Connection, String> {
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
         let conn = open_read_write(db)?;
+        // A file this account can't write opens read-only, without a word, and every
+        // attempt below would then fail as if something else were using it.
+        if conn.is_readonly(rusqlite::MAIN_DB).unwrap_or(false) {
+            return Err(format!(
+                "Geniuz can't write to {} (its permissions, or a read-only disk). It writes there briefly first, to hold off other programs while it copies or moves the folder.",
+                db.display()
+            ));
+        }
         conn.busy_timeout(std::time::Duration::from_secs(2))
             .map_err(|e| format!("Couldn't open {}: {}", db.display(), e))?;
         let busy: i64 = conn
@@ -207,6 +288,15 @@ pub(super) fn copy_then_retire(dir: &Path, dest: &Path, folder: &Folder, lock: C
             ));
         }
     }
+    // A folder is files only. Anything else is found before a copy is started, so the
+    // refusal leaves nothing on the other drive.
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("Couldn't read {}: {}", dir.display(), e))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !(name.ends_with("-wal") || name.ends_with("-shm")) && !entry.path().is_file() {
+            return Err(format!("{} holds something other than files, so it wasn't moved.", dir.display()));
+        }
+    }
 
     let staging = dest.join(format!("{}{}", MOVING_PREFIX, folder.uuid));
     if staging.exists() {
@@ -214,11 +304,21 @@ pub(super) fn copy_then_retire(dir: &Path, dest: &Path, folder: &Folder, lock: C
     }
     std::fs::create_dir_all(&staging)
         .map_err(|e| format!("Couldn't create {}: {}", staging.display(), e))?;
+    // Until the original is closed, a failure leaves it as it was, and a copy, whole or
+    // part, on the other drive: said, since the next scan sets it aside without a word.
+    let left = |e: String| {
+        format!(
+            "{} The original is untouched. What was copied is at {}; the next time Geniuz runs, it is set aside in {}, and never deleted.",
+            e,
+            staging.display(),
+            dest.join(ARCHIVE_DIR).display()
+        )
+    };
     let owner = std::fs::File::create(staging.join(MOVE_OWNER))
-        .map_err(|e| format!("Couldn't write in {}: {}", staging.display(), e))?;
+        .map_err(|e| left(format!("Couldn't write in {}: {}.", staging.display(), e)))?;
     owner
         .lock()
-        .map_err(|e| format!("Couldn't lock {}: {}", staging.display(), e))?;
+        .map_err(|e| left(format!("Couldn't lock {}: {}.", staging.display(), e)))?;
     // This move's name, in the copy now and in the original when it is closed (step 3).
     let token = uuid::Uuid::new_v4().simple().to_string();
     // Written and forced to disk through one handle opened for writing: Windows
@@ -228,8 +328,8 @@ pub(super) fn copy_then_retire(dir: &Path, dest: &Path, folder: &Folder, lock: C
             std::io::Write::write_all(&mut f, token.as_bytes())?;
             f.sync_all()
         })
-        .map_err(|e| format!("Couldn't write in {}: {}", staging.display(), e))?;
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("Couldn't read {}: {}", dir.display(), e))?;
+        .map_err(|e| left(format!("Couldn't write in {}: {}.", staging.display(), e)))?;
+    let entries = std::fs::read_dir(dir).map_err(|e| left(format!("Couldn't read {}: {}.", dir.display(), e)))?;
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -237,10 +337,10 @@ pub(super) fn copy_then_retire(dir: &Path, dest: &Path, folder: &Folder, lock: C
             continue;
         }
         if !path.is_file() {
-            return Err(format!("{} holds something other than files, so it wasn't moved.", dir.display()));
+            return Err(left(format!("{} holds something other than files, so it wasn't moved.", dir.display())));
         }
         let copied = staging.join(entry.file_name());
-        std::fs::copy(&path, &copied).map_err(|e| format!("Couldn't copy {}: {}", path.display(), e))?;
+        std::fs::copy(&path, &copied).map_err(|e| left(format!("Couldn't copy {}: {}.", path.display(), e)))?;
         // Windows refuses to flush a file opened only to read ("Access is denied"),
         // which stopped every move across drives there, so there it is opened for
         // writing. Elsewhere it is opened to read, as before: a read-only file in
@@ -252,18 +352,17 @@ pub(super) fn copy_then_retire(dir: &Path, dest: &Path, folder: &Folder, lock: C
         };
         opened
             .and_then(|f| f.sync_all())
-            .map_err(|e| format!("Couldn't save {}: {}", copied.display(), e))?;
+            .map_err(|e| left(format!("Couldn't save {}: {}.", copied.display(), e)))?;
     }
 
-    verify_copy(&staging.join(DB_FILE), folder, expected)
-        .map_err(|e| format!("{} The original is untouched; the partial copy is at {}.", e, staging.display()))?;
+    verify_copy(&staging.join(DB_FILE), folder, expected).map_err(left)?;
 
-    let fence = fence_sql(&lock).map_err(|e| format!("Couldn't close off the original: {}. Nothing moved.", e))?;
+    let fence = fence_sql(&lock).map_err(|e| left(format!("Couldn't close off the original: {}. The folder wasn't moved.", e)))?;
     // The token is letters and digits Geniuz made a moment ago, and goes in before the
     // triggers that close `_meta` with everything else.
     let named = format!("INSERT OR REPLACE INTO _meta (key, value) VALUES ('{}', '{}');\n", KEY_MOVING_TO, token);
     lock.execute_batch(&format!("{}{}COMMIT;", named, fence))
-        .map_err(|e| format!("Couldn't close off the original: {}. Nothing moved.", e))?;
+        .map_err(|e| left(format!("Couldn't close off the original: {}. The folder wasn't moved.", e)))?;
     drop(lock);
     let committed = staging.join(MOVE_COMMITTED);
     std::fs::File::create(&committed)
@@ -296,7 +395,11 @@ pub(super) fn publish(staging: &Path, target: &Path) -> Result<(), String> {
 /// be published with proof that it is final: its original is fenced, or the copy
 /// records that it was. If neither can be seen, it waits, because a sound file
 /// isn't proof: the original may hold newer memories on a drive that's unplugged.
-pub(super) fn finish_interrupted_moves(root: &Path, live: &[Folder], paused: &[Folder], pending: &mut Vec<PathBuf>) -> bool {
+/// A move that is final but can't be finished yet goes in `stuck`, with the reason:
+/// until it is, the folder is in no list of its own.
+pub(super) fn finish_interrupted_moves(
+    root: &Path, live: &[Folder], paused: &[Folder], pending: &mut Vec<PathBuf>, stuck: &mut Vec<(PathBuf, String)>,
+) -> bool {
     let Ok(entries) = std::fs::read_dir(root) else { return false };
     let mut changed = false;
     for entry in entries.flatten() {
@@ -397,12 +500,32 @@ pub(super) fn finish_interrupted_moves(root: &Path, live: &[Folder], paused: &[F
             let archive = parent.join(ARCHIVE_DIR);
             let _ = std::fs::create_dir_all(&archive);
             let retired = archive.join(format!("{}{}{}", uuid, MOVED_MARK, stamp));
-            if std::fs::rename(dir, retired).is_err() {
+            if let Err(e) = std::fs::rename(dir, retired) {
+                stuck.push((original.db_path.clone(), format!(
+                    "\"{}\" was copied to {}, but its original at {} couldn't be moved into {} yet: {}. Until it is, the folder isn't listed; Geniuz tries again each time it runs.{}",
+                    original.name,
+                    root.display(),
+                    dir.display(),
+                    archive.display(),
+                    e,
+                    held_open_hint(&e, true)
+                )));
                 continue;
             }
         }
         drop(owner);
-        changed |= publish(&staging, &root.join(uuid)).is_ok();
+        match publish(&staging, &root.join(uuid)) {
+            Ok(()) => changed = true,
+            Err(e) => {
+                let name = read_identity(&db).map(|f| f.name).unwrap_or_default();
+                stuck.push((db, format!(
+                    "\"{}\" was moved, but its copy at {} couldn't be put in place yet. {} Until it is, the folder isn't listed; Geniuz tries again each time it runs.",
+                    name,
+                    staging.display(),
+                    e
+                )));
+            }
+        }
     }
     changed
 }
