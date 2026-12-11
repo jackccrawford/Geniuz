@@ -2516,7 +2516,9 @@ fn guards_written_with_windows_line_endings_are_geniuz_own() {
     for (kind, name) in &made {
         conn.execute_batch(&format!("DROP {} IF EXISTS \"{}\"", kind.to_uppercase(), name)).unwrap();
     }
-    conn.execute_batch(&crate::db::SCHEMA.replace('\n', "\r\n")).unwrap();
+    // (From a checkout that already has those endings, the schema has them: set to
+    // plain line breaks first, so that each ends up with exactly one carriage return.)
+    conn.execute_batch(&crate::db::SCHEMA.replace("\r\n", "\n").replace('\n', "\r\n")).unwrap();
     let with_cr: i64 = conn
         .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND instr(sql, char(13)) > 0", [], |r| r.get(0))
         .unwrap();
