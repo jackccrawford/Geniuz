@@ -547,6 +547,11 @@ export async function mount(container) {
     const content = contentInput.value.trim();
     if (keeping || !content || !gist) return;
     keeping = true;
+    // Marked as being kept before the first wait below: the page can be left during
+    // any of them (preparing images takes a while), and a Keep opened then must not
+    // offer these words as never kept. A keep that fails takes the mark off again.
+    sending = true;
+    saveDraft();
     submitBtn.disabled = true;
     // The words are held as sent until the keep is done: an edit made now would
     // be in neither the memory kept nor the form afterwards.
@@ -577,10 +582,17 @@ export async function mount(container) {
       // added while this was keeping stays in the form for the next memory.
       const sent = picked.slice();
       const images = await Promise.all(sent.map((p) => asDataUrl(p.file)));
-      sending = true;
-      saveDraft();
       const shortUuid = await api.rememberMemory(gist || null, content, chosen, parent, images);
       sending = false;
+      if (mine !== mounts) {
+        // Keep has been opened again since, and that page's fields and draft are its
+        // own: words typed there are not these. The saved draft is done with only if
+        // it is still the words this keep sent, still marked as being kept. Nothing
+        // on screen is this page's to change, and the person is not sent anywhere.
+        const saved = readDraft();
+        if (saved.sending && (saved.gist || '').trim() === gist && (saved.content || '').trim() === content) clearDraft();
+        return;
+      }
       for (const p of sent) {
         const at = picked.indexOf(p);
         if (at >= 0) picked.splice(at, 1);

@@ -228,15 +228,19 @@ async function refreshFolderCounts(list) {
   // A folder that was empty at load and now holds memories belongs out of
   // "Show N empty" (and maybe in Recent): that's a change of place, not count.
   const woke = (fresh.folders || []).some((f) => f.memories > 0
-    && document.querySelector(`.sidebar-folder.is-empty-folder[data-folder="${f.uuid}"]`));
-  // Never reload away work in progress: a draft, or an open dialog (New/Edit folder).
-  const busy = getState().currentSurface === 'remember' || document.querySelector('dialog[open]');
+    && document.querySelector(`.sidebar-folder.is-empty-folder[data-folder="${CSS.escape(f.uuid)}"]`));
+  // Never reload away work in progress: a draft, an open dialog (New/Edit folder), or a
+  // page that says it is busy (Settings changed and not saved, an export under way).
+  // This is where the menu's Refresh, the window coming to the front and the timer all
+  // arrive, so the page's word is honoured here and not only for the menu.
+  const busy = getState().currentSurface === 'remember' || document.querySelector('dialog[open]')
+    || document.querySelector('#main-host [data-busy]');
   if (rows.length && (listChanged || woke) && !busy) {
     location.reload();
     return fresh;
   }
   for (const f of fresh.folders || []) {
-    for (const el of document.querySelectorAll(`.sidebar-item[data-folder="${f.uuid}"] .sidebar-item__count`)) {
+    for (const el of document.querySelectorAll(`.sidebar-item[data-folder="${CSS.escape(f.uuid)}"] .sidebar-item__count`)) {
       if (el.textContent !== String(f.memories)) el.textContent = f.memories;
     }
   }

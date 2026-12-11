@@ -261,7 +261,9 @@ export async function mount(container) {
       const k = idKey(m.uuid);
       const count = subtree(k).length;
       const opened = open.has(k);
-      html += `<div class="s-thread" data-key="${k}">${card(m, { count, opened })}<div class="s-thread__tree"></div></div>`;
+      // The key is a memory's whole ID, which is whatever text its folder's file holds:
+      // escaped here, and in every selector that looks for it.
+      html += `<div class="s-thread" data-key="${su.esc(k)}">${card(m, { count, opened })}<div class="s-thread__tree"></div></div>`;
     }
     stream.innerHTML = html;
     markRead();
@@ -308,7 +310,7 @@ export async function mount(container) {
     const k = idKey(uuid);
     if (open.has(k)) open.delete(k); else open.add(k);
     saveOpen();
-    const threadEl = stream.querySelector(`.s-thread[data-key="${k}"]`);
+    const threadEl = stream.querySelector(`.s-thread[data-key="${CSS.escape(k)}"]`);
     if (threadEl) {
       const head = threadEl.querySelector(':scope > .smsg');
       head.outerHTML = card(byKey.get(k), { count: subtree(k).length, opened: open.has(k) });
@@ -317,7 +319,7 @@ export async function mount(container) {
       drawTree(threadEl);
     } else {
       // A fold inside an open tree: redraw that tree.
-      const owner = stream.querySelector(`.smsg[data-uuid="${uuid}"]`)?.closest('.s-thread');
+      const owner = stream.querySelector(`.smsg[data-uuid="${CSS.escape(uuid)}"]`)?.closest('.s-thread');
       if (owner) drawTree(owner);
     }
   }
@@ -439,7 +441,7 @@ export async function mount(container) {
       const y = body.scrollTop;
       index();
       drawStream();
-      const again = anchorKey && stream.querySelector(`.s-thread[data-key="${anchorKey}"]`);
+      const again = anchorKey && stream.querySelector(`.s-thread[data-key="${CSS.escape(anchorKey)}"]`);
       body.scrollTop = again ? body.scrollTop + (again.getBoundingClientRect().top - body.getBoundingClientRect().top) - anchorOffset : y;
       clampCheck(stream);
       for (const t of stream.querySelectorAll('.s-thread')) if (open.has(t.dataset.key)) drawTree(t);
