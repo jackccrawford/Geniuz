@@ -193,6 +193,7 @@ export async function mount(container) {
 
     exporting = true;
     exportBtn.disabled = true;
+    root.toggleAttribute('data-busy', true); // View > Refresh leaves the page as it is
     exportResult.style.cssText = 'margin-top:var(--s-3);font-size:var(--fs-micro);color:var(--ink-3);';
     clearFeedback(exportResult);
     exportResult.textContent = `Exporting ${folder.name}…`;
@@ -207,6 +208,7 @@ export async function mount(container) {
       showError(exportResult, `Export failed: ${e?.message || String(e)}`);
     } finally {
       exporting = false;
+      root.toggleAttribute('data-busy', false);
       exportBtn.disabled = !chosen;
     }
   });

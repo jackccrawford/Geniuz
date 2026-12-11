@@ -55,9 +55,13 @@ export function replyTo({ uuid, folder, gist }) {
 // each one until told otherwise, and a form left by going to another page never
 // reaches Cancel or Keep.
 let releasePreviews = null;
+// Counts the times Keep is opened. A keep goes on after its page is left, and
+// what it does to the draft afterwards must not undo a page opened since.
+let mounts = 0;
 
 export async function mount(container) {
   if (releasePreviews) { releasePreviews(); releasePreviews = null; }
+  const mine = ++mounts;
   // Known already, not waited for: waiting here let this form draw over a page the
   // person had since moved to.
   const autocorrect = api.autocorrectOn();
@@ -174,11 +178,24 @@ export async function mount(container) {
 
   const chosenFolder = () => folderSelect?.value || shown?.uuid || null;
 
-  // Keep needs both a gist and content (spaces alone don't count).
+  // True from the press of Keep until the keep is done or has failed.
+  let keeping = false;
+  // True while the words have been handed over to be kept. The draft says so,
+  // so that a window reloaded meanwhile doesn't offer them as never kept.
+  let sending = false;
+  // True for a draft that was being kept when the window reloaded: it may be
+  // kept already, so Keep waits until the words are changed.
+  let held = false;
+  // Keep needs both a gist and content (spaces alone don't count), and waits
+  // while a keep is under way: a second press would keep a second memory.
   const updateSubmitState = () => {
-    submitBtn.disabled = !contentInput.value.trim() || !gistInput.value.trim();
+    submitBtn.disabled = keeping || held || !contentInput.value.trim() || !gistInput.value.trim();
   };
-  contentInput.addEventListener('input', updateSubmitState);
+  const edited = () => {
+    if (held) { held = false; status.textContent = ''; }
+    updateSubmitState();
+  };
+  contentInput.addEventListener('input', edited);
 
   // Autocorrect is off in the markup; a person can turn it on in Settings. The
   // setting is the one read when the window opened or Settings was last saved.
@@ -270,7 +287,7 @@ export async function mount(container) {
     e.preventDefault();
     addImages(e.dataTransfer?.files || []);
   });
-  gistInput.addEventListener('input', updateSubmitState);
+  gistInput.addEventListener('input', edited);
 
   // ---- Reply to ----------------------------------------------------------
 
@@ -336,6 +353,13 @@ export async function mount(container) {
     const m = picks[i];
     if (!m) return;
     setReply(m);
+    // A pasted address can name a memory in another folder. The reply is kept
+    // there, so the folder follows it, as Reply on a memory's window does.
+    if (folderSelect && m.folder !== folderSelect.value && folders.some((f) => f.uuid === m.folder)) {
+      folderSelect.value = m.folder;
+      const name = folders.find((f) => f.uuid === m.folder)?.name || 'its folder';
+      status.textContent = `A reply is kept in the folder of the memory it answers, so this one will be kept in ${name}.`;
+    }
     saveDraft();
     gistInput.focus();
   };
@@ -484,10 +508,17 @@ export async function mount(container) {
   if (folderSelect && folders.some((f) => f.uuid === draft.folder)) folderSelect.value = draft.folder;
   setGistHint();
   if (draft.replyTo && draft.replyTo.folder === chosenFolder()) setReply(draft.replyTo);
+  // These words were being kept when the page was left or the window reloaded
+  // (a folder switch, a pin). The keep goes on without the page, so it has most
+  // likely happened.
+  if (draft.sending) {
+    held = true;
+    status.textContent = 'These words were being kept when this page was left or the window reloaded, so they may be kept already. Look in Memories before keeping them again. Keep is available again once the words are changed.';
+  }
   updateSubmitState();
 
   function saveDraft() {
-    writeDraft({ gist: gistInput.value, content: contentInput.value, folder: folderSelect?.value, replyTo: reply });
+    writeDraft({ gist: gistInput.value, content: contentInput.value, folder: folderSelect?.value, replyTo: reply, ...(sending || held ? { sending: true } : {}) });
   }
   gistInput.addEventListener('input', saveDraft);
   contentInput.addEventListener('input', saveDraft);
@@ -514,8 +545,13 @@ export async function mount(container) {
     e.preventDefault();
     const gist = gistInput.value.trim();
     const content = contentInput.value.trim();
-    if (!content || !gist) return;
+    if (keeping || !content || !gist) return;
+    keeping = true;
     submitBtn.disabled = true;
+    // The words are held as sent until the keep is done: an edit made now would
+    // be in neither the memory kept nor the form afterwards.
+    gistInput.readOnly = true;
+    contentInput.readOnly = true;
     // Cancel waits too: pressed mid-keep, it would clear the form and leave, and the
     // memory would be kept all the same.
     cancelBtn.disabled = true;
@@ -523,15 +559,28 @@ export async function mount(container) {
     status.textContent = picked.length ? 'Keeping, and preparing the images…' : 'Keeping…';
     // Let the window draw the pressed button before the work starts.
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-    const idle = () => { submitBtn.textContent = 'Keep'; cancelBtn.disabled = false; };
+    const idle = () => {
+      keeping = false;
+      gistInput.readOnly = false;
+      contentInput.readOnly = false;
+      submitBtn.textContent = 'Keep';
+      cancelBtn.disabled = false;
+    };
     try {
       const chosen = chosenFolder();
+      // A reply never quietly becomes a new thread somewhere else.
+      if (reply && reply.folder !== chosen) {
+        throw new Error('the memory this replies to is in another folder, and a reply is kept in the folder of the memory it answers. Choose that folder, or start a new thread.');
+      }
       const parent = reply && reply.folder === chosen ? reply.uuid : null;
       // Exactly these are sent, and exactly these are taken off afterwards: one
       // added while this was keeping stays in the form for the next memory.
       const sent = picked.slice();
       const images = await Promise.all(sent.map((p) => asDataUrl(p.file)));
+      sending = true;
+      saveDraft();
       const shortUuid = await api.rememberMemory(gist || null, content, chosen, parent, images);
+      sending = false;
       for (const p of sent) {
         const at = picked.indexOf(p);
         if (at >= 0) picked.splice(at, 1);
@@ -560,6 +609,9 @@ export async function mount(container) {
       setTimeout(() => { if (getState().currentSurface === 'remember') navigate('recent'); }, 300);
     } catch (err) {
       status.textContent = `Couldn't save: ${err?.message || err}`;
+      // Not kept, so the draft is an ordinary one again, unless Keep has been
+      // opened since and holds a draft of its own.
+      if (sending) { sending = false; if (mine === mounts) saveDraft(); }
       idle();
       submitBtn.disabled = false;
     }

@@ -6,7 +6,7 @@
 // and query logic, used by the CLI, the MCP server, and this dashboard alike.
 
 use geniuz::db::{DatabaseManager, MemoryEntry};
-use geniuz::folders::{Folder, Registry};
+use geniuz::folders::{Folder, Registry, Remembered};
 use geniuz::settings::Settings;
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -167,6 +167,9 @@ struct StatusReport {
 #[derive(Deserialize)]
 struct SettingsPatch {
     settings: Settings,
+    /// The settings as the page read them, before any change made there.
+    #[serde(default)]
+    loaded: Option<Settings>,
 }
 
 // -------------------------------------------------------------------------
@@ -309,7 +312,7 @@ fn remember_memory(
     let parent = match parent.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
         Some(p) => Some(
             db.get_by_uuid_prefix(p)?
-                .ok_or_else(|| format!("No memory {} in this folder to reply to", &p[..p.len().min(8)]))?
+                .ok_or_else(|| format!("No memory {} in this folder to reply to", p.chars().take(8).collect::<String>()))?
                 .memory_uuid,
         ),
         None => None,
@@ -450,12 +453,15 @@ fn find(
 
     if mode == "exact" {
         let terms = dig::Terms::parse(&dig::split_terms(&query))?;
-        let mut text = None;
+        // What every folder found, counted together, so the scope line speaks for all.
+        let mut all = dig::Dig::default();
         for f in &targets {
             let db = open(f)?;
             pool += db.count_in(&window).unwrap_or(0);
             let d = db.grep_in(&terms, &window, None, limit)?;
-            text.get_or_insert_with(|| d.mode(&terms));
+            all.lines += d.lines;
+            all.memories += d.memories;
+            all.hits.extend(d.hits.iter().cloned());
             let found: Vec<&str> = d.hits.iter().map(|h| h.line.as_str()).collect();
             let own: Vec<String> = d.hits.iter().map(|h| h.memory_uuid.clone()).collect();
             add_harvest(&dig::Harvest::of(&found, &query, &own));
@@ -469,10 +475,15 @@ fn find(
         }
         lines.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         lines.truncate(limit);
-        mode_text = text.unwrap_or_else(|| "exact".to_string());
+        // "(first N shown)" when the list, as it is returned, is shorter than what matched.
+        all.hits.truncate(lines.len());
+        mode_text = if targets.is_empty() { "exact".to_string() } else { all.mode(&terms) };
     } else {
         // One loaded model for every folder.
         let backend = geniuz::embedding::create_backend().ok();
+        // The query's own names ("names first" on the scope line).
+        let asked = dig::names(&query);
+        let mut found = Vec::new();
         for f in &targets {
             let db = open(f)?;
             pool += db.count_in(&window).unwrap_or(0);
@@ -482,15 +493,19 @@ fn find(
             add_harvest(&db.harvest(&entries, &query));
             let mut entries = entries;
             db.mark_images(&mut entries);
-            memories.extend(entries.into_iter().map(|e| (e, f)));
+            for e in entries {
+                // How many of the names it holds, read as the search reads them: only
+                // needed to merge several folders' lists.
+                let held = if targets.len() < 2 || asked.is_empty() {
+                    0
+                } else {
+                    let body = db.get_full_content(&e.memory_uuid).ok().flatten().unwrap_or_default();
+                    dig::names_in(&asked, &format!("{}\n{}", e.gist, body))
+                };
+                found.push((e, f, held));
+            }
         }
-        memories.sort_by(|a, b| {
-            b.0.score
-                .unwrap_or(f32::MIN)
-                .total_cmp(&a.0.score.unwrap_or(f32::MIN))
-                .then_with(|| b.0.created_at.cmp(&a.0.created_at))
-        });
-        memories.truncate(limit);
+        memories = in_find_order(found, targets.len(), limit);
         mode_text = dig::semantic_mode(&query);
     }
 
@@ -531,6 +546,26 @@ fn find(
     })
 }
 
+/// What Find's search by meaning found, in the order it is shown, cut to `limit`.
+/// Each entry carries how many of the query's names it holds. One folder's list
+/// keeps the order its search gave, names first; several are merged in that same
+/// order: more names first, then by score (none yet comes after any), then newest.
+fn in_find_order(
+    mut found: Vec<(MemoryEntry, &Folder, usize)>,
+    folders: usize,
+    limit: usize,
+) -> Vec<(MemoryEntry, &Folder)> {
+    if folders > 1 {
+        found.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| b.0.score.unwrap_or(f32::MIN).total_cmp(&a.0.score.unwrap_or(f32::MIN)))
+                .then_with(|| b.0.created_at.cmp(&a.0.created_at))
+        });
+    }
+    found.truncate(limit);
+    found.into_iter().map(|(e, f, _)| (e, f)).collect()
+}
+
 #[tauri::command]
 fn get_memory_detail(uuid: String, folder: Option<String>) -> Result<Option<MemoryDetail>, String> {
     let db = match folder {
@@ -544,7 +579,7 @@ fn get_memory_detail(uuid: String, folder: Option<String>) -> Result<Option<Memo
             .unwrap_or_default()
             .into_iter()
             .map(|i| ImageRef {
-                id: i.image_uuid[..8].to_string(), width: i.width, height: i.height, bytes: i.bytes,
+                id: i.image_uuid.chars().take(8).collect(), width: i.width, height: i.height, bytes: i.bytes,
                 unavailable: i.unavailable, replaced_at: i.replaced_at,
             })
             .collect();
@@ -638,18 +673,41 @@ fn get_status() -> Result<StatusReport, String> {
     })
 }
 
+/// A settings file that exists but can't be read is reported, with its path, as the
+/// command line reports it: shown as the defaults, it would pass for the person's settings.
 #[tauri::command]
-fn get_settings() -> Settings {
-    Settings::load()
+fn get_settings() -> Result<Settings, String> {
+    Settings::load_strict()
 }
 
 #[tauri::command]
 fn update_settings(patch: SettingsPatch) -> Result<Settings, String> {
     // A settings.json that exists but can't be read is not saved over, as the command
-    // line, the tray and the menu bar also refuse: the page showed defaults, not it.
-    Settings::load_strict()?;
-    patch.settings.save()?;
+    // line, the tray and the menu bar also refuse.
+    let now = Settings::load_strict()?;
+    // Only what the page changed is written, over the file as it is now: a change made
+    // elsewhere since the page read it (`geniuz settings set`, a hand edit) stays.
+    let next = match &patch.loaded {
+        Some(loaded) => changed_onto(now, loaded, &patch.settings)?,
+        None => patch.settings,
+    };
+    next.save()?;
     Ok(Settings::load())
+}
+
+/// `now`, with each field that differs between `loaded` and `edited` set as `edited` has it.
+fn changed_onto(now: Settings, loaded: &Settings, edited: &Settings) -> Result<Settings, String> {
+    let fields = |s: &Settings| match serde_json::to_value(s) {
+        Ok(serde_json::Value::Object(m)) => Ok(m),
+        _ => Err("The settings couldn't be read as fields.".to_string()),
+    };
+    let (mut out, before, after) = (fields(&now)?, fields(loaded)?, fields(edited)?);
+    for (key, value) in after {
+        if before.get(&key) != Some(&value) {
+            out.insert(key, value);
+        }
+    }
+    serde_json::from_value(serde_json::Value::Object(out)).map_err(|e| format!("The settings couldn't be saved: {}", e))
 }
 
 /// Export one folder as a single complete file: the folder named, else the one
@@ -701,9 +759,9 @@ struct FolderList {
     unavailable: usize,
 }
 
-fn folder_row(f: &Folder, current: Option<&str>, pinned: bool) -> FolderRow {
+fn folder_row(f: &Folder, current: Option<&str>, pinned: bool, seen: &mut Remembered) -> FolderRow {
     let canonical = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let (memories, last_written) = f.stats().unwrap_or((0, None));
+    let (memories, last_written) = seen.stats(f).unwrap_or((0, None));
     let dir = f.db_path.parent().unwrap_or(&f.db_path);
     FolderRow {
         id: f.short_id(),
@@ -734,17 +792,29 @@ fn list_folders() -> FolderList {
     folder_list(&reg, shown.as_deref())
 }
 
+/// What the folder list last read from each folder's file. The page asks for the list
+/// every 15 seconds while the window is open and visible, and opening a folder's file
+/// rewrites the index beside it even to read it: with a few hundred folders that was
+/// more than a megabyte written a second by a window nobody was touching. With this
+/// a file is opened again only when it may have changed, and every file once in 15
+/// minutes: see `geniuz::folders::Remembered`.
+static REMEMBERED: std::sync::Mutex<Option<Remembered>> = std::sync::Mutex::new(None);
+
 /// The list, with `current` marking exactly this folder.
 fn folder_list(reg: &Registry, current: Option<&str>) -> FolderList {
-    let scan = reg.scan();
+    let mut kept = REMEMBERED.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = kept.get_or_insert_with(Remembered::default);
+    let scan = reg.scan_remembering(seen);
     let pins = reg.pinned();
+    let folders = scan
+        .folders
+        .iter()
+        .map(|f| folder_row(f, current, pins.iter().any(|p| p.eq_ignore_ascii_case(&f.uuid)), seen))
+        .collect();
+    let archived = reg.archived_remembering(seen);
     FolderList {
-        folders: scan
-            .folders
-            .iter()
-            .map(|f| folder_row(f, current, pins.iter().any(|p| p.eq_ignore_ascii_case(&f.uuid))))
-            .collect(),
-        archived: reg.archived().iter().map(|f| folder_row(f, None, false)).collect(),
+        folders,
+        archived: archived.iter().map(|f| folder_row(f, None, false, seen)).collect(),
         blocked: scan.blocked.len(),
         unavailable: scan.unavailable.len() + scan.pending_moves.len(),
     }
@@ -1259,12 +1329,29 @@ fn open_update() {
     });
 }
 
+// Folders from before 5.1.6 have no vectors for their gists. Make them while the
+// window is open, in every folder, without asking (Jack, 17 Nov 2026: with so few
+// installs, just backfill). The model is loaded only if some folder needs it, and
+// chosen as `geniuz backfill --all` chooses it, except that this never begins a
+// download, which a first search could begin at the same moment: without the
+// built-in model's files here, only the embedding service (Ollama) is tried.
+fn backfill_in_background(reg: &Registry) {
+    geniuz::folders::backfill_all_with(reg, geniuz::embedding::create_backend_without_download);
+}
+
 pub fn run() {
     // As in the command-line program: what Geniuz writes is its owner's alone, and a data
     // directory left open by an earlier version is closed.
     geniuz::private::by_default();
     // In the throwaway copy that checks the search engine, this runs the check and exits.
     geniuz::engine::answer_check_if_asked();
+    let context = tauri::generate_context!();
+    // As in the command-line program: a GENIUZ_HOME that is not a full path is refused
+    // before anything is read or written under whatever directory this started in.
+    if let Some(why) = geniuz::data_dir_refused() {
+        eprintln!("[geniuz] {}", why);
+        refuse_in_a_dialog(context, why);
+    }
     // The first search or keep after an install would otherwise hold the window while the
     // search engine is checked (a couple of seconds, more on a slow computer). Done here
     // on a thread of its own; a search that arrives meanwhile waits for this one's answer.
@@ -1274,16 +1361,7 @@ pub fn run() {
         geniuz::private::Found::StillOpen(note) => eprintln!("[geniuz] {}", note),
         _ => {}
     }
-    // Folders from before 5.1.6 have no vectors for their gists. Make them while the
-    // window is open, in every folder, without asking (Jack, 17 Nov 2026: with so few
-    // installs, just backfill). The model is loaded only if some folder needs it.
-    // Only when the model is already on this computer: this must never begin a
-    // download, which a first search could begin at the same moment.
-    std::thread::spawn(|| {
-        if geniuz::embedding::model_is_here() {
-            geniuz::folders::backfill_all(&Registry::from_env());
-        }
-    });
+    std::thread::spawn(|| backfill_in_background(&Registry::from_env()));
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // Re-launch attempt: focus the existing window instead of
@@ -1622,8 +1700,31 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             let _ = (window, event);
         })
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running geniuz-dashboard");
+}
+
+/// Why the dashboard won't start, said where a person sees it: started from a launcher
+/// or (on Windows) with no console, nobody reads what it writes to stderr. Only the
+/// dialog: no window, no tray, nothing read or written. Exits 1 once it is closed.
+fn refuse_in_a_dialog(mut context: tauri::Context, why: String) -> ! {
+    context.config_mut().app.windows.clear();
+    let shown = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(move |app| {
+            use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+            app.dialog()
+                .message(why)
+                .title("Geniuz can't start")
+                .kind(MessageDialogKind::Error)
+                .show(|_| std::process::exit(1));
+            Ok(())
+        })
+        .run(context);
+    if let Err(e) = shown {
+        eprintln!("[geniuz] {}", e);
+    }
+    std::process::exit(1)
 }
 
 #[cfg(test)]
@@ -1646,6 +1747,54 @@ mod tests {
         assert!(is_geniuz_dir(&canon(&home), &home, &dbs), "Geniuz's own home");
         assert!(!is_geniuz_dir(&canon(&other), &home, &dbs), "a directory Geniuz doesn't know");
         assert!(!is_geniuz_dir(&canon(&tmp), &home, &dbs), "a parent of a folder is not the folder");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The page asks for the folder list every 15 seconds. A folder that has not
+    /// changed is not opened again, so the index beside its file is not rewritten; one
+    /// that has changed shows its change in the next list.
+    #[test]
+    fn the_folder_list_leaves_an_unchanged_folders_index_unwritten_and_shows_a_rename() {
+        let tmp = std::env::temp_dir().join(format!("geniuz-list-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let reg = Registry::new(tmp.join("home"));
+        let work = reg.create("Work", "", None).unwrap();
+        reg.create("Play", "", None).unwrap();
+        let beside = |ext: &str| std::path::PathBuf::from(format!("{}{}", work.db_path.display(), ext));
+        let names = |l: &FolderList| l.folders.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        // A file written a moment ago is read again each time, by design: a minute passes.
+        let a_minute_passes = || {
+            for f in reg.scan().folders {
+                for p in [f.db_path.clone(), std::path::PathBuf::from(format!("{}-wal", f.db_path.display()))] {
+                    if let Ok(file) = std::fs::File::options().write(true).open(&p) {
+                        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+                    }
+                }
+            }
+        };
+        let first = folder_list(&reg, None);
+        assert_eq!(names(&first), ["My memory", "Play", "Work"]);
+        for _ in 0..2 {
+            a_minute_passes();
+            assert_eq!(names(&folder_list(&reg, None)), names(&first));
+        }
+        // The index is a file where SQLite maps one (not on every system). Its time is
+        // set a minute back, so that a rewrite shows whatever the file system's clock.
+        #[cfg(unix)]
+        {
+            let shm = beside("-shm");
+            let written = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).unwrap();
+            let then = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+            std::fs::File::options().write(true).open(&shm).expect("an index beside the file").set_modified(then).unwrap();
+            let before = written(&shm);
+            folder_list(&reg, None);
+            assert_eq!(written(&shm), before, "the index beside an unchanged folder was rewritten");
+            reg.scan();
+            assert_ne!(written(&shm), before, "the plain scan no longer rewrites the index: this test proves nothing");
+        }
+        reg.rename("Play", "Rest").unwrap();
+        assert_eq!(names(&folder_list(&reg, None)), ["My memory", "Rest", "Work"]);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -1696,6 +1845,204 @@ mod tests {
         let copy = geniuz::folders::identity_at(&out).unwrap();
         assert_eq!(copy.uuid, work.uuid, "the export is the folder picked");
         assert!(folder_disk_bytes(work.uuid.clone()).unwrap() > 0);
+        export_never_writes_over_a_folder(&work);
+    }
+
+    /// Search by meaning puts memories holding the query's names first, as the scope
+    /// line says. Find keeps that order for one folder, and keeps it when it merges
+    /// several: a name hit with a low score, or with none yet, is not pushed down or cut.
+    #[test]
+    fn find_keeps_names_first_in_one_folder_and_across_folders() {
+        let folder = |n: &str| Folder {
+            uuid: format!("{n}-uuid"), name: n.into(), description: String::new(),
+            face: String::new(), created: String::new(), db_path: std::path::PathBuf::new(),
+        };
+        let entry = |id: &str, score: Option<f32>, at: &str| MemoryEntry {
+            memory_uuid: id.into(), gist: id.into(), created_at: at.into(), parent_uuid: None,
+            content: None, score, images: Vec::new(), images_unavailable: 0,
+        };
+        let ids = |v: &[(MemoryEntry, &Folder)]| v.iter().map(|(e, _)| e.memory_uuid.clone()).collect::<Vec<_>>();
+        let (a, b) = (folder("A"), folder("B"));
+
+        // One folder, in the order its search gave: two name hits (one not yet
+        // embedded), then meaning.
+        let one = vec![
+            (entry("named-low", Some(0.4), "2026-01-01"), &a, 1),
+            (entry("named-unembedded", None, "2026-01-02"), &a, 1),
+            (entry("meaning-high", Some(0.9), "2026-01-03"), &a, 0),
+            (entry("meaning-mid", Some(0.7), "2026-01-04"), &a, 0),
+        ];
+        assert_eq!(ids(&in_find_order(one, 1, 40)), ["named-low", "named-unembedded", "meaning-high", "meaning-mid"]);
+
+        // Two folders, each full to the limit: the name hits stay, and come first.
+        let two = vec![
+            (entry("a-named-low", Some(0.3), "2026-01-01"), &a, 1),
+            (entry("a-meaning", Some(0.95), "2026-01-02"), &a, 0),
+            (entry("b-named-unembedded", None, "2026-01-03"), &b, 1),
+            (entry("b-meaning", Some(0.9), "2026-01-04"), &b, 0),
+        ];
+        assert_eq!(ids(&in_find_order(two, 2, 3)), ["a-named-low", "b-named-unembedded", "a-meaning"]);
+    }
+
+    /// Exact over several folders counts the lines of every folder, and says when the
+    /// list was cut, whichever folder the lines came from.
+    fn exact_find_counts_every_folder() {
+        let reg = Registry::from_env();
+        let a = reg.create("Alpha", "", None).unwrap();
+        let b = reg.create("Beta", "", None).unwrap();
+        let open = |f: &Folder| DatabaseManager::open_existing(&f.db_path.to_string_lossy()).unwrap();
+        open(&a).keep("nothing here", "a", None).unwrap();
+        for i in 0..5 {
+            open(&b).keep(&format!("Zorbex line {i}"), "b", None).unwrap();
+        }
+        let both = || Some(vec![a.short_id(), b.short_id()]);
+        let r = find("Zorbex".into(), "exact".into(), None, Some(40), both()).unwrap();
+        assert_eq!(r.lines.len(), 5);
+        assert!(r.scope.ends_with("grep \"Zorbex\" · 5 lines in 5 memories"), "{}", r.scope);
+
+        for i in 0..3 {
+            open(&a).keep(&format!("Quuxle a{i}"), "a", None).unwrap();
+        }
+        for i in 0..6 {
+            open(&b).keep(&format!("Quuxle b{i}"), "b", None).unwrap();
+        }
+        // One folder alone has more than the limit.
+        let r = find("Quuxle".into(), "exact".into(), None, Some(4), both()).unwrap();
+        assert_eq!(r.lines.len(), 4);
+        assert!(r.scope.ends_with("9 lines in 9 memories (first 4 shown)"), "{}", r.scope);
+        // Each folder alone fits, both together don't.
+        let r = find("Quuxle".into(), "exact".into(), None, Some(7), both()).unwrap();
+        assert_eq!(r.lines.len(), 7);
+        assert!(r.scope.ends_with("9 lines in 9 memories (first 7 shown)"), "{}", r.scope);
+    }
+
+    /// Keep writes to the folder picked on the page, else to the one the window shows,
+    /// and to nothing when the window couldn't find its folder: never to My memory in
+    /// its place, since a memory can't be moved once kept. Shares GENIUZ_HOME and the
+    /// window's folder with the other test here, so it runs in it and puts both back.
+    fn a_keep_goes_to_the_folder_picked_or_shown_and_nowhere_else() {
+        let reg = Registry::from_env();
+        let mine = reg.find(&first_uuid(&reg).unwrap()).unwrap();
+        let side = reg.create("Side", "", None).unwrap();
+        let count = |f: &Folder| DatabaseManager::open_existing(&f.db_path.to_string_lossy()).unwrap().count().unwrap();
+        let in_mine = count(&mine);
+        remember_memory(Some("picked".into()), "kept in the folder picked".into(), Some(side.short_id()), None, None).unwrap();
+        assert_eq!((count(&side), count(&mine)), (1, in_mine), "the folder picked on the page");
+        *SHOWN.lock().unwrap() = Shown::Folder(side.uuid.clone());
+        remember_memory(Some("shown".into()), "kept in the folder shown".into(), None, None, None).unwrap();
+        assert_eq!((count(&side), count(&mine)), (2, in_mine), "no folder picked: the one the window shows");
+        *SHOWN.lock().unwrap() = Shown::Failed("The folder this window showed can't be found.".into());
+        let r = remember_memory(Some("lost".into()), "kept nowhere".into(), None, None, None);
+        assert!(r.is_err(), "kept with the window's folder unknown: {r:?}");
+        assert_eq!((count(&side), count(&mine)), (2, in_mine), "nothing was kept anywhere");
+        *SHOWN.lock().unwrap() = Shown::NotYet;
+    }
+
+    /// The save panel asks "Replace?" itself and then hands over the path. Picking
+    /// the folder's own memory.db, or another folder's, is refused and changes nothing.
+    fn export_never_writes_over_a_folder(work: &geniuz::folders::Folder) {
+        let other = Registry::from_env().create("Other", "", None).unwrap();
+        for target in [&work.db_path, &other.db_path] {
+            let before = std::fs::read(target).unwrap();
+            let r = export_memory_db_to(target.to_string_lossy().into_owned(), Some(work.short_id()));
+            assert_eq!(std::fs::read(target).unwrap(), before, "{} was changed: {r:?}", target.display());
+            assert!(r.unwrap_err().contains("never overwrites"));
+        }
+        let still = geniuz::folders::identity_at(&other.db_path).unwrap();
+        assert_eq!(still.uuid, other.uuid, "the other folder is still itself");
+    }
+
+    /// An embedding service on this computer that answers as Ollama does, with the
+    /// 384 numbers Geniuz's index holds. Returns its embedding address.
+    fn embedding_service_here() -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+                let head_end = loop {
+                    match s.read(&mut buf) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => got.extend_from_slice(&buf[..n]),
+                    }
+                    if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") { break Some(i + 4); }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&got[..head_end]).to_lowercase();
+                let len = head.lines().find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+                while got.len() < head_end + len {
+                    match s.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => got.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let body = if head.starts_with("post") {
+                    format!("{{\"embeddings\":[[{}]]}}", vec!["0.1"; 384].join(","))
+                } else {
+                    "{\"models\":[]}".to_string()
+                };
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            }
+        });
+        format!("http://{}/api/embed", addr)
+    }
+
+    /// Without the built-in model's files on this computer, the window's backfill makes
+    /// a folder's missing vectors with the embedding service, as `geniuz backfill --all`
+    /// would, and downloads nothing. Shares GENIUZ_HOME with the test below; run first,
+    /// before anything there could fetch the model.
+    fn background_backfill_uses_the_embedding_service(dir: &std::path::Path) {
+        struct Down;
+        impl geniuz::embedding::EmbeddingBackend for Down {
+            fn embed(&self, _: &str) -> Result<Vec<f32>, String> { Err("nothing can embed just now".into()) }
+            fn name(&self) -> &str { "down" }
+        }
+        assert!(!geniuz::embedding::model_is_here(), "a scratch home has no model");
+        let reg = Registry::from_env();
+        let notes = reg.create("Notes", "", None).unwrap();
+        let db = DatabaseManager::open_existing(&notes.db_path.to_string_lossy()).unwrap();
+        db.keep_with_backend("kept while nothing could embed it", "unembedded", None, Some(&Down)).unwrap();
+        assert_eq!(db.unembedded_memories().unwrap().len(), 1);
+
+        std::env::set_var("GENIUZ_EMBED_URL", embedding_service_here());
+        backfill_in_background(&reg);
+        std::env::remove_var("GENIUZ_EMBED_URL");
+        assert!(db.unembedded_memories().unwrap().is_empty(), "the memory has its vector");
+        assert!(db.ungisted_memories().unwrap().is_empty(), "and its gist has one");
+        assert!(!geniuz::embedding::model_is_here(), "and no model was downloaded");
+        assert!(!dir.join("models").join("model.onnx").exists());
+    }
+
+    /// A settings file that can't be read is reported on the page, with its path, not
+    /// shown as the defaults. Shares GENIUZ_HOME with the test below, so it runs in it.
+    fn a_damaged_settings_file_is_not_shown_as_defaults(dir: &std::path::Path) {
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"autoupdate_enabled": false, "update_check_frequency": "manual",}"#).unwrap();
+        let err = get_settings().expect_err("a damaged file is not shown as the defaults");
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(get_settings().unwrap(), Settings::default(), "with no file, the defaults are the settings");
+    }
+
+    /// Saving the settings page changes what was changed there, and leaves a change
+    /// made elsewhere since the page was read (`geniuz settings set`, another program)
+    /// as it is. Shares GENIUZ_HOME with the test below, so it runs in it.
+    fn saving_the_settings_page_keeps_a_change_made_elsewhere() {
+        let page = get_settings().unwrap();
+        let mut elsewhere = Settings::load_strict().unwrap();
+        elsewhere.set("autoupdate_enabled", "false").unwrap();
+        elsewhere.extra.insert("added_later".into(), serde_json::json!(1));
+        elsewhere.save().unwrap();
+        let mut edited = page.clone();
+        edited.autocorrect = !page.autocorrect;
+        let shown = update_settings(SettingsPatch { settings: edited, loaded: Some(page.clone()) }).unwrap();
+        assert_eq!(shown.autocorrect, !page.autocorrect, "the change made on the page");
+        assert!(!shown.autoupdate_enabled, "the change made elsewhere is still there");
+        assert_eq!(shown.extra.get("added_later"), Some(&serde_json::json!(1)), "and so is a field added elsewhere");
+        assert_eq!(Settings::load_strict().unwrap(), shown, "as saved");
     }
 
     /// Find's Exact mode returns lines, the harvest and the scope, from the
@@ -1705,6 +2052,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("geniuz-find-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::env::set_var("GENIUZ_HOME", &dir);
+        // No keep here reaches the search helper of the person running the tests: on
+        // Linux it listens under XDG_RUNTIME_DIR, and on Windows on a pipe named for the
+        // user, wherever GENIUZ_HOME is. These tests' helper has a name of its own.
+        std::env::set_var("GENIUZ_EMBED_SOCKET", format!("dashboard-test-{}", std::process::id()));
+        std::env::remove_var("XDG_RUNTIME_DIR");
+        background_backfill_uses_the_embedding_service(&dir);
+        // Every keep below embeds with the service here: the built-in model's directory
+        // can't be made (a file stands where it would go), so nothing is downloaded.
+        let no_models = dir.join("no-models");
+        std::fs::write(&no_models, "").unwrap();
+        std::env::set_var("GENIUZ_MODELS_PATH", no_models.join("models"));
+        std::env::set_var("GENIUZ_EMBED_URL", embedding_service_here());
         let db = open_db().unwrap();
         db.keep("Roundup\nCubic reviewed the PR; see 13625F6B:D824ADA7.\nDevin filed issues.", "reviews", None).unwrap();
         db.keep("Asked Devin to retest.", "follow-up", None).unwrap();
@@ -1719,7 +2078,11 @@ mod tests {
         assert_eq!(r.lines.len(), 1);
         assert_eq!(r.pointers, ["13625F6B:D824ADA7"]);
         assert!(find("x".into(), "exact".into(), Some("someday".into()), None, None).is_err());
+        exact_find_counts_every_folder();
         export_takes_the_folder_picked(&dir);
+        a_keep_goes_to_the_folder_picked_or_shown_and_nowhere_else();
+        a_damaged_settings_file_is_not_shown_as_defaults(&dir);
+        saving_the_settings_page_keeps_a_change_made_elsewhere();
         std::fs::remove_dir_all(&dir).ok();
     }
 }

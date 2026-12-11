@@ -182,7 +182,14 @@ async function wireMenuEvents() {
         break;
       }
       case 'menu_refresh':
-        // Force a re-render of the current surface via state-key bump.
+        // Read the sidebar's counts again, and draw the page again from what is
+        // stored now: the page draws only when its key changes, so forget the key.
+        // Keep is left as it is: it holds a draft, its images, maybe a keep under way.
+        // So is a page that marks itself busy (unsaved settings, an export under way).
+        refreshFolderCounts().catch((e) => console.error('[geniuz] refreshing counts failed:', e));
+        if (getState().currentSurface === 'remember') break;
+        if (document.querySelector('#main-host [data-busy]')) break;
+        lastRenderKey = null;
         setState({ _refresh: Date.now() });
         break;
       // menu_about and menu_website are handled in Rust (src/lib.rs

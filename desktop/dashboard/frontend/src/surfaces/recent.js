@@ -123,13 +123,14 @@ export async function mount(container) {
   // ordered by their thread's latest activity; a thread folds under its first
   // memory behind a disclosure arrow, and opening it draws the whole thread
   // as a tree that folds at every level. What is open stays open.
-  const key8 = (u) => String(u || '').slice(0, 8).toUpperCase();
-  const parentOf = (m) => { const p = key8(m.parent_uuid); return p && p !== key8(m.uuid) ? p : null; };
+  // Keyed by the whole ID: two memories can share its first 8 characters.
+  const idKey = (u) => String(u || '').toUpperCase();
+  const parentOf = (m) => { const p = idKey(m.parent_uuid); return p && p !== idKey(m.uuid) ? p : null; };
   // Rebuilt whenever a page arrives: what's loaded, who answers whom, the top level.
   let numbered, byKey, kids, top, numOf;
   function index() {
     numbered = loaded.map((m, i) => ({ ...m, _num: numberAt(i) }));
-    byKey = new Map(numbered.map((m) => [key8(m.uuid), m]));
+    byKey = new Map(numbered.map((m) => [idKey(m.uuid), m]));
     kids = new Map();
     for (const m of numbered) {
       const p = parentOf(m);
@@ -140,16 +141,16 @@ export async function mount(container) {
     }
     top = numbered.filter((m) => !(parentOf(m) && byKey.has(parentOf(m))));
     top.sort((a, b) => (direction === 'asc' ? 1 : -1) * activity(a).localeCompare(activity(b)));
-    numOf = new Map(numbered.map((m) => [key8(m.uuid), m._num]));
+    numOf = new Map(numbered.map((m) => [idKey(m.uuid), m._num]));
   }
   const subtree = (k, seen = new Set()) => {
     if (seen.has(k)) return [];
     seen.add(k);
     const out = [];
-    for (const c of kids.get(k) || []) out.push(c, ...subtree(key8(c.uuid), seen));
+    for (const c of kids.get(k) || []) out.push(c, ...subtree(idKey(c.uuid), seen));
     return out;
   };
-  const activity = (m) => [m, ...subtree(key8(m.uuid))].reduce((a, x) => (x.created_at > a ? x.created_at : a), m.created_at);
+  const activity = (m) => [m, ...subtree(idKey(m.uuid))].reduce((a, x) => (x.created_at > a ? x.created_at : a), m.created_at);
   index();
 
   const OPEN_KEY = 'geniuz.tree.open';
@@ -158,7 +159,7 @@ export async function mount(container) {
 
   const card = (m, { depth = 0, here = false, count = 0, opened = false } = {}) => {
     const text = su.bodyAfterGist(m.content, m.gist);
-    const num = numOf.get(key8(m.uuid));
+    const num = numOf.get(idKey(m.uuid));
     // The gist as written, nothing singled out. Its first words are the writer's, not a category.
     const head = `<span class="smsg__gist">${su.esc(m.gist || '(no gist)')}</span>`;
     const twisty = count || depth === 0 && parentOf(m)
@@ -195,13 +196,13 @@ export async function mount(container) {
       const list = (ch.get(k) || []).slice().sort((a, b) => a.created_at.localeCompare(b.created_at));
       if (!list.length) return '';
       return `<div class="stree" style="--d:${d}">${list.map((c) => {
-        const ck = key8(c.uuid);
+        const ck = idKey(c.uuid);
         const n = (ch.get(ck) || []).length;
         const isOpen = !n || open.has(ck) || ck === hereKey || descends(ck, hereKey);
         return `<div class="stree__node">${card(c, { depth: d, here: ck === hereKey, count: n, opened: isOpen && n > 0 })}${n && isOpen ? walk(ck, d + 1, seen) : ''}</div>`;
       }).join('')}</div>`;
     };
-    const parents = new Map(entries.map((e) => [key8(e.uuid), parentOf(e)]));
+    const parents = new Map(entries.map((e) => [idKey(e.uuid), parentOf(e)]));
     const descends = (anc, k) => { let x = parents.get(k); const seen = new Set(); while (x && !seen.has(x)) { if (x === anc) return true; seen.add(x); x = parents.get(x); } return false; };
     return walk(rootKey, depth, new Set());
   };
@@ -257,7 +258,7 @@ export async function mount(container) {
         html += `<div class="s-day"><span>${su.esc(su.dayLabel(when))}</span></div>`;
         lastDay = day;
       }
-      const k = key8(m.uuid);
+      const k = idKey(m.uuid);
       const count = subtree(k).length;
       const opened = open.has(k);
       html += `<div class="s-thread" data-key="${k}">${card(m, { count, opened })}<div class="s-thread__tree"></div></div>`;
@@ -283,14 +284,14 @@ export async function mount(container) {
     }
     // Folded while this was loading (Collapse all, or a click): stay folded.
     if (!open.has(k)) { host.innerHTML = ''; return; }
-    for (const e of entries) if (!numOf.has(key8(e.uuid))) e._num = null;
+    for (const e of entries) if (!numOf.has(idKey(e.uuid))) e._num = null;
     // Expand all reaches every depth: open each reply that has replies of its own.
     if (all) {
       const parentsHere = new Set(entries.map(parentOf).filter(Boolean));
-      for (const e of entries) if (parentsHere.has(key8(e.uuid))) open.add(key8(e.uuid));
+      for (const e of entries) if (parentsHere.has(idKey(e.uuid))) open.add(idKey(e.uuid));
     }
-    const rootEntry = entries.find((e) => !parentOf(e) || !entries.some((x) => key8(x.uuid) === parentOf(e))) || entries[0];
-    const rootKey = key8(rootEntry.uuid);
+    const rootEntry = entries.find((e) => !parentOf(e) || !entries.some((x) => idKey(x.uuid) === parentOf(e))) || entries[0];
+    const rootKey = idKey(rootEntry.uuid);
     if (rootKey === k) {
       host.innerHTML = treeHtml(entries, k, null, 1);
       markRead();
@@ -304,7 +305,7 @@ export async function mount(container) {
   }
 
   function toggle(uuid) {
-    const k = key8(uuid);
+    const k = idKey(uuid);
     if (open.has(k)) open.delete(k); else open.add(k);
     saveOpen();
     const threadEl = stream.querySelector(`.s-thread[data-key="${k}"]`);
@@ -347,7 +348,7 @@ export async function mount(container) {
       saveOpen();
     }
   }
-  if (top.some((m) => subtree(key8(m.uuid)).length)) {
+  if (top.some((m) => subtree(idKey(m.uuid)).length)) {
     for (const [label, everything] of [['Expand all', true], ['Collapse all', false]]) {
       const b = document.createElement('button');
       b.type = 'button';
