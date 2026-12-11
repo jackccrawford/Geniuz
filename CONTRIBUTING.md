@@ -23,7 +23,7 @@ Open an issue describing the change before opening a PR. Geniuz is a small subst
 2. Create a branch off `main`
 3. Make your change
 4. Add tests if applicable
-5. Ensure `cargo test` passes
+5. Ensure `cargo test` passes. The tests never use your own memory folders, whatever GENIUZ_HOME says: each run makes a data directory of its own in the system's temporary directory, named `geniuz-tests-` and some letters, and leaves it there. Nothing reads them afterwards, so they can be removed at any time.
 6. Open a PR with a clear description of what changed and why
 
 ## What we look for in PRs

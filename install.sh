@@ -34,10 +34,16 @@ fi
 URL="https://github.com/${REPO}/releases/download/${LATEST}/geniuz-${NAME}.tar.gz"
 SHA_URL="https://github.com/${REPO}/releases/download/${LATEST}/geniuz-${NAME}.tar.gz.sha256"
 
-# Mac releases ship as the app; its menubar installs the geniuz command.
+# Mac releases ship as the app, which sets up the geniuz command by itself. It is
+# built for Apple silicon only. A shell running under Rosetta reports x86_64, so
+# the processor itself is asked.
 if [ "$os" = "darwin" ] && ! curl -fsIL "$URL" > /dev/null 2>&1; then
-  echo "Geniuz for Mac is the app: https://github.com/${REPO}/releases/latest/download/Geniuz.dmg" >&2
-  echo "Then use Copy Install Command in its menubar to add the geniuz command." >&2
+  if [ "$arch" = "arm64" ] || [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = "1" ]; then
+    echo "Geniuz for Mac is the app: https://github.com/${REPO}/releases/latest/download/Geniuz.dmg" >&2
+    echo "Open it once and it sets up the geniuz command for Terminal by itself. If it couldn't, its menubar menu shows 'Install the geniuz command for Terminal'." >&2
+  else
+    echo "Geniuz for Mac is an app for Apple silicon (M1 or later). No build is published for Intel Macs." >&2
+  fi
   exit 1
 fi
 
@@ -204,15 +210,13 @@ if [ "$os" = "linux" ]; then
   elif [ "$arch" != "amd64" ]; then
     DASHBOARD_SKIPPED_REASON="dashboard package not built for ${arch} yet"
   else
-    # Pick package format
+    # Pick package format. Releases carry a .deb and an AppImage, and no .rpm, so
+    # Fedora and the like get the AppImage.
     DEB_URL="https://github.com/${REPO}/releases/download/${LATEST}/Geniuz_${LATEST#v}_amd64.deb"
-    RPM_URL="https://github.com/${REPO}/releases/download/${LATEST}/Geniuz-${LATEST#v}-1.x86_64.rpm"
     APPIMAGE_URL="https://github.com/${REPO}/releases/download/${LATEST}/Geniuz_${LATEST#v}_amd64.AppImage"
 
     if command -v dpkg > /dev/null 2>&1 && command -v apt-get > /dev/null 2>&1; then
       PKG_FMT="deb"; PKG_URL="$DEB_URL"
-    elif command -v rpm > /dev/null 2>&1 && (command -v dnf > /dev/null 2>&1 || command -v yum > /dev/null 2>&1); then
-      PKG_FMT="rpm"; PKG_URL="$RPM_URL"
     else
       PKG_FMT="appimage"; PKG_URL="$APPIMAGE_URL"
     fi
@@ -221,10 +225,19 @@ if [ "$os" = "linux" ]; then
     echo "  Dashboard:     fetching ${PKG_FMT} (${LATEST})..."
     DASH_TMP=$(mktemp -d)
     DASH_FILE="${DASH_TMP}/$(basename "$PKG_URL")"
-    if ! curl -fsSL "$PKG_URL" -o "$DASH_FILE"; then
-      echo "  Dashboard:     not published for ${LATEST} yet — CLI + TUI installed and ready."
+    DASH_FETCHED=0
+    DASH_HTTP=$(curl -fsSL -w '%{http_code}' "$PKG_URL" -o "$DASH_FILE") || DASH_FETCHED=$?
+    if [ "$DASH_FETCHED" != 0 ]; then
+      # Only a 404 means the release has no such package; anything else is the download.
+      if [ "$DASH_HTTP" = "404" ]; then
+        DASHBOARD_SKIPPED_REASON="no ${PKG_FMT} package attached to ${LATEST}"
+      elif [ -n "$DASH_HTTP" ] && [ "$DASH_HTTP" != "000" ]; then
+        DASHBOARD_SKIPPED_REASON="download failed (HTTP ${DASH_HTTP})"
+      else
+        DASHBOARD_SKIPPED_REASON="download failed (curl exit ${DASH_FETCHED})"
+      fi
+      echo "  Dashboard:     ${DASHBOARD_SKIPPED_REASON} — CLI + TUI installed and ready."
       echo "                 Desktop dashboard: https://geniuz.life  ·  https://github.com/${REPO}/releases"
-      DASHBOARD_SKIPPED_REASON="dashboard package not attached to ${LATEST}"
       rm -rf "$DASH_TMP"
     else
       echo ""
@@ -232,22 +245,12 @@ if [ "$os" = "linux" ]; then
       echo ""
       case "$PKG_FMT" in
         deb)
-          if sudo dpkg -i "$DASH_FILE" 2>/dev/null; then
+          # apt-get installs the package with the libraries it needs, and shows which
+          # those are. It leaves the rest of the system's packages as they are.
+          if sudo apt-get install -y "$DASH_FILE"; then
             DASHBOARD_INSTALLED=1
           else
-            # Resolve missing deps and retry
-            sudo apt-get install -f -y >/dev/null 2>&1 || true
-            sudo dpkg -i "$DASH_FILE" && DASHBOARD_INSTALLED=1 || \
-              DASHBOARD_SKIPPED_REASON="dpkg install failed"
-          fi
-          ;;
-        rpm)
-          if command -v dnf > /dev/null 2>&1; then
-            sudo dnf install -y "$DASH_FILE" && DASHBOARD_INSTALLED=1 || \
-              DASHBOARD_SKIPPED_REASON="dnf install failed"
-          else
-            sudo yum install -y "$DASH_FILE" && DASHBOARD_INSTALLED=1 || \
-              DASHBOARD_SKIPPED_REASON="yum install failed"
+            DASHBOARD_SKIPPED_REASON="apt-get install failed"
           fi
           ;;
         appimage)
@@ -289,7 +292,10 @@ if [ "$os" = "linux" ]; then
     echo "    Open the dashboard: geniuz dashboard"
   elif [ -n "$DASHBOARD_SKIPPED_REASON" ]; then
     echo "    Dashboard skipped:  ${DASHBOARD_SKIPPED_REASON}"
-    echo "                        Install later: re-run with a graphical session,"
+    case "$DASHBOARD_SKIPPED_REASON" in
+      "no graphical session"*) echo "                        Install later: re-run with a graphical session," ;;
+      *) echo "                        Install later: re-run this script," ;;
+    esac
     echo "                        or grab the package from https://github.com/${REPO}/releases/latest"
   fi
 elif [ "$os" = "darwin" ]; then
@@ -301,4 +307,4 @@ elif [ "$os" = "darwin" ]; then
 fi
 
 echo ""
-echo "    First memory:       geniuz keep -c \"Hello from Geniuz\" -g \"first memory\""
+echo "    First memory:       geniuz keep -f \"My memory\" -c \"Hello from Geniuz\" -g \"first memory\""

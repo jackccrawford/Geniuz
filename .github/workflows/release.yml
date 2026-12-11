@@ -22,7 +22,18 @@ jobs:
 
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+
+      # Between releases Cargo.toml may carry a preview label (5.3.0-dev.1), and the tests
+      # compare the other version fields without it. A tag is a release of exactly what
+      # the program reports, so a label left in stops here.
+      - name: The tag is the program's version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Cargo.toml says $version, and the tag is $GITHUB_REF_NAME." >&2
+            exit 1
+          fi
 
       # The version comes from rust-toolchain.toml, the same one mars and orbit use.
       - name: Install Rust
@@ -103,7 +114,7 @@ jobs:
           fi
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: geniuz-${{ matrix.name }}
           path: |
@@ -114,12 +125,12 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           merge-multiple: true
 
       - name: Create release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             geniuz-*.tar.gz

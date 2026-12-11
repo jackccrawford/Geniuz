@@ -41,7 +41,7 @@ Then keep talking. Your AI saves what matters as you go. Tomorrow, in a new chat
 ## Try it
 
 ```bash
-geniuz keep -c "Acme wants invoices rounded down. They failed an audit over it in 2024." -g "client: Acme rounding"
+geniuz keep --in "My memory" -c "Acme wants invoices rounded down. They failed an audit over it in 2024." -g "client: Acme rounding"
 geniuz recall "how does Acme want amounts rounded"
 
 geniuz folder create Work -d "Client projects. No passwords here."
