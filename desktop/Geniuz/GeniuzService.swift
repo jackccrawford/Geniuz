@@ -234,9 +234,9 @@ class GeniuzService: ObservableObject {
     }
 
     /// The folder this menu shows: the one picked here, else the one the binary reads when
-    /// none is named (My memory, where there is one), else the first by name. Picking
-    /// here only changes what the menu shows. The binary owns the rules for
-    /// finding folders, so this never has a second copy of them.
+    /// none is named (My memory, where there is one), else the first in the binary's list
+    /// (see `shownFolder`). Picking here only changes what the menu shows. The binary owns
+    /// the rules for finding folders, so this never has a second copy of them.
     var folderPath: String { folderPath(shown: shownFolderID) }
 
     /// The same, for a folder picked in the menu read on the main thread beforehand

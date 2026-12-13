@@ -245,8 +245,11 @@ async function refreshFolderCounts(list) {
   const busy = getState().currentSurface === 'remember' || document.querySelector('dialog[open]')
     || document.querySelector('#main-host [data-busy]');
   // The first folder made while the window had none (the command line, an agent, another
-  // window) ends the "no folders yet" pages: there is no draft on them to lose.
-  if (getState().noFolders && (fresh.folders || []).length && !document.querySelector('dialog[open]')) {
+  // window) ends the "no folders yet" pages. Keep has no draft on its page then, but an
+  // open dialog and a busy page (Settings changed and not saved) are still left alone:
+  // the reload comes on a later pass, once they are done.
+  if (getState().noFolders && (fresh.folders || []).length
+    && !document.querySelector('dialog[open]') && !document.querySelector('#main-host [data-busy]')) {
     location.reload();
     return fresh;
   }
