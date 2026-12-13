@@ -50,21 +50,23 @@ static VIEW: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// The folder a new window opens on, as its UUID: the one read when no folder is named
 /// (My memory, where a Geniuz before 5.3.1 made one), else, only where there is no first
-/// folder at all, the first by name. A first folder that is there and can't be used
+/// folder at all, the first in the list. A first folder that is there and can't be used
 /// (damaged, two copies, from before 4.0, a link to a drive not plugged in) is not
 /// passed over for another: the reason is shown, as it was before 5.3.1 too.
 fn first_uuid(reg: &Registry) -> Result<String, String> {
-    let scan = reg.scan();
+    // Resolved first: a refusal is said without opening every folder, as in 5.3.0 (a
+    // window in that state asks again every 15 seconds).
     match reg.resolve(None, None, None) {
         Ok(p) => {
             let using = std::fs::canonicalize(&p).unwrap_or(p);
-            scan.folders.iter()
+            reg.scan().folders.iter()
                 .find(|f| std::fs::canonicalize(&f.db_path).unwrap_or_else(|_| f.db_path.clone()) == using)
                 .map(|f| f.uuid.clone())
                 .ok_or_else(|| "My memory isn't available.".to_string())
         }
-        Err(e) if e == geniuz::folders::NO_FOLDER_NAMED => scan.folders.iter()
-            .min_by_key(|f| f.name.to_lowercase())
+        // The first in the order every list shows (pinned, then by name as Geniuz sorts
+        // names), so a new window opens on the folder at the top of its own list.
+        Err(e) if e == geniuz::folders::NO_FOLDER_NAMED => reg.scan().folders.first()
             .map(|f| f.uuid.clone())
             .ok_or_else(|| NO_FOLDERS_YET.to_string()),
         Err(e) => Err(e),
@@ -2086,9 +2088,14 @@ mod tests {
             let work = reg.create("Work", "", None).unwrap();
             (reg, work)
         };
-        // No first folder: the first by name.
+        // No first folder: the first in the list, as every list orders it (pinned first).
         let (reg, work) = home("fresh");
         assert_eq!(first_uuid(&reg).unwrap(), work.uuid);
+        let zeta = reg.create("Zeta", "", None).unwrap();
+        assert_eq!(first_uuid(&reg).unwrap(), work.uuid, "by name");
+        reg.set_pinned("Zeta", true).unwrap();
+        assert_eq!(first_uuid(&reg).unwrap(), zeta.uuid, "pinned first, as in the list");
+        assert_eq!(first_uuid(&reg).unwrap(), reg.scan().folders[0].uuid);
         // A first folder: it, though another comes first by name.
         let (reg, _) = home("upgraded");
         reg.ensure_default().unwrap();

@@ -31,7 +31,7 @@ export async function mount(container) {
           <div class="surface-error">
             <h2>Couldn't read status.</h2>
             <p>${escapeHtml(e?.message || String(e))}</p>
-            <p>Folders live in <code>~/.geniuz</code>, each in a directory named by its ID.</p>
+            <p>Folders live in <code>${escapeHtml(getState().dataDir || '~/.geniuz')}</code>, each in a directory named by its ID.</p>
           </div>
         </div>
       </main>

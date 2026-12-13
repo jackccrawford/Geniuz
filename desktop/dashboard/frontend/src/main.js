@@ -57,12 +57,17 @@ async function bootstrap() {
   let folders = null;
   let noFolders = false;
   if (api.isTauri()) {
+    // Known with or without a folder: a first launch, with none, still shows them.
     try {
-      folders = await api.bindCurrentFolder();
       [version, dataDir] = await Promise.all([
         api.getAppVersion(),
         api.getDataDir(),
       ]);
+    } catch (e) {
+      console.error('[geniuz] bootstrap failed:', e);
+    }
+    try {
+      folders = await api.bindCurrentFolder();
       stats = await api.getFolderStats();
     } catch (e) {
       // A first launch, before any folder is made, is not a failure: each page says so.
@@ -239,6 +244,12 @@ async function refreshFolderCounts(list) {
   // arrive, so the page's word is honoured here and not only for the menu.
   const busy = getState().currentSurface === 'remember' || document.querySelector('dialog[open]')
     || document.querySelector('#main-host [data-busy]');
+  // The first folder made while the window had none (the command line, an agent, another
+  // window) ends the "no folders yet" pages: there is no draft on them to lose.
+  if (getState().noFolders && (fresh.folders || []).length && !document.querySelector('dialog[open]')) {
+    location.reload();
+    return fresh;
+  }
   if (rows.length && (listChanged || woke) && !busy) {
     location.reload();
     return fresh;
