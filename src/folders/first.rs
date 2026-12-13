@@ -18,7 +18,7 @@ impl Registry {
     /// says why it can't be used). `None` for a data directory made by 5.3.1 or later.
     pub(super) fn first_folder_in(&self, scan: &Scan) -> Option<(PathBuf, Option<String>)> {
         let root = self.default_db();
-        if std::fs::symlink_metadata(&root).is_err() {
+        if absent(&root) {
             return None;
         }
         let at = canonical(&root);

@@ -3283,3 +3283,58 @@ fn a_root_link_whose_file_is_gone_is_the_first_folder_that_cant_be_opened() {
     assert!(std::fs::symlink_metadata(reg.home.join(DB_FILE)).unwrap().file_type().is_symlink(), "left as it is");
     assert!(!tmp.path().join("unplugged").exists(), "nothing made where it leads");
 }
+
+/// Something other than the folder found, at the place it was found (another folder, or a
+/// file that is no folder), is not opened at all: opening brings a file's schema up to
+/// date and sets its journal, and nothing may be written to a file nobody named.
+#[test]
+fn a_file_other_than_the_folder_found_is_not_opened_or_changed() {
+    let (_tmp, reg) = setup_fresh();
+    let work = reg.create("Work", "", None).unwrap();
+    let other = reg.create("Other", "", None).unwrap();
+    Connection::open(&other.db_path).unwrap().pragma_update(None, "journal_mode", "DELETE").unwrap();
+    let empty = reg.home.join("empty.db");
+    std::fs::write(&empty, b"").unwrap();
+    for path in [other.db_path.clone(), empty.clone()] {
+        let err = open_found(|| Ok(Found { path: path.clone(), uuid: Some(work.uuid.clone()) })).err().unwrap();
+        assert!(err.contains(&work.short_id()), "{err}");
+    }
+    assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0, "nothing written to a file that is no folder");
+    let mode: String = Connection::open(&other.db_path).unwrap().query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+    assert_eq!(mode, "delete", "another folder's file left as it was");
+}
+
+/// A first folder that can't be used, or none at all, is said without opening every
+/// folder, as in 5.3.0: a window asks for its folder every few seconds.
+#[cfg(unix)]
+#[test]
+fn a_first_folder_that_cant_be_used_is_said_without_a_scan() {
+    let (tmp, reg) = setup_fresh();
+    reg.create("Work", "", None).unwrap();
+    let opened = || identity::OPENED.with(|n| n.get());
+    let before = opened();
+    assert_eq!(reg.resolve(None, None, None).unwrap_err(), NO_FOLDER_NAMED);
+    assert_eq!(opened(), before, "no folder opened to say there is no first folder");
+    std::os::unix::fs::symlink(tmp.path().join("unplugged").join(DB_FILE), reg.home.join(DB_FILE)).unwrap();
+    let before = opened();
+    assert!(reg.resolve(None, None, None).unwrap_err().contains("unable to open database file"));
+    assert_eq!(opened(), before, "no folder opened to say the first can't be");
+}
+
+/// A data directory that can't be looked in may hold a first folder: that is said, as in
+/// 5.3.0, never taken for there being none.
+#[cfg(unix)]
+#[test]
+fn a_data_directory_that_cant_be_looked_in_is_not_taken_for_one_with_no_first_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return; // Permissions don't hold for the superuser.
+    }
+    let (_tmp, reg) = setup();
+    std::fs::set_permissions(&reg.home, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let err = reg.resolve(None, None, None).err();
+    std::fs::set_permissions(&reg.home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let err = err.expect("refused");
+    assert_ne!(err, NO_FOLDER_NAMED);
+    assert!(err.contains("memory.db"), "{err}");
+}

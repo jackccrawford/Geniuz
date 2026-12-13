@@ -169,27 +169,47 @@ const OPEN_TRIES: usize = 3;
 /// Open the folder `find` finds, and make sure it is that folder. Between finding a
 /// file and opening it, another program can move the folder (`folder move`, or an
 /// archive) and something else can be put at the place it left: a keep would then land
-/// in a folder nobody named, and say it had been kept. So the opened file's ID is checked against the one
-/// found; if it differs, or the file is gone, the folder is looked for again, a few
-/// times with a short pause, and then refused. Never creates a store.
+/// in a folder nobody named, and say it had been kept. So the file's ID is read, without
+/// changing anything, before it is opened (opening brings a file's schema up to date and
+/// sets its journal), and again through the opened file; if it differs, or the file is
+/// gone, the folder is looked for again, a few times with a short pause, and then
+/// refused. Never creates a store.
 pub fn open_found(find: impl Fn() -> Result<Found, String>) -> Result<crate::db::DatabaseManager, String> {
     let mut found = find()?;
     let mut last = String::new();
+    let moved = |want: &str| format!(
+        "The folder {} was being moved by another program, and wasn't found where it went. \
+         Nothing was changed; try again in a moment.",
+        want.chars().take(SHORT_ID).collect::<String>().to_uppercase()
+    );
     for n in 1..=OPEN_TRIES {
-        let failed = match crate::db::DatabaseManager::open_existing(&found.path.to_string_lossy()) {
+        // Something else at the path (another folder, or a file that is no folder) is
+        // not opened at all. A missing file is opened, which changes nothing and says why.
+        let other = match &found.uuid {
+            Some(want) if !absent(&found.path) => {
+                !identity::read_identity(&found.path).is_some_and(|f| f.uuid.eq_ignore_ascii_case(want))
+            }
+            _ => false,
+        };
+        let opened = if other {
+            Err(None)
+        } else {
+            crate::db::DatabaseManager::open_existing(&found.path.to_string_lossy()).map_err(Some)
+        };
+        let failed = match opened {
+            Err(None) => {
+                last = moved(found.uuid.as_deref().unwrap_or_default());
+                false
+            }
             Ok(db) => match &found.uuid {
                 None => return Ok(db),
                 Some(want) if db.folder_uuid().is_some_and(|got| got.eq_ignore_ascii_case(want)) => return Ok(db),
                 Some(want) => {
-                    last = format!(
-                        "The folder {} was being moved by another program, and wasn't found where it went. \
-                         Nothing was changed; try again in a moment.",
-                        want.chars().take(SHORT_ID).collect::<String>().to_uppercase()
-                    );
+                    last = moved(want);
                     false
                 }
             },
-            Err(e) => {
+            Err(Some(e)) => {
                 last = e;
                 true
             }
@@ -284,9 +304,10 @@ impl Registry {
     fn root_problem(&self) -> Result<(), String> {
         let db = self.default_db();
         // Anything there at all, a link whose file is gone (a drive not plugged in) too,
-        // is the first folder: said when it can't be used, as before 5.3.1, never taken
-        // for there being none, which would hide its memories without a word.
-        if std::fs::symlink_metadata(&db).is_ok() {
+        // or a place that can't be looked in, is the first folder: said when it can't be
+        // used, as before 5.3.1, never taken for there being none, which would hide its
+        // memories without a word.
+        if !absent(&db) {
             if !db.exists() {
                 // What 5.3.0 said, trying to open it.
                 crate::db::DatabaseManager::open_existing(&db.to_string_lossy())?;
@@ -560,6 +581,12 @@ impl Registry {
 
     /// The first folder, for a read that names none, or why there is none to read.
     fn first_folder(&self) -> Result<Found, String> {
+        // Settled before any scan, as 5.3.0 did: a first folder that can't be used, or
+        // none, is said without opening every folder (a window asks every few seconds).
+        self.root_problem()?;
+        if absent(&self.default_db()) {
+            return Err(NO_FOLDER_NAMED.to_string());
+        }
         let scan = self.scan();
         let Some((path, uuid)) = self.first_folder_in(&scan) else {
             // A station.db from before 4.0 with nothing in its place says what to do with it.
@@ -998,6 +1025,12 @@ fn in_current_format(old: &Path) -> bool {
         && !has("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'signals'")
 }
 
+/// Whether nothing at all is at `path`: not a file, not a link (even one whose file is
+/// gone), and not a place that can't be looked in, which may hold something.
+fn absent(path: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// The databases directly in `root` and one level below it.
 fn candidates(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -1157,9 +1190,6 @@ fn same_file(_: &Path, _: &Path) -> bool {
     false
 }
 
-/// What `geniuz folder use` says since 5.0.8, which has no default folder. The
-/// command stays so scripts and agents that learned it are told the new way.
-/// (A `current` file left by an older version is no longer read, and is left alone.)
 /// What a read that names no folder is told where there is no first folder: a data
 /// directory made by Geniuz 5.3.1 or later. True of every command that reads one folder;
 /// each surface says more in its own terms (the command line where a command takes
@@ -1167,6 +1197,9 @@ fn same_file(_: &Path, _: &Path) -> bool {
 /// this text.
 pub const NO_FOLDER_NAMED: &str = "No folder was named. Name one with -f <folder>; `geniuz folder list` lists them.";
 
+/// What `geniuz folder use` says since 5.0.8, which has no default folder. The
+/// command stays so scripts and agents that learned it are told the new way.
+/// (A `current` file left by an older version is no longer read, and is left alone.)
 pub const NO_DEFAULT_FOLDER: &str = "Geniuz 5.0.8 has no default folder: every keep names its folder, with \
      -f <folder>. `geniuz folder list` lists them.";
 
