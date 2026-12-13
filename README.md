@@ -18,7 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/jackccrawford/geniuz/main/install.s
 
 ### Coming from an earlier version
 
-Remove the old version first, then install this one as above. Your memories aren't stored in the app, so they stay where they are, in the folder called My memory, which is still what a read that names no folder reads.
+Remove the old version first, then install this one as above. Your memories aren't stored in the app, so they stay where they are, in the folder called My memory. A read that names no folder still reads it, unless a `.geniuz-folder` file or `GENIUZ_DB` names another.
 
 | You have | Remove it with |
 |---|---|

@@ -16,7 +16,7 @@ Images are stored beside them in the same file: the bytes in `images`, and which
 
 ## What a folder is
 
-A folder is a directory holding one `memory.db`. Its identity is inside that file: a UUID, a name, a description and when it was made, in the `_meta` table of [`schema/schema.sql`](../schema/schema.sql). So a folder can be renamed, or moved anywhere, and is still the same folder. Each lives in a directory named by its UUID. Pinned folders come first in every list.
+A folder is a directory holding one `memory.db`. Its identity is inside that file: a UUID, a name, a description and when it was made, in the `_meta` table of [`schema/schema.sql`](../schema/schema.sql). So a folder can be renamed, or moved anywhere, and is still the same folder. A folder Geniuz makes lives in a directory named by its UUID; one brought in with `geniuz folder add` stays in the directory it was in, under that directory's name; and the first folder of an older Geniuz is the data directory's own `memory.db` (below). Pinned folders come first in every list.
 
 Before 5.3.1 every data directory had a first folder, "My memory", which is `~/.geniuz/memory.db` itself. On a computer that used an older Geniuz it stays exactly where it is: it is read when no folder is named, it keeps its ID and every address into it, and an older Geniuz still running goes on using it as before. Like 5.3.0, Geniuz won't archive or move it, because its file sits at the root beside every other folder. A fresh install makes no first folder: every folder is one you made.
 

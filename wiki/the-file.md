@@ -54,7 +54,7 @@ geniuz folder check Work
 geniuz folder check --all
 ```
 
-runs SQLite's own integrity check, says whether every guard is there, and exits 0 only when every folder checked is sound and none was left unchecked. It reads each file and never changes it. Finding the folders is done as every command does it, before the check: that gives a first folder an older Geniuz made an identity in place, if it has none yet (it is never moved), and finishes or undoes a move that was interrupted where that can be settled; one that can't be yet stays as it is, and is named.
+runs SQLite's own integrity check, says whether every guard is there, and exits 0 only when every folder checked is sound and none was left unchecked. It reads each file and never changes it. Finding the folders is done as every command does it, before the check: where a Geniuz before 5.3.1 left a `memory.db` in the data directory itself (My memory), that gives the file an identity in place if it has none yet, and never moves it; and it finishes or undoes a move that was interrupted where that can be settled; one that can't be yet stays as it is, and is named.
 
 ## Questions people used to ask the file
 

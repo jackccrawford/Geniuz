@@ -26,7 +26,7 @@ Most people like to be asked, once, whether notes should be kept in Geniuz: deci
 
 ## Commands
 
-Every keep names its folder (`--in`) and its gist (`-g`); a capture names its folder too. A plain recall reads the folder named in `.geniuz-folder` (or, on a computer that used Geniuz before 5.3.1, My memory, which stays where it was), and with neither, every folder; add `--in Work` to read Work, or `--all` for every folder.
+Every keep names its folder (`--in`) and its gist (`-g`); a capture names its folder too. A plain recall reads the first of these there is: the file `GENIUZ_DB` names, the folder named in `.geniuz-folder`, My memory (on a computer that used Geniuz before 5.3.1, where it stays), and otherwise every folder; add `--in Work` to read Work, or `--all` for every folder.
 
 ```bash
 # A fresh install has no folders. These examples keep in a folder called Work,

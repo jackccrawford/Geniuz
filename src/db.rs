@@ -2220,8 +2220,6 @@ mod tests {
         }
     }
 
-    /// Build a fresh DatabaseManager in a per-test tempdir. Returns the
-    /// tempdir guard so the caller keeps it alive for the test's lifetime.
     /// A folder renamed away by another program between this program opening it and
     /// reading it is refused before anything is written: SQLite names the -wal after the path a file was opened by, so a keep
     /// would start a second -wal at the old place, beside a file that is no longer there.
@@ -2249,6 +2247,8 @@ mod tests {
         assert_eq!(mode, "delete", "nothing was written to it");
     }
 
+    /// Build a fresh DatabaseManager in a per-test tempdir. Returns the
+    /// tempdir guard so the caller keeps it alive for the test's lifetime.
     fn fresh_db() -> (DatabaseManager, tempfile::TempDir) {
         let dir = tempdir().expect("tempdir");
         let db_path = dir.path().join("memory.db");
