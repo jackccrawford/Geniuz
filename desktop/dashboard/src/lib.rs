@@ -6,7 +6,7 @@
 // and query logic, used by the CLI, the MCP server, and this dashboard alike.
 
 use geniuz::db::{DatabaseManager, MemoryEntry};
-use geniuz::folders::{Folder, Registry, Remembered};
+use geniuz::folders::{open_found, Folder, Found, Registry, Remembered};
 use geniuz::settings::Settings;
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -15,14 +15,26 @@ use tauri::{Emitter, Manager};
 /// The folder this window works in. Resolved every time, because a folder can
 /// move while the window is open.
 fn db_path() -> Result<String, String> {
+    shown_folder().map(|f| f.path.to_string_lossy().into_owned())
+}
+
+/// The same, with the folder's ID, so that what is opened can be checked against it.
+fn shown_folder() -> Result<Found, String> {
     let reg = Registry::from_env();
     let shown = SHOWN.lock().map_err(|_| "The app is in a bad state.".to_string())?.clone();
     match shown {
         // The path, afresh: the folder may have moved, but it's still the one on screen.
-        Shown::Folder(uuid) => reg.find(&uuid).map(|f| f.db_path.to_string_lossy().into_owned()),
+        Shown::Folder(uuid) => reg.find(&uuid).map(Found::from),
         Shown::Failed(why) => Err(why),
-        Shown::NotYet => reg.resolve(None, None, None).map(|p| p.to_string_lossy().into_owned()),
+        // The folder a new window opens on (see `first_uuid`).
+        Shown::NotYet => first_uuid(&reg).and_then(|u| reg.find(&u)).map(Found::from),
     }
+}
+
+/// A folder chosen on the page, by its ID: opened only if it is that folder.
+fn open_folder(uuid: &str) -> Result<DatabaseManager, String> {
+    let reg = Registry::from_env();
+    open_found(|| reg.find(uuid).map(Found::from))
 }
 
 /// The folder this window is showing, set when the page loads. Every read and
@@ -32,23 +44,42 @@ static SHOWN: std::sync::Mutex<Shown> = std::sync::Mutex::new(Shown::NotYet);
 
 /// The folder the person chose to look at in this window: the window's own state,
 /// not the machine's. Keep here starts on the folder on screen and writes where its
-/// pulldown says. Kept across page reloads; a new launch opens on My memory.
+/// pulldown says. Kept across page reloads; a new launch opens on the folder a read
+/// would use (see `first_uuid`).
 static VIEW: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// Where a memory goes when no folder is named (My memory), as its UUID.
-fn first_uuid(reg: &Registry) -> Option<String> {
-    let using = reg.resolve(None, None, None).ok().map(|p| std::fs::canonicalize(&p).unwrap_or(p))?;
-    reg.scan().folders.iter()
-        .find(|f| std::fs::canonicalize(&f.db_path).unwrap_or_else(|_| f.db_path.clone()) == using)
-        .map(|f| f.uuid.clone())
+/// The folder a new window opens on, as its UUID: the one read when no folder is named
+/// (My memory, where a Geniuz before 5.3.1 made one), else, only where there is no first
+/// folder at all, the first by name. A first folder that is there and can't be used
+/// (damaged, two copies, from before 4.0, a link to a drive not plugged in) is not
+/// passed over for another: the reason is shown, as it was before 5.3.1 too.
+fn first_uuid(reg: &Registry) -> Result<String, String> {
+    let scan = reg.scan();
+    match reg.resolve(None, None, None) {
+        Ok(p) => {
+            let using = std::fs::canonicalize(&p).unwrap_or(p);
+            scan.folders.iter()
+                .find(|f| std::fs::canonicalize(&f.db_path).unwrap_or_else(|_| f.db_path.clone()) == using)
+                .map(|f| f.uuid.clone())
+                .ok_or_else(|| "My memory isn't available.".to_string())
+        }
+        Err(e) if e == geniuz::folders::NO_FOLDER_NAMED => scan.folders.iter()
+            .min_by_key(|f| f.name.to_lowercase())
+            .map(|f| f.uuid.clone())
+            .ok_or_else(|| NO_FOLDERS_YET.to_string()),
+        Err(e) => Err(e),
+    }
 }
 
-/// The folder this window shows: the one chosen here, else My memory.
+/// What a window with no folder to show says.
+const NO_FOLDERS_YET: &str = "There are no folders yet. Make one to begin.";
+
+/// The folder this window shows: the one chosen here, else the one a new window opens on.
 fn shown_uuid(reg: &Registry) -> Option<String> {
     if let Ok(slot) = SHOWN.lock() {
         if let Shown::Folder(u) = &*slot { return Some(u.clone()); }
     }
-    first_uuid(reg)
+    first_uuid(reg).ok()
 }
 
 #[derive(Clone)]
@@ -60,7 +91,9 @@ enum Shown {
 }
 
 fn open_db() -> Result<DatabaseManager, String> {
-    DatabaseManager::open_existing(&db_path()?).or_else(|_| DatabaseManager::open_existing(&db_path()?))
+    // A folder that moves while it is opened is looked for again, and a file left in
+    // its place is never taken for it.
+    open_found(shown_folder)
 }
 
 // -------------------------------------------------------------------------
@@ -303,7 +336,7 @@ fn remember_memory(
 ) -> Result<String, String> {
     // The folder chosen on the page, or the one on screen.
     let db = match folder {
-        Some(uuid) => DatabaseManager::open_existing(&Registry::from_env().find(&uuid)?.db_path.to_string_lossy())?,
+        Some(uuid) => open_folder(&uuid)?,
         None => open_db()?,
     };
     // A reply goes under a memory in this same folder. db.keep refuses a parent
@@ -569,7 +602,7 @@ fn in_find_order(
 #[tauri::command]
 fn get_memory_detail(uuid: String, folder: Option<String>) -> Result<Option<MemoryDetail>, String> {
     let db = match folder {
-        Some(id) => DatabaseManager::open_existing(&Registry::from_env().find(&id)?.db_path.to_string_lossy())?,
+        Some(id) => open_folder(&id)?,
         None => open_db()?,
     };
     let entry = db.get_by_uuid_prefix(&uuid)?;
@@ -592,7 +625,7 @@ fn get_memory_detail(uuid: String, folder: Option<String>) -> Result<Option<Memo
 #[tauri::command]
 fn get_image(id: String, folder: Option<String>) -> Result<String, String> {
     let db = match folder {
-        Some(f) => DatabaseManager::open_existing(&Registry::from_env().find(&f)?.db_path.to_string_lossy())?,
+        Some(f) => open_folder(&f)?,
         None => open_db()?,
     };
     let (info, data) = db.image(&id)?.ok_or_else(|| format!("No image {} in this folder.", id.to_uppercase()))?;
@@ -832,15 +865,7 @@ fn bind_current_folder() -> Result<FolderList, String> {
         return Ok(folder_list(&reg, Some(&uuid)));
     }
     // One decision: what's bound is exactly what the page is told it's showing.
-    let resolved = reg.resolve(None, None, None);
-    let chosen = resolved.and_then(|p| {
-        let path = std::fs::canonicalize(&p).unwrap_or(p);
-        let scan = reg.scan();
-        let found = scan.folders.iter().find(|f| {
-            std::fs::canonicalize(&f.db_path).unwrap_or_else(|_| f.db_path.clone()) == path
-        });
-        found.map(|f| f.uuid.clone()).ok_or_else(|| "My memory isn't available.".to_string())
-    });
+    let chosen = first_uuid(&reg);
     let mut slot = SHOWN.lock().map_err(|_| "The app is in a bad state.".to_string())?;
     match chosen {
         Ok(uuid) => {
@@ -1776,7 +1801,7 @@ mod tests {
             }
         };
         let first = folder_list(&reg, None);
-        assert_eq!(names(&first), ["My memory", "Play", "Work"]);
+        assert_eq!(names(&first), ["Play", "Work"], "5.3.1 makes no first folder");
         for _ in 0..2 {
             a_minute_passes();
             assert_eq!(names(&folder_list(&reg, None)), names(&first));
@@ -1796,7 +1821,7 @@ mod tests {
             assert_ne!(written(&shm), before, "the plain scan no longer rewrites the index: this test proves nothing");
         }
         reg.rename("Play", "Rest").unwrap();
-        assert_eq!(names(&folder_list(&reg, None)), ["My memory", "Rest", "Work"]);
+        assert_eq!(names(&folder_list(&reg, None)), ["Rest", "Work"]);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -2047,6 +2072,54 @@ mod tests {
         assert_eq!(Settings::load_strict().unwrap(), shown, "as saved");
     }
 
+    /// A window opens on the first folder where there is one, and on the first by name
+    /// only where there is none. A first folder that is there and can't be used is not
+    /// passed over in silence for another: as in 5.3.0, its reason is what the window shows.
+    #[test]
+    fn a_window_opens_on_another_folder_only_when_there_is_no_first_folder() {
+        let tmp = std::env::temp_dir().join(format!("geniuz-first-uuid-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let home = |name: &str| {
+            let h = tmp.join(name);
+            std::fs::create_dir_all(&h).unwrap();
+            let reg = Registry::new(&h);
+            let work = reg.create("Work", "", None).unwrap();
+            (reg, work)
+        };
+        // No first folder: the first by name.
+        let (reg, work) = home("fresh");
+        assert_eq!(first_uuid(&reg).unwrap(), work.uuid);
+        // A first folder: it, though another comes first by name.
+        let (reg, _) = home("upgraded");
+        reg.ensure_default().unwrap();
+        assert_eq!(first_uuid(&reg).unwrap(), reg.find("My memory").unwrap().uuid);
+        // A first folder that can't be used: its reason, not Work.
+        let (reg, _) = home("damaged");
+        std::fs::write(reg.home().join("memory.db"), b"").unwrap();
+        let why = first_uuid(&reg).unwrap_err();
+        assert!(why.contains("Couldn't identify"), "{why}");
+        #[cfg(unix)]
+        {
+            let (reg, _) = home("unplugged");
+            std::os::unix::fs::symlink(tmp.join("not-there").join("memory.db"), reg.home().join("memory.db")).unwrap();
+            let why = first_uuid(&reg).unwrap_err();
+            assert!(why.contains("unable to open database file"), "{why}");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A first launch, before any folder is made, is told there are none, in the words
+    /// the page knows (frontend/src/components/noFolders.js) and answers with its empty
+    /// state and New folder button, not an error page.
+    fn a_first_launch_with_no_folders_is_told_so() {
+        assert!(Registry::from_env().scan().folders.is_empty());
+        let said = bind_current_folder().err().unwrap();
+        assert!(said.starts_with("There are no folders yet."), "{said}");
+        assert!(open_db().err().unwrap().starts_with("There are no folders yet."));
+        // As a launch that hasn't looked yet, for what the other tests here do.
+        *SHOWN.lock().unwrap() = Shown::NotYet;
+    }
+
     /// Find's Exact mode returns lines, the harvest and the scope, from the
     /// data folder GENIUZ_HOME names (a scratch one here, never a real one).
     #[test]
@@ -2059,6 +2132,7 @@ mod tests {
         // user, wherever GENIUZ_HOME is. These tests' helper has a name of its own.
         std::env::set_var("GENIUZ_EMBED_SOCKET", format!("dashboard-test-{}", std::process::id()));
         std::env::remove_var("XDG_RUNTIME_DIR");
+        a_first_launch_with_no_folders_is_told_so();
         background_backfill_uses_the_embedding_service(&dir);
         // Every keep below embeds with the service here: the built-in model's directory
         // can't be made (a file stands where it would go), so nothing is downloaded.
@@ -2066,6 +2140,9 @@ mod tests {
         std::fs::write(&no_models, "").unwrap();
         std::env::set_var("GENIUZ_MODELS_PATH", no_models.join("models"));
         std::env::set_var("GENIUZ_EMBED_URL", embedding_service_here());
+        // A data directory made by 5.3.1 has no first folder: the window opens on the first
+        // by name, this one, not the Notes the backfill check above kept in.
+        let _ = Registry::from_env().create("Desk", "", None);
         let db = open_db().unwrap();
         db.keep("Roundup\nCubic reviewed the PR; see 13625F6B:D824ADA7.\nDevin filed issues.", "reviews", None).unwrap();
         db.keep("Asked Devin to retest.", "follow-up", None).unwrap();

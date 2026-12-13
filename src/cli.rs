@@ -9,7 +9,7 @@ use std::path::PathBuf;
     version,
     about = "Your AI remembers now",
     long_about = "GENIUZ: Your AI remembers now.\n\nYour AI starts every conversation from zero. Geniuz keeps what matters,\nthe calls you made and the reasons behind them, on your own computer,\nwhere any AI you use can find it: Claude Desktop through MCP, or any\nagent that can run a command. A memory is never edited, so the record holds.",
-    before_help = "Start here: 'geniuz recall' shows what's in your folder.",
+    before_help = "Start here: 'geniuz recall' shows your newest memories, and 'geniuz folder create <name>' makes a folder to keep them in.",
     after_help = "Examples:\n  geniuz keep -f Work -c \"Chose the smaller vendor: faster support\" -g \"decision: vendor\"\n  geniuz recall \"vendor\"                 Search, by meaning and by words\n  geniuz recall --grep Acme              Literal text: every line that has it\n  geniuz recall 13625F6B:3487B9B0        Open one memory by its address\n  geniuz recall --all \"pricing\"          Every folder at once\n  geniuz capture -f Docs ./policies/     Keep a folder of documents\n\nFolders: 'geniuz folder list' shows them; -f <name> uses one for a command.\n  A project, a team, an agent: each can have its own, or share one.\n\nData: everything stays in .geniuz in your home directory.\n  GENIUZ_HOME moves it; GENIUZ_DB names one memory file.\n\nUse \"geniuz <command> --help\" for more."
 )]
 pub struct Cli {
@@ -395,7 +395,7 @@ pub enum FolderCommand {
         json: bool,
     },
 
-    /// Show one folder in full (without a name: the folder chosen for reading, by -f or the usual fallback)
+    /// Show one folder in full (without a name: the one a read uses, named by -f, a .geniuz-folder file or GENIUZ_DB, else the first folder of a Geniuz from before 5.3.1)
     Show {
         /// Name or 8-character ID
         name: Option<String>,

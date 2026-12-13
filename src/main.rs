@@ -322,10 +322,15 @@ fn explicit_db_env() -> Option<String> {
 }
 
 pub fn resolve_db_path() -> Result<PathBuf, String> {
+    resolve_found().map(|found| found.path)
+}
+
+/// The same, with the ID of the folder found, for checking what is opened.
+pub fn resolve_found() -> Result<geniuz::folders::Found, String> {
     let flag = IN_FOLDER.get().and_then(|f| f.as_deref());
     let env_db = explicit_db_env();
     let cwd = std::env::current_dir().ok();
-    geniuz::folders::Registry::from_env().resolve(flag, env_db.as_deref(), cwd.as_deref())
+    geniuz::folders::Registry::from_env().resolve_found(flag, env_db.as_deref(), cwd.as_deref())
 }
 
 /// An image's bytes, from a file or (for `-`) the pipe. The file is only read, and
@@ -357,7 +362,7 @@ pub fn get_db() -> Result<db::DatabaseManager, String> {
     if explicit_db_env().is_some_and(|s| !s.is_empty()) && IN_FOLDER.get().and_then(|f| f.as_deref()).is_none() {
         return db::DatabaseManager::new(&resolve_db_path()?.to_string_lossy());
     }
-    open_resolved(resolve_db_path)
+    open_resolved(resolve_found)
 }
 
 /// What `keep` and `capture` say without `-f`. A memory is written only where the
@@ -371,16 +376,14 @@ pub const KEEP_NEEDS_FOLDER: &str = "Name the folder to keep this in, with -f <f
 pub fn get_db_to_keep() -> Result<db::DatabaseManager, String> {
     let named = IN_FOLDER.get().and_then(|f| f.as_deref()).ok_or_else(|| KEEP_NEEDS_FOLDER.to_string())?;
     let reg = geniuz::folders::Registry::from_env();
-    open_resolved(|| reg.find(named).map(|f| f.db_path))
+    open_resolved(|| reg.find(named).map(geniuz::folders::Found::from))
 }
 
-/// Open the folder `find` names. If it moved in between, ask once more: it will
-/// be at its new path. Never create a store as a side effect of choosing a folder.
-pub fn open_resolved(find: impl Fn() -> Result<PathBuf, String>) -> Result<db::DatabaseManager, String> {
-    match db::DatabaseManager::open_existing(&find()?.to_string_lossy()) {
-        Ok(db) => Ok(db),
-        Err(_) => db::DatabaseManager::open_existing(&find()?.to_string_lossy()),
-    }
+/// Open the folder `find` finds, and only that folder: if it moved in between, it is
+/// looked for again (see `geniuz::folders::open_found`). Never create a store as a side
+/// effect of choosing a folder.
+pub fn open_resolved(find: impl Fn() -> Result<geniuz::folders::Found, String>) -> Result<db::DatabaseManager, String> {
+    geniuz::folders::open_found(find)
 }
 
 /// Convert a UTC timestamp string from SQLite into a human-readable
@@ -540,9 +543,11 @@ fn scope_json(db: &db::DatabaseManager, window: &geniuz::window::Window, mode: &
 }
 
 /// `recall --all`: every folder, merged, each result labelled with its address.
+/// `action` names the command in --json: `recent` reads every folder too, where there
+/// is no first folder, and its output keeps its own name.
 fn recall_all(
     query: Option<&str>, full: bool,
-    window: &geniuz::window::Window, limit: usize, json: bool,
+    window: &geniuz::window::Window, limit: usize, json: bool, action: &str,
 ) -> Result<String, String> {
     use geniuz::folders::{search_across, Registry, Search};
     let reg = Registry::from_env();
@@ -577,7 +582,7 @@ fn recall_all(
             v
         }).collect();
         return serde_json::to_string_pretty(&serde_json::json!({
-            "ok": true, "action": "recall", "count": data.len(), "memories": data,
+            "ok": true, "action": action, "count": data.len(), "memories": data,
             "searched": {
                 "folders": found.searched, "memories": found.memories, "mode": mode, "since": window.since_label, "until": window.until_label,
                 "from_utc": window.applied_utc().0, "before_utc": window.applied_utc().1,
@@ -614,6 +619,10 @@ fn recall_all(
         scope.push_str(&format!(" · {}", window.describe()));
     }
     lines.push(scope);
+    // Nothing to read at all: the way to make somewhere, as every other command says.
+    if found.searched == 0 && reg.scan().is_empty() {
+        lines.push(NO_FOLDERS_YET.to_string());
+    }
     Ok(lines.join("\n"))
 }
 
@@ -1142,8 +1151,62 @@ fn threads_line(f: &db::Facts) -> String {
     line
 }
 
+/// What a command that names no folder is told where there is no first folder, in its
+/// own terms: `--all` only where the command takes it, and the way to make a folder
+/// where there is none.
+fn no_folder_named(takes_all: bool) -> String {
+    if geniuz::folders::Registry::from_env().scan().is_empty() {
+        return NO_FOLDERS_YET.to_string();
+    }
+    if takes_all {
+        return "No folder was named. Name one with -f <folder> (`geniuz folder list` lists them), or use every folder with --all.".to_string();
+    }
+    geniuz::folders::NO_FOLDER_NAMED.to_string()
+}
+
+/// A read that named no folder went to the first folder, which holds no memories, while
+/// other folders exist: a closing line says which folder was read and that there are
+/// others, since "nothing here" mustn't read as "nothing anywhere". `None` otherwise.
+fn empty_first_folder(db: &db::DatabaseManager) -> Option<String> {
+    if IN_FOLDER.get().and_then(|f| f.as_deref()).is_some() || explicit_db_env().is_some_and(|s| !s.is_empty()) {
+        return None;
+    }
+    if db.count().ok()? != 0 {
+        return None;
+    }
+    let reg = geniuz::folders::Registry::from_env();
+    let here = std::fs::canonicalize(&db.db_path).ok()?;
+    if std::fs::canonicalize(reg.home().join("memory.db")).ok()? != here {
+        return None;
+    }
+    let scan = reg.scan();
+    let is_here = |f: &&geniuz::folders::Folder| std::fs::canonicalize(&f.db_path).ok().as_ref() == Some(&here);
+    let name = scan.folders.iter().find(is_here)?.name.clone();
+    let others = scan.folders.iter().filter(|f| !is_here(f)).count();
+    (others > 0).then(|| format!(
+        "{} is the folder read when none is named, and it is empty. {} other {} {}: -f <folder> reads one, and --all reads every folder.",
+        on_screen(&name), others, if others == 1 { "folder" } else { "folders" }, if others == 1 { "exists" } else { "exist" }
+    ))
+}
+
+/// Said where a command needs a folder and there are none.
+const NO_FOLDERS_YET: &str = "There are no folders yet. Make one with `geniuz folder create <name>`, then name it with -f <name>.";
+
 fn run(cli: Cli) -> Result<String, String> {
     let _ = IN_FOLDER.set(cli.in_folder.clone());
+    let takes_all = matches!(&cli.command, Command::Backfill { .. } | Command::Folder(cli::FolderCommand::Check { .. }));
+    run_command(cli).map_err(|e| {
+        if e == geniuz::folders::NO_FOLDER_NAMED {
+            no_folder_named(takes_all)
+        } else if e == KEEP_NEEDS_FOLDER && geniuz::folders::Registry::from_env().scan().is_empty() {
+            NO_FOLDERS_YET.to_string()
+        } else {
+            e
+        }
+    })
+}
+
+fn run_command(cli: Cli) -> Result<String, String> {
     match cli.command {
         Command::Skill => {
             Ok(skill_text())
@@ -1557,10 +1620,10 @@ fn run(cli: Cli) -> Result<String, String> {
                 return Err(COUNT_NO_QUERY.to_string());
             }
 
-            if all {
-                if IN_FOLDER.get().and_then(|f| f.as_deref()).is_some() {
-                    return Err("--all searches every folder, so it can't be combined with --in.".to_string());
-                }
+            // Every folder: asked for with --all, or read when no folder is named and
+            // there is no first folder to read instead (a data directory made by 5.3.1 or
+            // later). Its closing line says how many folders were searched.
+            let every_folder = || -> Result<String, String> {
                 if count {
                     return print_count(recall_count_all(&grep, &window, json)?);
                 }
@@ -1575,19 +1638,30 @@ fn run(cli: Cli) -> Result<String, String> {
                     }
                     return Ok(mcp::grep_all_text(&found, &grep).lines().map(on_screen).collect::<Vec<_>>().join("\n"));
                 }
-                return recall_all(query.as_deref(), full, &window, limit.unwrap_or(20), json);
+                recall_all(query.as_deref(), full, &window, limit.unwrap_or(20), json, "recall")
+            };
+            if all {
+                if IN_FOLDER.get().and_then(|f| f.as_deref()).is_some() {
+                    return Err("--all searches every folder, so it can't be combined with --in.".to_string());
+                }
+                return every_folder();
             }
 
             // An address names its own folder, wherever this command would
             // otherwise have looked.
             let opened = query.as_deref().and_then(geniuz::folders::parse_address);
             let thread_address = thread.as_deref().and_then(geniuz::folders::parse_address);
+            let by_default = opened.is_none() && thread_address.is_none();
             let db = match opened.as_ref().or(thread_address.as_ref()) {
                 Some((folder, _)) => {
                     let reg = geniuz::folders::Registry::from_env();
-                    open_resolved(|| Ok(reg.find(folder)?.db_path))?
+                    open_resolved(|| reg.find(folder).map(geniuz::folders::Found::from))?
                 }
-                None => get_db()?,
+                // One memory at random, or one thread, is in one folder: those are refused.
+                None => match get_db() {
+                    Err(e) if e == geniuz::folders::NO_FOLDER_NAMED && !random && thread.is_none() => return every_folder(),
+                    other => other?,
+                },
             };
             let thread = thread_address.map(|(_, memory)| memory).or(thread);
             if count {
@@ -1705,7 +1779,8 @@ fn run(cli: Cli) -> Result<String, String> {
                 return Ok(scope);
             }
             if entries.is_empty() {
-                return Ok(format!("No memories found.\n{scope}"));
+                let note = if by_default { empty_first_folder(&db).map(|n| format!("\n{n}")).unwrap_or_default() } else { String::new() };
+                return Ok(format!("No memories found.\n{scope}{note}"));
             }
             let harvest = db.harvest(&entries, query.as_deref().unwrap_or(""));
 
@@ -1763,7 +1838,12 @@ fn run(cli: Cli) -> Result<String, String> {
 
         Command::Recent { limit, full, since, until, json } => {
             let window = geniuz::window::Window::parse(since.as_deref(), until.as_deref())?;
-            let db = get_db()?;
+            // No folder named, and no first folder to read instead: every folder, as
+            // `recall --all` reads them.
+            let db = match get_db() {
+                Err(e) if e == geniuz::folders::NO_FOLDER_NAMED => return recall_all(None, full, &window, limit, json, "recent"),
+                other => other?,
+            };
             let mut entries = db.recent_in(&window, limit)?;
             db.mark_images(&mut entries);
 
@@ -1789,11 +1869,12 @@ fn run(cli: Cli) -> Result<String, String> {
             if entries.is_empty() && limit == 0 {
                 return Ok(scope);
             }
+            let note = if entries.is_empty() { empty_first_folder(&db).map(|n| format!("\n{n}")).unwrap_or_default() } else { String::new() };
             if entries.is_empty() && window.is_all() {
-                return Ok("No memories yet.".to_string());
+                return Ok(format!("No memories yet.{note}"));
             }
             if entries.is_empty() {
-                return Ok(format!("No memories found.\n{scope}"));
+                return Ok(format!("No memories found.\n{scope}{note}"));
             }
             let harvest = db.harvest(&entries, "");
 
@@ -1832,7 +1913,7 @@ fn run(cli: Cli) -> Result<String, String> {
                             return Err(format!("--since {} is in folder {}, but -f names {}", since.as_deref().unwrap_or_default(), named.name, flag));
                         }
                     }
-                    open_resolved(|| Ok(named.db_path.clone()))?
+                    open_resolved(|| Ok(geniuz::folders::Found::from(named.clone())))?
                 }
                 None => get_db()?,
             };
@@ -1958,7 +2039,13 @@ fn run(cli: Cli) -> Result<String, String> {
                 if IN_FOLDER.get().and_then(|f| f.as_deref()).is_some() {
                     return Err("--all backfills every folder, so it can't be combined with --in.".to_string());
                 }
-                return backfill_all_text(geniuz::folders::backfill_all(&geniuz::folders::Registry::from_env()));
+                let reg = geniuz::folders::Registry::from_env();
+                let report = geniuz::folders::backfill_all(&reg);
+                // Nothing done and nothing skipped may be because there is nothing at all.
+                if report.done.is_empty() && report.skipped.is_empty() && reg.scan().is_empty() {
+                    return Ok("There are no folders yet, so there is nothing to cache.".to_string());
+                }
+                return backfill_all_text(report);
             }
             backfill_folder(&get_db()?, geniuz::embedding::create_backend)
         }

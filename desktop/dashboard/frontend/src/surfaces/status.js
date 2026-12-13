@@ -6,8 +6,15 @@
 
 import * as api from '../api.js';
 import * as fmt from '../format.js';
+import { getState } from '../store.js';
+import { noFoldersPage } from '../components/noFolders.js';
 
 export async function mount(container) {
+  if (getState().noFolders) {
+    container.innerHTML = '';
+    container.appendChild(noFoldersPage('Status'));
+    return;
+  }
   container.innerHTML = `<div class="surface-loading">Reading status…</div>`;
 
   let status;
@@ -24,7 +31,7 @@ export async function mount(container) {
           <div class="surface-error">
             <h2>Couldn't read status.</h2>
             <p>${escapeHtml(e?.message || String(e))}</p>
-            <p>Expected file: <code>~/.geniuz/memory.db</code></p>
+            <p>Folders live in <code>~/.geniuz</code>, each in a directory named by its ID.</p>
           </div>
         </div>
       </main>

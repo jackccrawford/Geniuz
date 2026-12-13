@@ -58,12 +58,17 @@ struct GeniuzMenu: View {
     private var shownFolder: FolderOption? {
         if let id = service.shownFolderID, let f = service.folders.first(where: { $0.uuid == id }) { return f }
         // With no default set, the menu shows the first folder: name it and check it.
-        return service.folders.first(where: { $0.inUse })
-            ?? service.folders.first(where: { $0.path == service.firstFolderPath })
+        // Else the first by name: from 5.3.1 a data directory may have no first folder.
+        if let f = service.folders.first(where: { $0.inUse })
+            ?? service.folders.first(where: { $0.path == service.firstFolderPath }) { return f }
+        // A first folder that is there and can't be read is not passed over for another.
+        if service.firstFolderIsThere { return nil }
+        return service.folders.min(by: { $0.name.lowercased() < $1.name.lowercased() })
     }
 
     private var currentFolderName: String {
-        shownFolder?.name ?? "My memory"
+        // My memory, as 5.3.0 named it, where its file is there but can't be read.
+        shownFolder?.name ?? (service.firstFolderIsThere ? "My memory" : "No folders yet")
     }
 
     /// Which folder this menu is showing, and the way to another. One folder

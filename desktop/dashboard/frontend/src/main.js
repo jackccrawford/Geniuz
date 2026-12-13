@@ -25,6 +25,7 @@ const carriesFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files')
 window.addEventListener('dragover', (e) => { if (carriesFiles(e)) e.preventDefault(); });
 window.addEventListener('drop', (e) => { if (carriesFiles(e)) e.preventDefault(); });
 import { openFolderDialog } from './components/folderDialog.js';
+import { isNoFolders } from './components/noFolders.js';
 
 // Tag the document so CSS can target Tauri-specific rules.
 if (window.__TAURI__) {
@@ -54,6 +55,7 @@ async function bootstrap() {
   let dataDir = null;
   let stats = { total_memories: null };
   let folders = null;
+  let noFolders = false;
   if (api.isTauri()) {
     try {
       folders = await api.bindCurrentFolder();
@@ -63,10 +65,12 @@ async function bootstrap() {
       ]);
       stats = await api.getFolderStats();
     } catch (e) {
-      console.error('[geniuz] bootstrap failed:', e);
+      // A first launch, before any folder is made, is not a failure: each page says so.
+      noFolders = isNoFolders(e);
+      if (!noFolders) console.error('[geniuz] bootstrap failed:', e);
     }
   }
-  setState({ appVersion: version, dataDir, folders });
+  setState({ appVersion: version, dataDir, folders, noFolders });
   // The menu lists folders, so it follows whatever this load found.
   if (api.isTauri()) api.refreshMenu(true).catch((e) => console.error('[geniuz] menu:', e));
 

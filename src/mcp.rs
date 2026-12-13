@@ -92,7 +92,7 @@ fn tool_definitions() -> Value {
     let mut tools = base_tool_definitions();
     let folder = json!({
         "type": "string",
-        "description": "Which folder to read, by name or 8-character ID. Choose one with the folders tool. Left out, this reads the folder set for where you were started (a .geniuz-folder file or GENIUZ_DB), else My memory. An unknown name is an error, never a different folder."
+        "description": "Which folder to read, by name or 8-character ID. Choose one with the folders tool. Left out, this reads the folder set for where you were started (a .geniuz-folder file or GENIUZ_DB); else the first folder (My memory), where there is one; else every folder, as all does. An unknown name is an error, never a different folder."
     });
     for tool in tools["tools"].as_array_mut().into_iter().flatten() {
         if tool["name"] != "folders" {
@@ -554,6 +554,10 @@ fn execute_folders(reg: &Registry, params: &Value) -> (String, bool) {
     if !scan.blocked.is_empty() {
         lines.push(format!("{} blocked as copies of each other, until one is moved.", scan.blocked.len()));
     }
+    // An empty answer would read as a failure to answer.
+    if scan.is_empty() {
+        lines.insert(0, "There are no folders yet. This tool makes one, given create.".to_string());
+    }
     (lines.join("\n"), false)
 }
 
@@ -563,19 +567,33 @@ fn in_agents_tree(db_path: &std::path::Path) -> bool {
         .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("agents"))
 }
 
-/// The store for this call: the named folder, or My memory.
+/// The store for this call: the named folder, else the one a read that names none
+/// goes to (see `Registry::resolve`).
 fn open_for_call(reg: &Registry, params: &Value) -> Result<DatabaseManager, String> {
     let named = params.get("folder").and_then(|f| f.as_str()).map(str::trim).filter(|f| !f.is_empty());
     match named {
         // State, not instruction: this caller has the folders tool, not a shell.
         Some(q) => crate::open_resolved(|| {
             reg.find(q)
-                .map(|f| f.db_path)
+                .map(geniuz::folders::Found::from)
                 .map_err(|e| if e.starts_with("No folder") { format!("No folder called \"{}\". The folders tool lists them.", q) } else { e })
         }),
-        None => crate::get_db(),
+        None => crate::get_db().map_err(|e| if e == geniuz::folders::NO_FOLDER_NAMED { no_folder_named(reg) } else { e }),
     }
 }
+
+/// What a call that names no folder is told where there is none to read by default:
+/// in this server's terms, the folder argument and the folders tool.
+fn no_folder_named(reg: &Registry) -> String {
+    if reg.scan().is_empty() {
+        NO_FOLDERS_YET.to_string()
+    } else {
+        "No folder was named, and this call reads one folder. The folders tool lists them; folder names one.".to_string()
+    }
+}
+
+/// Said where a call needs a folder and there are none.
+const NO_FOLDERS_YET: &str = "There are no folders yet. The folders tool makes one, given create.";
 
 /// A query or thread given as an address names its own folder. `None` means
 /// the arguments hold no address.
@@ -588,7 +606,7 @@ fn recall_by_address(reg: &Registry, args: &Value) -> Option<(String, bool)> {
     let open = || -> Result<DatabaseManager, String> {
         crate::open_resolved(|| {
             reg.find(&folder)
-                .map(|f| f.db_path)
+                .map(geniuz::folders::Found::from)
                 // Only an ID that names no folder is said so: a folder that is there but
                 // can't be used (two copies of it in reach) says why, as open_for_call does.
                 .map_err(|e| if e.starts_with("No folder") { format!("No folder with the ID {}. The folders tool lists them.", folder) } else { e })
@@ -786,6 +804,10 @@ fn execute_recall_all(reg: &Registry, backend: Option<&dyn EmbeddingBackend>, ar
         scope.push_str(&format!(" · {}", window.describe()));
     }
     lines.push(scope);
+    // Nothing to read at all: how there comes to be something, as the other calls say.
+    if found.searched == 0 && reg.scan().is_empty() {
+        lines.push(NO_FOLDERS_YET.to_string());
+    }
     (lines.join("\n"), false)
 }
 
@@ -863,10 +885,23 @@ fn call_tool(
     if matches!(name, "keep" | "remember")
         && args.get("folder").and_then(|f| f.as_str()).map(str::trim).is_none_or(str::is_empty)
     {
+        if reg.scan().is_empty() {
+            return (format!("Error: folder is required. {}", NO_FOLDERS_YET), true);
+        }
         return ("Error: folder is required: name the folder to keep this in. The folders tool lists them.".to_string(), true);
     }
     let db = match open_for_call(reg, args) {
         Ok(db) => db,
+        // A read that names no folder, where there is no first folder to read instead
+        // (a data directory made by 5.3.1 or later), reads every folder, as all does. A
+        // thread is in one folder, so that call is refused.
+        Err(_) if matches!(name, "recall" | "recall_recent")
+            && args.get("folder").and_then(|f| f.as_str()).map(str::trim).is_none_or(str::is_empty)
+            && args.get("thread").and_then(|t| t.as_str()).is_none_or(|t| t.trim().is_empty())
+            && crate::get_db().is_err_and(|e| e == geniuz::folders::NO_FOLDER_NAMED) =>
+        {
+            return execute_recall_all(reg, backend, args);
+        }
         Err(e) => return (format!("Error: {}", e), true),
     };
     match name {
@@ -889,8 +924,15 @@ fn call_tool(
             // "Nothing here" mustn't read as "nothing anywhere".
             if !is_error && db.count().unwrap_or(1) == 0 {
                 let here = std::fs::canonicalize(&db.db_path).ok();
-                let elsewhere = reg
-                    .scan()
+                let scan = reg.scan();
+                // Read because no folder was named: the first folder. Said, with what else
+                // there is, since the caller didn't choose it.
+                let unnamed = args.get("folder").and_then(|f| f.as_str()).map(str::trim).is_none_or(str::is_empty);
+                let first = (unnamed && here.is_some() && here == std::fs::canonicalize(reg.home().join("memory.db")).ok())
+                    .then(|| scan.folders.iter().find(|f| std::fs::canonicalize(&f.db_path).ok() == here).map(|f| f.name.clone()))
+                    .flatten();
+                let others = scan.folders.iter().filter(|f| std::fs::canonicalize(&f.db_path).ok() != here).count();
+                let elsewhere = scan
                     .folders
                     .iter()
                     .filter(|f| std::fs::canonicalize(&f.db_path).ok() != here)
@@ -912,7 +954,20 @@ fn call_tool(
                     } else {
                         String::new()
                     };
+                    if let Some(name) = &first {
+                        return (format!(
+                            "{} is the folder read when none is named, and it is empty. Other folders hold memories: {}{}. \
+                             The folder argument reads one of them, and all reads every folder.",
+                            name, shown, more
+                        ), false);
+                    }
                     return (format!("This folder is empty. Other folders hold memories: {}{}.", shown, more), false);
+                }
+                if let (Some(name), true) = (&first, others > 0) {
+                    return (format!(
+                        "{}\n{} is the folder read when none is named, and it is empty, as {} the {} other {}.",
+                        text, name, if others == 1 { "is" } else { "are" }, others, if others == 1 { "folder" } else { "folders" }
+                    ), false);
                 }
             }
             (text, is_error)
@@ -1694,7 +1749,7 @@ mod tests {
         assert!(last.starts_with("searched: ") && last.contains("since 7d until 2099-01-01"), "{text}");
         // All of time is said as before, with no window.
         let (text, _) = call_tool(&reg, None, "recall", &json!({ "all": true, "grep": "harbor" }));
-        assert_eq!(text.lines().last().unwrap(), "searched: 2 folders · grep \"harbor\"", "{text}");
+        assert_eq!(text.lines().last().unwrap(), "searched: 1 folder · grep \"harbor\"", "{text}");
     }
 
     #[test]
@@ -1777,10 +1832,10 @@ mod tests {
     fn recall_across_folders_closes_with_its_window() {
         let (_tmp, reg, _work) = registry_with_work();
         let (text, _) = call_tool(&reg, None, "recall", &json!({ "all": true, "since": "7d", "until": "2099-01-01" }));
-        assert_eq!(text.lines().last().unwrap(), "searched: 2 folders · 0 memories · recent · since 7d until 2099-01-01", "{text}");
+        assert_eq!(text.lines().last().unwrap(), "searched: 1 folder · 0 memories · recent · since 7d until 2099-01-01", "{text}");
         // All of time is said as before, with no window.
         let (text, _) = call_tool(&reg, None, "recall", &json!({ "all": true, "query": "budget" }));
-        assert_eq!(text.lines().last().unwrap(), "searched: 2 folders · 0 memories · keyword \"budget\"", "{text}");
+        assert_eq!(text.lines().last().unwrap(), "searched: 1 folder · 0 memories · keyword \"budget\"", "{text}");
     }
 
     #[test]
@@ -1938,8 +1993,12 @@ mod tests {
 pub fn serve() {
     let reg = Registry::from_env();
     // Fail early on a broken setup, but hold nothing: each call resolves afresh.
+    // No folder to read by default is the usual state of a data directory made by
+    // 5.3.1 or later, and nothing to report.
     if let Err(e) = crate::get_db() {
-        eprintln!("[geniuz] Couldn't open your folder: {}", e);
+        if e != geniuz::folders::NO_FOLDER_NAMED {
+            eprintln!("[geniuz] Couldn't open your folder: {}", e);
+        }
     }
 
     // Build the embedding backend once and reuse it for every

@@ -122,13 +122,13 @@ To give a project its own folder for reading, put the folder's name or ID in a `
 
 Wherever the writer says. Every keep names its folder: `-f Work` on the command line, the folder in the dashboard's Keep pulldown, or the folder your AI chooses with its folders tool. On the command line and from your AI, a keep that names no folder is refused; nothing is kept by guess. The terminal app is the one exception: it keeps in the folder named on its top line, the one `-f` names, else the one `recall` would read. The easiest way to keep something is to ask your AI to save it: it knows your folders and picks the right one.
 
-Reading is more forgiving. `recall` with no folder reads the database `GENIUZ_DB` names, else the project's `.geniuz-folder`, else My memory, and `recall --all` reads every folder.
+Reading is more forgiving. `recall` with no folder reads the database `GENIUZ_DB` names, else the project's `.geniuz-folder`, else My memory where an older Geniuz made one; with none of these it reads every folder, as `recall --all` does. A command that reads one folder, such as `status` or `folder show`, asks you to name it instead. `recall --all` always reads every folder.
 
 ### Reading a folder
 
 The memories view loads 100 at a time, newest or oldest first, and loads more as you scroll. Memories are numbered by age, so #1 is always the oldest, whichever way you sort.
 
-Editing a description keeps the old wording. Your first folder, "My memory", can be renamed, but it can't be moved or archived, because other files live beside it.
+Editing a description keeps the old wording. Your first folder, "My memory", if you have one from before 5.3.1, stays where it is: it can be renamed, but it can't be moved or archived, because other files live beside it.
 
 ## Images
 
@@ -184,7 +184,7 @@ On Windows and Linux, use Ctrl in place of ⌘.
 
 ## Where your data lives
 
-Everything is under `~/.geniuz/` unless you moved it: `memory.db`, one directory per folder you made, `archive/`, `models/`, `settings.json` and `bin/`. A few small files hold your choices: `added-folders`, `pinned-folders` and `shortcuts.json`. A `current` file from before 5.0.8 is no longer read.
+Everything is under `~/.geniuz/` unless you moved it: one directory per folder, named by its ID, `archive/`, `models/`, `settings.json` and `bin/`, and, on a computer that used a Geniuz before 5.3.1, `memory.db`: My memory, which stays where it is. A few small files hold your choices: `added-folders`, `pinned-folders` and `shortcuts.json`. A `current` file from before 5.0.8 is no longer read.
 
 **To back up**, use Export under Data & Export in the dashboard, which saves the folder on screen as one complete file, or `geniuz folder export Work ~/Backups/work.db` from the command line. `geniuz folder export --all ~/Backups/2026-11-17` writes one file per folder into that directory. An export never overwrites a file, from the dashboard or the command line, so a nightly job gives each run a new directory, named for its date, and removes old ones itself. Time Machine and similar tools are fine too. A backup is a file to keep, not a folder to use: it holds the same permanent IDs, so Geniuz refuses it while the original is present.
 

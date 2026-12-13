@@ -216,12 +216,21 @@ class GeniuzService: ObservableObject {
         return "\(realHome)/.geniuz"
     }
 
-    /// The first folder, My memory: where a memory goes when no folder is named.
+    /// The first folder, My memory, where a Geniuz before 5.3.1 made one: what a read
+    /// that names no folder reads. It stays here; a fresh install has none.
     var firstFolderPath: String {
         return "\(dataDir)/memory.db"
     }
 
-    /// The folder this menu shows: the one picked here, else My memory. Picking
+    /// Whether anything is at the first folder's place, a link whose file is gone included.
+    /// Only where nothing is there does the menu show another folder in its stead: one that
+    /// is there and can't be read says so, rather than being passed over.
+    var firstFolderIsThere: Bool {
+        (try? FileManager.default.attributesOfItem(atPath: firstFolderPath)) != nil
+    }
+
+    /// The folder this menu shows: the one picked here, else the one the binary reads when
+    /// none is named (My memory, where there is one), else the first by name. Picking
     /// here only changes what the menu shows. The binary owns the rules for
     /// finding folders, so this never has a second copy of them.
     var folderPath: String { folderPath(shown: shownFolderID) }
@@ -230,7 +239,9 @@ class GeniuzService: ObservableObject {
     /// (refresh runs its reads on a background queue).
     func folderPath(shown: String?) -> String {
         if let id = shown, let f = cachedFolders.first(where: { $0.uuid == id }) { return f.path }
-        return cachedFolders.first(where: { $0.inUse })?.path ?? firstFolderPath
+        if let f = cachedFolders.first(where: { $0.inUse }) { return f.path }
+        if firstFolderIsThere { return firstFolderPath }
+        return cachedFolders.min(by: { $0.name.lowercased() < $1.name.lowercased() })?.path ?? firstFolderPath
     }
 
     /// The folder picked in this menu, if any (kept for this run of the app).

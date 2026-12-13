@@ -38,14 +38,25 @@ fn json(home: &Path, cwd: &Path, args: &[&str]) -> Value {
 }
 
 /// A data directory holding My memory, and a directory to start in.
+/// Where "My memory" is: in the directory named by its ID, the only folder here.
+fn my_memory_db(home: &std::path::Path) -> std::path::PathBuf {
+    let dbs: Vec<_> = std::fs::read_dir(home).unwrap().flatten()
+        .map(|e| e.path().join("memory.db")).filter(|p| p.is_file()).collect();
+    let [db] = dbs.as_slice() else { panic!("{dbs:?}") };
+    db.clone()
+}
+
 fn scratch() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let t = tempfile::tempdir().unwrap();
     let (home, cwd) = (t.path().join("home"), t.path().join("work"));
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&cwd).unwrap();
     std::fs::write(home.join("models"), "No search model here.\n").unwrap();
-    let out = geniuz(&home, &cwd, &["folder", "list"]);
+    // A data directory made by 5.3.1 has no first folder: the one these tests use is made.
+    let out = geniuz(&home, &cwd, &["folder", "create", "My memory"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    // These tests read without naming a folder, from this directory: it names the folder.
+    std::fs::write(cwd.join(".geniuz-folder"), "My memory\n").unwrap();
     (t, home, cwd)
 }
 
@@ -64,7 +75,7 @@ fn three_memories(home: &Path, cwd: &Path) -> [String; 3] {
         all.extend_from_slice(args);
         // keep answers with the short ID; the full one is read from the file.
         let short = json(home, cwd, &all)["uuid"].as_str().unwrap().to_string();
-        rusqlite::Connection::open(home.join("memory.db")).unwrap()
+        rusqlite::Connection::open(my_memory_db(&home)).unwrap()
             .query_row("SELECT memory_uuid FROM memories WHERE memory_uuid LIKE ?1", [format!("{short}%")], |r| r.get(0))
             .unwrap()
     };
@@ -244,7 +255,7 @@ fn every_memory_in_json_has_its_full_ids_its_address_and_a_universal_time() {
 fn a_root_stored_as_its_own_parent_has_no_parent_and_an_unreadable_time_is_null() {
     let (_t, home, cwd) = scratch();
     let id = "5EED0000-0000-4000-8000-000000000001";
-    let conn = rusqlite::Connection::open(home.join("memory.db")).unwrap();
+    let conn = rusqlite::Connection::open(my_memory_db(&home)).unwrap();
     conn.execute(
         "INSERT INTO memories (memory_uuid, payload, created_at, parent_uuid) VALUES (?1, ?2, ?3, ?1)",
         rusqlite::params![id, r#"{"gist":"own parent","content":"Written by another tool."}"#, "2026-12-09T03:14:07+02:00"],
@@ -279,7 +290,7 @@ fn one_memory_opened_gives_itself_exactly_as_stored() {
     let [root, reply, _] = three_memories(&home, &cwd);
     let other_tool = "5EED0000-0000-4000-8000-000000000001";
     let payload = r#"{"gist":"from elsewhere","content":"Kept by another tool.","mood":"odd"}"#;
-    let conn = rusqlite::Connection::open(home.join("memory.db")).unwrap();
+    let conn = rusqlite::Connection::open(my_memory_db(&home)).unwrap();
     conn.execute(
         "INSERT INTO memories (memory_uuid, payload, created_at, parent_uuid) VALUES (?1, ?2, '2026-12-09 03:14:07', ?1)",
         rusqlite::params![other_tool, payload],

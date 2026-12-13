@@ -20,7 +20,7 @@
 | Keep | Saving a memory. `remember` still works as another name for it. |
 | MCP | Model Context Protocol, a standard way for AI tools to call other programs. |
 | Memory | One entry that Geniuz will not change: a gist, content, and optionally a parent. |
-| My memory | Your first folder, made on first run. What `recall` reads when nothing names a folder. |
+| My memory | The first folder: `memory.db` at the root of the data directory, made by a Geniuz before 5.3.1 and left there. It is what `recall` reads when nothing names a folder. A fresh install has none. |
 | Parent | The earlier memory that a memory replies to. |
 | Pin | Keeping a folder at the top of every list. |
 | Recall | Searching your memories, by meaning and by their words together. With nothing to search for, it shows the newest. |

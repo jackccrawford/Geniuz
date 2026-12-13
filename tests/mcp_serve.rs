@@ -4,6 +4,20 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+
+/// A data directory made by 5.3.1 or later has no first folder: the folder these tests
+/// keep in, "My memory", is made the way a person would make it.
+fn make_my_memory(home: &std::path::Path) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_geniuz"))
+        .args(["folder", "create", "My memory"])
+        .env("GENIUZ_HOME", home)
+        .env("GENIUZ_EMBED_URL", "http://127.0.0.1:9")
+        .env_remove("GENIUZ_DB")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// The server, with a data directory of its own, the search model's files where `models`
 /// says, and nothing of the person's: no GENIUZ_DB, no search helper (on Windows its pipe
 /// is not in the data directory, and on Linux its socket may be under XDG_RUNTIME_DIR, so
@@ -44,6 +58,7 @@ fn through_proxy(mut c: Command, proxy: &str) -> Command {
 #[test]
 fn the_server_answers_before_it_loads_the_search_model() {
     let home = tempfile::tempdir().unwrap();
+    make_my_memory(home.path());
     let not_a_folder = home.path().join("not-a-folder");
     std::fs::write(&not_a_folder, "").unwrap();
     let mut server = mcp_server(home.path(), &not_a_folder.join("models"))
@@ -118,6 +133,7 @@ fn a_keep_does_not_wait_for_the_search_model_to_be_fetched() {
     use std::io::{BufRead, BufReader};
     use std::time::{Duration, Instant};
     let home = tempfile::tempdir().unwrap();
+    make_my_memory(home.path());
     let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -189,6 +205,7 @@ fn a_keep_does_not_wait_for_the_search_model_to_be_fetched() {
 fn a_server_here_never_reaches_the_persons_search_helper() {
     use std::os::unix::fs::PermissionsExt;
     let home = tempfile::tempdir().unwrap();
+    make_my_memory(home.path());
     let models = home.path().join("models");
     std::fs::create_dir(&models).unwrap();
     std::fs::write(models.join("model.onnx"), "not the model").unwrap();

@@ -118,6 +118,26 @@ fn check_format(conn: &Connection, db_path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Which file is at a path, as a plain file: on Mac and Linux its device and inode, so a
+/// file renamed away and something else put in its place can be told apart. `None` for
+/// anything else, and on Windows, where a file that is open can't be renamed.
+#[derive(Debug, PartialEq, Clone, Copy)]
+struct FileAt(u64, u64);
+
+fn file_at(path: &str) -> Option<FileAt> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(path).ok().filter(|m| m.is_file())?;
+        Some(FileAt(m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Opening a store updates its schema, so a store another product wrote is
 /// refused before anything touches it. A file with no `_meta` is new or empty.
 fn check_product(conn: &Connection, db_path: &str) -> Result<(), String> {
@@ -143,20 +163,26 @@ impl DatabaseManager {
         }
         let conn = Connection::open(db_path)
             .map_err(|e| format!("Failed to open database: {}", e))?;
-        Self::prepare(conn, db_path)
+        Self::prepare(conn, db_path, None)
     }
 
     /// Open a store that must already exist. A folder that moved between finding
     /// its path and opening it fails here, rather than an empty store quietly
     /// appearing at the old path and taking the memory where nobody will look.
     pub fn open_existing(db_path: &str) -> Result<Self, String> {
+        let opened_as = file_at(db_path);
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(db_path, flags)
             .map_err(|e| format!("Failed to open database: {}", e))?;
-        Self::prepare(conn, db_path)
+        Self::prepare(conn, db_path, opened_as)
     }
 
-    fn prepare(conn: Connection, db_path: &str) -> Result<Self, String> {
+    /// `opened_as`: the file that was at `db_path` when it was opened, where that is
+    /// known. If another program renamed it away before this connection's first read
+    /// (it waits for that program to finish), the connection is refused before it
+    /// writes anything: SQLite names a folder's -wal after the path it was opened by,
+    /// so writing would start a second -wal at the old place, which nothing else reads.
+    fn prepare(conn: Connection, db_path: &str, opened_as: Option<FileAt>) -> Result<Self, String> {
         check_product(&conn, db_path)?;
         // Files from before Geniuz 4.0 keep memories in a `signals` table. Geniuz
         // doesn't convert them on open: a script does that, run on purpose, with a
@@ -164,6 +190,9 @@ impl DatabaseManager {
         conn.busy_timeout(std::time::Duration::from_secs(30))
             .map_err(|e| format!("Failed to set timeout: {}", e))?;
         check_format(&conn, db_path)?;
+        if opened_as.is_some() && file_at(db_path) != opened_as {
+            return Err(format!("{} was moved while it was being opened.", db_path));
+        }
         conn.execute_batch("PRAGMA journal_mode=WAL;")
             .map_err(|e| format!("Failed to enable WAL: {}", e))?;
 
@@ -2086,6 +2115,16 @@ impl DatabaseManager {
 }
 
 impl DatabaseManager {
+    /// The ID of the folder this file is, read from the open file itself. `None` for a
+    /// file with no folder identity.
+    pub fn folder_uuid(&self) -> Option<String> {
+        self.conn().ok()?
+            .query_row("SELECT value FROM _meta WHERE key = 'folder_uuid'", [], |r| r.get::<_, String>(0))
+            .ok()
+            .map(|f| f.trim().to_string())
+            .filter(|f| !f.is_empty())
+    }
+
     /// The full address of a memory in this folder, FOLDER:MEMORY (8 + 8), the form
     /// that opens it from any folder, and what keep answers with. Just the memory's ID if the folder has none.
     pub fn address(&self, memory_uuid: &str) -> String {
@@ -2183,6 +2222,33 @@ mod tests {
 
     /// Build a fresh DatabaseManager in a per-test tempdir. Returns the
     /// tempdir guard so the caller keeps it alive for the test's lifetime.
+    /// A folder renamed away by another program between this program opening it and
+    /// reading it is refused before anything is written: SQLite names the -wal after the path a file was opened by, so a keep
+    /// would start a second -wal at the old place, beside a file that is no longer there.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_renamed_away_while_it_was_being_opened_is_refused_and_nothing_is_written() {
+        let dir = tempdir().unwrap();
+        let old = dir.path().join("memory.db");
+        let new = dir.path().join("moved.db");
+        DatabaseManager::new(&old.to_string_lossy()).unwrap().keep("before", "before", None).unwrap();
+        // The mover: alone with the file, in rollback mode, holding everyone else off.
+        let mover = Connection::open(&old).unwrap();
+        let mode: String = mover.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, "delete");
+        mover.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let path = old.to_string_lossy().into_owned();
+        let opener = std::thread::spawn(move || DatabaseManager::open_existing(&path).err());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::fs::rename(&old, &new).unwrap();
+        drop(mover);
+        let err = opener.join().unwrap().expect("refused");
+        assert!(err.contains("moved while it was being opened"), "{err}");
+        assert!(!dir.path().join("memory.db-wal").exists(), "no -wal at the old place");
+        let mode: String = Connection::open(&new).unwrap().query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, "delete", "nothing was written to it");
+    }
+
     fn fresh_db() -> (DatabaseManager, tempfile::TempDir) {
         let dir = tempdir().expect("tempdir");
         let db_path = dir.path().join("memory.db");

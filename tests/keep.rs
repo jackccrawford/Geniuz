@@ -29,15 +29,23 @@ fn geniuz(home: &Path, cwd: &Path, args: &[&str]) -> Output {
 }
 
 /// A scratch place: a data directory holding My memory, and a directory to start in.
+/// Where "My memory" is: in the directory named by its ID, the only folder here.
+fn my_memory_db(home: &Path) -> std::path::PathBuf {
+    let dbs: Vec<_> = std::fs::read_dir(home).unwrap().flatten()
+        .map(|e| e.path().join("memory.db")).filter(|p| p.is_file()).collect();
+    let [db] = dbs.as_slice() else { panic!("{dbs:?}") };
+    db.clone()
+}
+
 fn scratch() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     let t = tempfile::tempdir().unwrap();
     let (home, cwd) = (t.path().join("home"), t.path().join("work"));
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&cwd).unwrap();
     std::fs::write(home.join("models"), "No search model here.\n").unwrap();
-    let out = geniuz(&home, &cwd, &["folder", "list"]);
+    // A data directory made by 5.3.1 has no first folder: the one these tests use is made.
+    let out = geniuz(&home, &cwd, &["folder", "create", "My memory"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(home.join("memory.db").is_file(), "My memory was not made");
     (t, home, cwd)
 }
 
@@ -53,7 +61,7 @@ fn keep_and_capture_without_a_folder_are_refused_and_keep_nothing() {
     let (_t, home, cwd) = scratch();
     std::fs::write(cwd.join(".geniuz-folder"), "My memory\n").unwrap();
     std::fs::write(cwd.join("notes.md"), "Some notes worth keeping.\n").unwrap();
-    let db = home.join("memory.db");
+    let db = my_memory_db(&home);
     for args in [
         &["keep", "-c", "x", "-g", "g"][..],
         &["capture", "notes.md"][..],
@@ -80,7 +88,7 @@ fn keep_with_an_at_file_keeps_the_files_words() {
     std::fs::write(cwd.join("notes.md"), text).unwrap();
     let out = geniuz(&home, &cwd, &["keep", "-f", "My memory", "-c", "@notes.md", "-g", "notes"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let kept = memories(&home.join("memory.db"));
+    let kept = memories(&my_memory_db(&home));
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].trim_end(), text.trim_end(), "the file's words were not what was kept");
 
@@ -88,7 +96,7 @@ fn keep_with_an_at_file_keeps_the_files_words() {
     let out = geniuz(&home, &cwd, &["keep", "-f", "My memory", "-c", "@missing.md", "-g", "notes"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("missing.md"), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(memories(&home.join("memory.db")).len(), 1);
+    assert_eq!(memories(&my_memory_db(&home)).len(), 1);
 }
 
 /// Words that begin with @ are read as a file's name. When there is no such file, the
@@ -105,13 +113,13 @@ fn content_that_begins_with_at_says_what_it_was_read_as() {
     // The pipe is offered where it keeps the words as they are: not on Windows, where
     // cmd.exe's echo keeps the quote marks.
     assert_eq!(stderr.contains("-c -"), !cfg!(windows), "{stderr}");
-    assert!(memories(&home.join("memory.db")).is_empty());
+    assert!(memories(&my_memory_db(&home)).is_empty());
     // The way the refusal gives first works in every shell: a space before the @,
     // which is not kept.
     assert!(stderr.contains("-c \" @...\""), "{stderr}");
     let out = geniuz(&home, &cwd, &["keep", "-f", "My memory", "-c", " @sam: the build is green", "-g", "status"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(memories(&home.join("memory.db")), vec!["@sam: the build is green".to_string()]);
+    assert_eq!(memories(&my_memory_db(&home)), vec!["@sam: the build is green".to_string()]);
 
     std::fs::write(cwd.join("TODO"), "The file's words.\n").unwrap();
     let out = geniuz(&home, &cwd, &["keep", "-f", "My memory", "-c", "@TODO", "-g", "todo"]);
@@ -128,5 +136,5 @@ fn content_that_begins_with_at_says_what_it_was_read_as() {
     let mut child = c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
     std::io::Write::write_all(&mut child.stdin.take().unwrap(), b"@sam: the build is green").unwrap();
     assert!(child.wait_with_output().unwrap().status.success());
-    assert!(memories(&home.join("memory.db")).iter().any(|m| m == "@sam: the build is green"));
+    assert!(memories(&my_memory_db(&home)).iter().any(|m| m == "@sam: the build is green"));
 }
