@@ -4,6 +4,20 @@
 use std::path::Path;
 use std::process::Output;
 
+
+/// A data directory made by 5.3.1 or later has no first folder: the folder these tests
+/// keep in, "My memory", is made the way a person would make it.
+fn make_my_memory(home: &std::path::Path) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_geniuz"))
+        .args(["folder", "create", "My memory"])
+        .env("GENIUZ_HOME", home)
+        .env("GENIUZ_EMBED_URL", "http://127.0.0.1:9")
+        .env_remove("GENIUZ_DB")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// The program, with a data directory of its own and nothing of the person's, as in
 /// keep.rs: no search model, no embedding service, so a query is looked for by keyword.
 fn geniuz(home: &Path, args: &[&str]) -> Output {
@@ -33,6 +47,7 @@ fn recall_all_names_its_window_and_the_folders_it_could_not_search() {
     let home = t.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join("models"), "No search model here.\n").unwrap();
+    make_my_memory(&home);
     ok(geniuz(&home, &["keep", "-f", "My memory", "-c", "pricing is per seat", "-g", "pricing"]));
     // A folder on a drive that is unplugged now.
     let drive = t.path().join("drive");
@@ -69,6 +84,7 @@ fn recall_all_shows_a_not_searched_path_with_its_control_characters_replaced() {
     let home = t.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join("models"), "No search model here.\n").unwrap();
+    make_my_memory(&home);
     ok(geniuz(&home, &["keep", "-f", "My memory", "-c", "pricing is per seat", "-g", "pricing"]));
     let shared = t.path().join("shared");
     ok(geniuz(&home, &["folder", "create", "Shared", "--at", shared.to_str().unwrap()]));

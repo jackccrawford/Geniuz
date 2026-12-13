@@ -1,7 +1,16 @@
 use super::*;
 use tempfile::TempDir;
 
+/// A data directory as a Geniuz before 5.3.1 left it: its first folder, "My memory", at
+/// the root, where it stays (see first.rs).
 fn setup() -> (TempDir, Registry) {
+    let (tmp, reg) = setup_fresh();
+    reg.ensure_default().unwrap();
+    (tmp, reg)
+}
+
+/// A data directory made by 5.3.1 or later: no first folder.
+fn setup_fresh() -> (TempDir, Registry) {
     let tmp = TempDir::new().unwrap();
     let reg = Registry::new(tmp.path().join("home"));
     std::fs::create_dir_all(tmp.path().join("home")).unwrap();
@@ -21,8 +30,7 @@ fn names(reg: &Registry) -> Vec<String> {
 
 #[test]
 fn a_memory_naming_no_folder_goes_to_my_memory_and_an_old_current_file_is_ignored() {
-    let tmp = tempfile::tempdir().unwrap();
-    let reg = Registry::new(tmp.path());
+    let (_tmp, reg) = setup();
     let work = reg.create("Work", "", None).unwrap();
     let first = reg.resolve(None, None, None).unwrap();
     assert_eq!(first, reg.home.join(DB_FILE));
@@ -74,7 +82,7 @@ fn an_old_station_db_elsewhere_is_named_not_hidden() {
 
 #[test]
 fn an_old_station_db_first_folder_is_refused_not_hidden() {
-    let (_tmp, reg) = setup();
+    let (_tmp, reg) = setup_fresh();
     std::fs::create_dir_all(&reg.home).unwrap();
     Connection::open(reg.home.join("station.db")).unwrap()
         .execute_batch("CREATE TABLE signals (signal_uuid TEXT);").unwrap();
@@ -94,7 +102,7 @@ fn an_old_station_db_first_folder_is_refused_not_hidden() {
 /// current format: it needs its new name, not the script, which would stop on it.
 #[test]
 fn a_station_db_already_in_the_current_format_is_told_to_take_its_new_name() {
-    let (tmp, reg) = setup();
+    let (tmp, reg) = setup_fresh();
     let old = reg.home.join(OLD_DB_FILE);
     crate::db::DatabaseManager::new(&old.to_string_lossy()).unwrap();
     stamp(&old, DEFAULT_NAME).unwrap();
@@ -3115,4 +3123,218 @@ fn a_commit_by_a_program_that_keeps_the_file_open_changes_the_stamp() {
     assert_eq!(count(&mut seen), 14);
     keep(14);
     assert_eq!(count(&mut seen), 15);
+}
+
+/// A data directory made by 5.3.1 or later has no first folder: none is made, and a read
+/// that names no folder is told so, for each surface to answer in its own terms.
+#[test]
+fn a_fresh_data_directory_has_no_first_folder_and_a_read_must_name_one() {
+    let (_tmp, reg) = setup_fresh();
+    assert!(reg.scan().folders.is_empty());
+    assert!(!reg.home.join(DB_FILE).exists());
+    assert_eq!(reg.resolve(None, None, None).unwrap_err(), NO_FOLDER_NAMED);
+    let work = reg.create("Work", "", None).unwrap();
+    assert_eq!(reg.resolve(None, None, None).unwrap_err(), NO_FOLDER_NAMED, "a folder made later is not the first");
+    assert_eq!(reg.resolve(Some("Work"), None, None).unwrap(), work.db_path);
+    assert!(!reg.home.join(DB_FILE).exists(), "and still none is made");
+}
+
+/// The first folder stays where a Geniuz before 5.3.1 put it, through everything 5.3.1
+/// does with it: a scan, a read that names no folder, a keep, a list. Nothing is made
+/// beside it: no note, no link, no directory of its own. It is renamed, moved or linked
+/// by nothing (see first.rs for why).
+#[test]
+fn the_first_folder_stays_at_the_root_through_a_scan_a_keep_a_read_and_a_list() {
+    let (_tmp, reg) = setup();
+    let root = reg.home.join(DB_FILE);
+    let id = read_identity(&root).unwrap().uuid;
+    let before: Vec<_> = std::fs::read_dir(&reg.home).unwrap().flatten().map(|e| e.file_name()).collect();
+    for _ in 0..2 {
+        let scan = reg.scan();
+        assert_eq!(scan.folders.len(), 1);
+        assert_eq!(scan.folders[0].db_path, root);
+        assert_eq!(reg.resolve(None, None, None).unwrap(), root);
+        let db = open_found(|| reg.find(DEFAULT_NAME).map(Found::from)).unwrap();
+        db.keep("kept by 5.3.1", "kept", None).unwrap();
+        drop(db);
+    }
+    assert!(std::fs::symlink_metadata(&root).unwrap().is_file(), "a plain file, where it was");
+    assert_eq!(read_identity(&root).unwrap().uuid, id);
+    assert_eq!(read_identity(&root).unwrap().name, DEFAULT_NAME);
+    assert_eq!(memory_ids(&root).len(), 2);
+    let mut after: Vec<_> = std::fs::read_dir(&reg.home).unwrap().flatten().map(|e| e.file_name()).collect();
+    // A keep's -wal and -shm beside the file, and the folders' lock, are all that can appear.
+    after.retain(|n| !before.contains(n) && !["memory.db-wal", "memory.db-shm", "registry.lock"].contains(&n.to_string_lossy().as_ref()));
+    assert!(after.is_empty(), "made beside it: {after:?}");
+    assert!(!reg.home.join(&id).exists());
+    // And, as before 5.3.1, it can't be archived or moved.
+    assert!(reg.archive(DEFAULT_NAME).is_err());
+    assert!(root.is_file());
+}
+
+/// The first folder found twice, as two copies, is refused with that reason.
+#[test]
+fn a_first_folder_with_two_copies_says_so() {
+    let (_tmp, reg) = setup();
+    let first = reg.resolve(None, None, None).unwrap();
+    std::fs::create_dir_all(reg.home.join("backup-copy")).unwrap();
+    std::fs::copy(&first, reg.home.join("backup-copy").join(DB_FILE)).unwrap();
+    let err = reg.resolve(None, None, None).unwrap_err();
+    assert!(err.starts_with("Your first folder has two copies"), "{err}");
+    assert!(err.contains("backup-copy"), "{err}");
+}
+
+/// A root memory.db that can't be identified (empty, or another program's) is refused
+/// with the reason, as before 5.3.1, and is not made into a folder or changed.
+#[test]
+fn a_root_file_that_cant_be_identified_is_refused_with_the_reason_and_left_alone() {
+    let (_tmp, reg) = setup_fresh();
+    let db = reg.home.join(DB_FILE);
+    std::fs::write(&db, b"").unwrap();
+    let err = reg.resolve(None, None, None).unwrap_err();
+    assert!(err.contains("Couldn't identify") && err.contains("memory.db"), "{err}");
+    assert_eq!(std::fs::metadata(&db).unwrap().len(), 0, "nothing written into it");
+    assert!(reg.scan().folders.is_empty());
+    assert_eq!(reg.resolve(None, None, None).unwrap_err(), err, "and the same again");
+
+    let (_tmp, reg) = setup_fresh();
+    let db = reg.home.join(DB_FILE);
+    Connection::open(&db).unwrap().execute_batch("CREATE TABLE orders (id INTEGER);").unwrap();
+    let err = reg.resolve(None, None, None).unwrap_err();
+    assert!(err.contains("Couldn't identify"), "{err}");
+    assert!(reg.scan().folders.is_empty());
+}
+
+/// What is opened is the folder that was found: a file another program put at the place
+/// the folder left is not taken for it. The folder is looked for again, and opened where
+/// it went; if it can't be found, the open is refused and nothing is opened.
+#[test]
+fn a_folder_is_opened_only_if_it_is_the_one_found() {
+    let (_tmp, reg) = setup_fresh();
+    let work = reg.create("Work", "", None).unwrap();
+    let other = reg.create("Other", "", None).unwrap();
+    // The first look finds Work at Other's place, as if Work had moved and something
+    // else had been made where it was; the next finds it where it is.
+    let looks = std::cell::Cell::new(0);
+    let db = open_found(|| {
+        looks.set(looks.get() + 1);
+        Ok(if looks.get() == 1 {
+            Found { path: other.db_path.clone(), uuid: Some(work.uuid.clone()) }
+        } else {
+            Found::from(work.clone())
+        })
+    })
+    .unwrap();
+    assert_eq!(looks.get(), 2);
+    assert_eq!(db.folder_uuid().unwrap(), work.uuid);
+
+    // Never found where it is: refused, after a few looks.
+    let looks = std::cell::Cell::new(0);
+    let err = open_found(|| {
+        looks.set(looks.get() + 1);
+        Ok(Found { path: other.db_path.clone(), uuid: Some(work.uuid.to_lowercase()) })
+    })
+    .err()
+    .unwrap();
+    assert_eq!(looks.get(), OPEN_TRIES);
+    assert!(err.contains(&work.short_id()) && err.contains("try again"), "{err}");
+
+    // Gone from where it was found, and found where it went.
+    let looks = std::cell::Cell::new(0);
+    let db = open_found(|| {
+        looks.set(looks.get() + 1);
+        Ok(if looks.get() == 1 {
+            Found { path: reg.home.join("gone").join(DB_FILE), uuid: Some(work.uuid.clone()) }
+        } else {
+            Found::from(work.clone())
+        })
+    })
+    .unwrap();
+    assert_eq!(db.folder_uuid().unwrap(), work.uuid);
+    assert!(!reg.home.join("gone").exists(), "nothing made where it was looked for");
+
+    // A file that is there and can't be opened says why at once.
+    let looks = std::cell::Cell::new(0);
+    let junk = reg.home.join("junk.db");
+    std::fs::write(&junk, b"not a database at all, not even close to one").unwrap();
+    assert!(open_found(|| {
+        looks.set(looks.get() + 1);
+        Ok(Found { path: junk.clone(), uuid: None })
+    })
+    .is_err());
+    assert_eq!(looks.get(), 2, "looked for once more, found just there, and said");
+}
+
+/// A root memory.db that is a link whose file is gone is the first folder, unusable, as
+/// in 5.3.0: refused with the reason and named by the scan, never taken for there being
+/// no first folder.
+#[cfg(unix)]
+#[test]
+fn a_root_link_whose_file_is_gone_is_the_first_folder_that_cant_be_opened() {
+    let (tmp, reg) = setup_fresh();
+    reg.create("Work", "", None).unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("unplugged").join(DB_FILE), reg.home.join(DB_FILE)).unwrap();
+    let err = reg.resolve(None, None, None).unwrap_err();
+    assert!(err.starts_with("Failed to open database: unable to open database file"), "{err}");
+    let scan = reg.scan();
+    assert_eq!(scan.first_folder_problem.as_deref(), Some(err.as_str()));
+    assert!(!scan.is_empty());
+    assert_eq!(names(&reg), ["Work"]);
+    assert!(std::fs::symlink_metadata(reg.home.join(DB_FILE)).unwrap().file_type().is_symlink(), "left as it is");
+    assert!(!tmp.path().join("unplugged").exists(), "nothing made where it leads");
+}
+
+/// Something other than the folder found, at the place it was found (another folder, or a
+/// file that is no folder), is not opened at all: opening brings a file's schema up to
+/// date and sets its journal, and nothing may be written to a file nobody named.
+#[test]
+fn a_file_other_than_the_folder_found_is_not_opened_or_changed() {
+    let (_tmp, reg) = setup_fresh();
+    let work = reg.create("Work", "", None).unwrap();
+    let other = reg.create("Other", "", None).unwrap();
+    Connection::open(&other.db_path).unwrap().pragma_update(None, "journal_mode", "DELETE").unwrap();
+    let empty = reg.home.join("empty.db");
+    std::fs::write(&empty, b"").unwrap();
+    for path in [other.db_path.clone(), empty.clone()] {
+        let err = open_found(|| Ok(Found { path: path.clone(), uuid: Some(work.uuid.clone()) })).err().unwrap();
+        assert!(err.contains(&work.short_id()), "{err}");
+    }
+    assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0, "nothing written to a file that is no folder");
+    let mode: String = Connection::open(&other.db_path).unwrap().query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+    assert_eq!(mode, "delete", "another folder's file left as it was");
+}
+
+/// A first folder that can't be used, or none at all, is said without opening every
+/// folder, as in 5.3.0: a window asks for its folder every few seconds.
+#[cfg(unix)]
+#[test]
+fn a_first_folder_that_cant_be_used_is_said_without_a_scan() {
+    let (tmp, reg) = setup_fresh();
+    reg.create("Work", "", None).unwrap();
+    let opened = || identity::OPENED.with(|n| n.get());
+    let before = opened();
+    assert_eq!(reg.resolve(None, None, None).unwrap_err(), NO_FOLDER_NAMED);
+    assert_eq!(opened(), before, "no folder opened to say there is no first folder");
+    std::os::unix::fs::symlink(tmp.path().join("unplugged").join(DB_FILE), reg.home.join(DB_FILE)).unwrap();
+    let before = opened();
+    assert!(reg.resolve(None, None, None).unwrap_err().contains("unable to open database file"));
+    assert_eq!(opened(), before, "no folder opened to say the first can't be");
+}
+
+/// A data directory that can't be looked in may hold a first folder: that is said, as in
+/// 5.3.0, never taken for there being none.
+#[cfg(unix)]
+#[test]
+fn a_data_directory_that_cant_be_looked_in_is_not_taken_for_one_with_no_first_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return; // Permissions don't hold for the superuser.
+    }
+    let (_tmp, reg) = setup();
+    std::fs::set_permissions(&reg.home, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let err = reg.resolve(None, None, None).err();
+    std::fs::set_permissions(&reg.home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let err = err.expect("refused");
+    assert_ne!(err, NO_FOLDER_NAMED);
+    assert!(err.contains("memory.db"), "{err}");
 }

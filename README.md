@@ -18,7 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/jackccrawford/geniuz/main/install.s
 
 ### Coming from an earlier version
 
-Remove the old version first, then install this one as above. Your memories aren't stored in the app, so they stay where they are and appear in a folder called My memory.
+Remove the old version first, then install this one as above. Your memories aren't stored in the app, so they stay where they are, in the folder called My memory. A read that names no folder still reads it, unless a `.geniuz-folder` file or `GENIUZ_DB` names another.
 
 | You have | Remove it with |
 |---|---|
@@ -41,8 +41,9 @@ Then keep talking. Your AI saves what matters as you go. Tomorrow, in a new chat
 ## Try it
 
 ```bash
-geniuz keep --in "My memory" -c "Acme wants invoices rounded down. They failed an audit over it in 2024." -g "client: Acme rounding"
-geniuz recall "how does Acme want amounts rounded"
+geniuz folder create Clients
+geniuz keep --in Clients -c "Acme wants invoices rounded down. They failed an audit over it in 2024." -g "client: Acme rounding"
+geniuz recall --in Clients "how does Acme want amounts rounded"
 
 geniuz folder create Work -d "Client projects. No passwords here."
 geniuz keep --in Work -c "Dana is the contact at Acme." -g "client: Acme contact"

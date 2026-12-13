@@ -15,6 +15,7 @@ import * as su from '../stream-ui.js';
 import * as api from '../api.js';
 import { dateTime } from '../format.js';
 import { getState, navigate } from '../store.js';
+import { noFoldersPage } from '../components/noFolders.js';
 
 // A draft outlives leaving this page, and the reload that switching folder does.
 // Nobody should lose what they typed to a click in the sidebar.
@@ -72,6 +73,12 @@ export async function mount(container) {
   const root = document.createElement('main');
   root.className = 'main';
 
+  // Nowhere to keep anything yet: the way to make somewhere, not a form that fails on Save.
+  if (getState().noFolders) {
+    container.innerHTML = '';
+    container.appendChild(noFoldersPage('Keep'));
+    return;
+  }
   const folders = getState().folders?.folders || [];
   const shown = folders.find((f) => f.current);
   const header = document.createElement('header');

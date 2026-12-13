@@ -25,6 +25,7 @@ const carriesFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files')
 window.addEventListener('dragover', (e) => { if (carriesFiles(e)) e.preventDefault(); });
 window.addEventListener('drop', (e) => { if (carriesFiles(e)) e.preventDefault(); });
 import { openFolderDialog } from './components/folderDialog.js';
+import { isNoFolders } from './components/noFolders.js';
 
 // Tag the document so CSS can target Tauri-specific rules.
 if (window.__TAURI__) {
@@ -54,19 +55,27 @@ async function bootstrap() {
   let dataDir = null;
   let stats = { total_memories: null };
   let folders = null;
+  let noFolders = false;
   if (api.isTauri()) {
+    // Known with or without a folder: a first launch, with none, still shows them.
     try {
-      folders = await api.bindCurrentFolder();
       [version, dataDir] = await Promise.all([
         api.getAppVersion(),
         api.getDataDir(),
       ]);
-      stats = await api.getFolderStats();
     } catch (e) {
       console.error('[geniuz] bootstrap failed:', e);
     }
+    try {
+      folders = await api.bindCurrentFolder();
+      stats = await api.getFolderStats();
+    } catch (e) {
+      // A first launch, before any folder is made, is not a failure: each page says so.
+      noFolders = isNoFolders(e);
+      if (!noFolders) console.error('[geniuz] bootstrap failed:', e);
+    }
   }
-  setState({ appVersion: version, dataDir, folders });
+  setState({ appVersion: version, dataDir, folders, noFolders });
   // The menu lists folders, so it follows whatever this load found.
   if (api.isTauri()) api.refreshMenu(true).catch((e) => console.error('[geniuz] menu:', e));
 
@@ -235,6 +244,15 @@ async function refreshFolderCounts(list) {
   // arrive, so the page's word is honoured here and not only for the menu.
   const busy = getState().currentSurface === 'remember' || document.querySelector('dialog[open]')
     || document.querySelector('#main-host [data-busy]');
+  // The first folder made while the window had none (the command line, an agent, another
+  // window) ends the "no folders yet" pages. Keep has no draft on its page then, but an
+  // open dialog and a busy page (Settings changed and not saved) are still left alone:
+  // the reload comes on a later pass, once they are done.
+  if (getState().noFolders && (fresh.folders || []).length
+    && !document.querySelector('dialog[open]') && !document.querySelector('#main-host [data-busy]')) {
+    location.reload();
+    return fresh;
+  }
   if (rows.length && (listChanged || woke) && !busy) {
     location.reload();
     return fresh;

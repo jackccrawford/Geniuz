@@ -308,4 +308,5 @@ elif [ "$os" = "darwin" ]; then
 fi
 
 echo ""
-echo "    First memory:       geniuz keep -f \"My memory\" -c \"Hello from Geniuz\" -g \"first memory\""
+echo "    First folder:       geniuz folder create Notes"
+echo "    First memory:       geniuz keep -f Notes -c \"Hello from Geniuz\" -g \"first memory\""

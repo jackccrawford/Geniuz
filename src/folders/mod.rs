@@ -135,6 +135,100 @@ pub struct Scan {
     pub unreadable: Vec<(PathBuf, String)>,
 }
 
+impl Scan {
+    /// Whether nothing at all was found: no folder, and nothing that may be one but can't
+    /// be used. Only then is "there are no folders yet" true.
+    pub fn is_empty(&self) -> bool {
+        self.folders.is_empty()
+            && self.blocked.is_empty()
+            && self.unavailable.is_empty()
+            && self.first_folder_problem.is_none()
+            && self.old_format.is_empty()
+            && self.pending_moves.is_empty()
+            && self.unreadable.is_empty()
+    }
+}
+
+/// What a command found to open: the file, and the ID of the folder it was found as,
+/// where it is a folder (a file GENIUZ_DB names may be none).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Found {
+    pub path: PathBuf,
+    pub uuid: Option<String>,
+}
+
+impl From<Folder> for Found {
+    fn from(f: Folder) -> Self {
+        Found { path: f.db_path, uuid: Some(f.uuid) }
+    }
+}
+
+/// How many times [`open_found`] looks for a folder that moved while it was opened.
+const OPEN_TRIES: usize = 3;
+
+/// Open the folder `find` finds, and make sure it is that folder. Between finding a
+/// file and opening it, another program can move the folder (`folder move`, or an
+/// archive) and something else can be put at the place it left: a keep would then land
+/// in a folder nobody named, and say it had been kept. So the file's ID is read, without
+/// changing anything, before it is opened (opening brings a file's schema up to date and
+/// sets its journal), and again through the opened file; if it differs, or the file is
+/// gone, the folder is looked for again, a few times with a short pause, and then
+/// refused. Never creates a store.
+pub fn open_found(find: impl Fn() -> Result<Found, String>) -> Result<crate::db::DatabaseManager, String> {
+    let mut found = find()?;
+    let mut last = String::new();
+    let moved = |want: &str| format!(
+        "The folder {} was being moved by another program, and wasn't found where it went. \
+         Nothing was changed; try again in a moment.",
+        want.chars().take(SHORT_ID).collect::<String>().to_uppercase()
+    );
+    for n in 1..=OPEN_TRIES {
+        // Something else at the path (another folder, or a file that is no folder) is
+        // not opened at all. A missing file is opened, which changes nothing and says why.
+        let other = match &found.uuid {
+            Some(want) if !absent(&found.path) => {
+                !identity::read_identity(&found.path).is_some_and(|f| f.uuid.eq_ignore_ascii_case(want))
+            }
+            _ => false,
+        };
+        let opened = if other {
+            Err(None)
+        } else {
+            crate::db::DatabaseManager::open_existing(&found.path.to_string_lossy()).map_err(Some)
+        };
+        let failed = match opened {
+            Err(None) => {
+                last = moved(found.uuid.as_deref().unwrap_or_default());
+                false
+            }
+            Ok(db) => match &found.uuid {
+                None => return Ok(db),
+                Some(want) if db.folder_uuid().is_some_and(|got| got.eq_ignore_ascii_case(want)) => return Ok(db),
+                Some(want) => {
+                    last = moved(want);
+                    false
+                }
+            },
+            Err(Some(e)) => {
+                last = e;
+                true
+            }
+        };
+        if n == OPEN_TRIES {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let again = find()?;
+        // A file found again just where it was, that still can't be opened, says why at
+        // once: that is no move.
+        if failed && again == found && std::fs::symlink_metadata(&found.path).is_ok() {
+            return Err(last);
+        }
+        found = again;
+    }
+    Err(last)
+}
+
 /// The result of a move. `left_behind` is set when it crossed drives.
 #[derive(Debug)]
 pub struct Relocated {
@@ -170,8 +264,10 @@ impl Registry {
         self.home.join(DB_FILE)
     }
 
-    /// Create the first folder if needed and give it an identity in place. The
-    /// file never moves, and older versions can still open it.
+    /// Create a first folder at the root and give it an identity in place, as Geniuz
+    /// before 5.3.1 did on every start. The file never moves, and older versions can
+    /// still open it. Nothing but tests calls it now: from 5.3.1 nothing makes a first
+    /// folder, and tests use it to make a data directory as an older Geniuz left it.
     pub fn ensure_default(&self) -> Result<PathBuf, String> {
         let db = self.default_db();
         // A first folder from before Geniuz 4.0 was station.db. Making a new, empty
@@ -201,6 +297,43 @@ impl Registry {
         Ok(db)
     }
 
+    /// The first folder, where there is one, given an identity in place as before 5.3.1;
+    /// or why it can't be read, when it is one from before Geniuz 4.0 and nothing has
+    /// taken its place: said, so its memories don't vanish without a word. Makes no
+    /// first folder where there is none.
+    fn root_problem(&self) -> Result<(), String> {
+        let db = self.default_db();
+        // Anything there at all, a link whose file is gone (a drive not plugged in) too,
+        // or a place that can't be looked in, is the first folder: said when it can't be
+        // used, as before 5.3.1, never taken for there being none, which would hide its
+        // memories without a word.
+        if !absent(&db) {
+            if !db.exists() {
+                // What 5.3.0 said, trying to open it.
+                crate::db::DatabaseManager::open_existing(&db.to_string_lossy())?;
+            }
+            return identity::stamp(&db, DEFAULT_NAME);
+        }
+        let old = self.home.join(OLD_DB_FILE);
+        if !old.exists() {
+            return Ok(());
+        }
+        if in_current_format(&old) {
+            return Err(format!(
+                "Your first folder is {}, under the name an older Geniuz gave it. It is already in the current \
+                 format, so it needs only its new name: quit everything that has it open, then rename it memory.db, \
+                 with its -wal and -shm files if they are there.",
+                old.display()
+            ));
+        }
+        Err(format!(
+            "Your first folder is {}, from a Geniuz before 4.0. Back it up and run {} on it, \
+             then rename it memory.db.",
+            old.display(),
+            crate::db::MIGRATION_SCRIPT
+        ))
+    }
+
     /// The directories Geniuz reads, data directory first.
     pub fn added(&self) -> Vec<PathBuf> {
         std::fs::read_to_string(self.added_path())
@@ -227,7 +360,8 @@ impl Registry {
 
     fn scan_with(&self, mut seen: Option<&mut Remembered>) -> Scan {
         let mut out = Scan::default();
-        if let Err(e) = self.ensure_default() {
+        // A first folder made by a Geniuz before 5.3.1 is read where it is; none is made.
+        if let Err(e) = self.root_problem() {
             out.unavailable.push(self.home.clone());
             out.first_folder_problem = Some(e);
         }
@@ -409,7 +543,7 @@ impl Registry {
 
     /// Which database a command reads. In order: the `--in` flag, the `GENIUZ_DB`
     /// file path, a `.geniuz-folder` file here or in a parent directory, then the
-    /// first folder ("My memory"). Writing doesn't use this: a keep goes only to the
+    /// first folder ("My memory"), where a data directory from before 5.3.1 has one. Writing doesn't use this: a keep goes only to the
     /// folder it names (see `get_db_to_keep` in main.rs, and the MCP keep tool).
     pub fn resolve(
         &self,
@@ -417,31 +551,62 @@ impl Registry {
         env_db: Option<&str>,
         cwd: Option<&Path>,
     ) -> Result<PathBuf, String> {
+        self.resolve_found(flag, env_db, cwd).map(|found| found.path)
+    }
+
+    /// The same, with the ID of the folder found, where it is a folder, so that what is
+    /// opened can be checked against it: see [`open_found`].
+    pub fn resolve_found(
+        &self,
+        flag: Option<&str>,
+        env_db: Option<&str>,
+        cwd: Option<&Path>,
+    ) -> Result<Found, String> {
         if let Some(q) = flag {
-            return Ok(self.find(q)?.db_path);
+            return self.find(q).map(Found::from);
         }
         if let Some(path) = env_db.filter(|s| !s.is_empty()) {
-            return Ok(PathBuf::from(path));
+            return Ok(Found { path: PathBuf::from(path), uuid: None });
         }
         if let Some(dir) = cwd {
             if let Some((file, q)) = read_dotfile(dir) {
                 return self
                     .find(&q)
-                    .map(|f| f.db_path)
+                    .map(Found::from)
                     .map_err(|e| format!("{} (from {})", e, file.display()));
             }
         }
-        let first = self.ensure_default()?;
+        self.first_folder()
+    }
+
+    /// The first folder, for a read that names none, or why there is none to read.
+    fn first_folder(&self) -> Result<Found, String> {
+        // Settled before any scan, as 5.3.0 did: a first folder that can't be used, or
+        // none, is said without opening every folder (a window asks every few seconds).
+        self.root_problem()?;
+        if absent(&self.default_db()) {
+            return Err(NO_FOLDER_NAMED.to_string());
+        }
         let scan = self.scan();
-        if let Some(b) = scan.blocked.iter().find(|b| canonical(&b.db_path) == canonical(&first)) {
+        let Some((path, uuid)) = self.first_folder_in(&scan) else {
+            // A station.db from before 4.0 with nothing in its place says what to do with it.
+            return Err(scan.first_folder_problem.unwrap_or_else(|| NO_FOLDER_NAMED.to_string()));
+        };
+        // A file at the root that can't be identified is refused with the reason, as
+        // before 5.3.1, rather than read, which would make it a folder.
+        if let Some(why) = scan.first_folder_problem {
+            return Err(why);
+        }
+        if let Some(b) = scan.blocked.iter().find(|b| canonical(&b.db_path) == canonical(&path)) {
             return Err(format!(
                 "Your first folder {}: {}. Move it out of Geniuz's reach first.",
                 b.reason,
                 b.other.display()
             ));
         }
-        Ok(first)
+        Ok(Found { path, uuid })
     }
+
 
     /// Create a folder, in the data directory unless `at` names another place.
     /// A new place goes on the allow list so the folder can be seen.
@@ -860,6 +1025,12 @@ fn in_current_format(old: &Path) -> bool {
         && !has("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'signals'")
 }
 
+/// Whether nothing at all is at `path`: not a file, not a link (even one whose file is
+/// gone), and not a place that can't be looked in, which may hold something.
+fn absent(path: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// The databases directly in `root` and one level below it.
 fn candidates(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -1019,6 +1190,13 @@ fn same_file(_: &Path, _: &Path) -> bool {
     false
 }
 
+/// What a read that names no folder is told where there is no first folder: a data
+/// directory made by Geniuz 5.3.1 or later. True of every command that reads one folder;
+/// each surface says more in its own terms (the command line where a command takes
+/// --all, or there are no folders yet; the MCP server in its tools' terms), recognising
+/// this text.
+pub const NO_FOLDER_NAMED: &str = "No folder was named. Name one with -f <folder>; `geniuz folder list` lists them.";
+
 /// What `geniuz folder use` says since 5.0.8, which has no default folder. The
 /// command stays so scripts and agents that learned it are told the new way.
 /// (A `current` file left by an older version is no longer read, and is left alone.)
@@ -1142,6 +1320,7 @@ fn write_atomic(path: &Path, body: &str) -> Result<(), String> {
 mod across;
 mod archive;
 mod check;
+mod first;
 mod identity;
 mod import;
 mod moving;

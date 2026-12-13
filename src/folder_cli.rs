@@ -144,6 +144,11 @@ fn list_text(reg: &Registry, scan: &Scan, using: &Option<PathBuf>) -> String {
         }
         lines.push(line);
     }
+    // An empty list would read as nothing having happened. Said only when there is
+    // nothing else to say: a folder out of reach or unreadable is named below instead.
+    if scan.is_empty() {
+        lines.push("No folders yet. Make one with: geniuz folder create <name>".to_string());
+    }
     for b in &scan.blocked {
         lines.push(format!("! Blocked: {} {}: {} and {}. Move one of them.", b.name, b.reason, b.db_path.display(), b.other.display()));
     }
@@ -859,6 +864,25 @@ mod export_tests {
         assert!(list_text(&reg, &scan, &None).contains(&*staging.display().to_string()));
         let json: serde_json::Value = serde_json::from_str(&list_json(&reg, &scan, &None).unwrap()).unwrap();
         assert_eq!(json["pending_moves"], serde_json::json!([staging]));
+    }
+
+    /// A fresh install has no folders: the list says so and how to make one, rather than
+    /// printing nothing. Blocked copies are not "no folders".
+    #[test]
+    fn an_empty_list_says_there_are_no_folders_and_how_to_make_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Registry::new(dir.path());
+        let text = list_text(&reg, &Scan::default(), &None);
+        assert_eq!(text.lines().next(), Some("No folders yet. Make one with: geniuz folder create <name>"), "{text}");
+        let blocked = geniuz::folders::Blocked {
+            uuid: "13625F6B-0000-4000-8000-000000000000".into(),
+            name: "Work".into(),
+            db_path: dir.path().join("a").join("memory.db"),
+            other: dir.path().join("b").join("memory.db"),
+            reason: "has two copies, and nothing can tell which is the original".into(),
+        };
+        let scan = Scan { blocked: vec![blocked], ..Default::default() };
+        assert!(!list_text(&reg, &scan, &None).contains("No folders yet"));
     }
 
     /// Two data directories can each hold a "My memory": the list says which one it

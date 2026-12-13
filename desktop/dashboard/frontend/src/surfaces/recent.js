@@ -14,6 +14,7 @@ import { navigate, getState, setState } from '../store.js';
 import * as su from '../stream-ui.js';
 import { openMemory } from '../components/memoryModal.js';
 import { openFolderDialog } from '../components/folderDialog.js';
+import { noFoldersPage } from '../components/noFolders.js';
 
 // Stops the last list's watchers when a new list is drawn, so a list that has been
 // replaced holds nothing.
@@ -21,6 +22,11 @@ let stopThumbs = null;
 
 export async function mount(container) {
   if (stopThumbs) { stopThumbs(); stopThumbs = null; }
+  if (getState().noFolders) {
+    container.innerHTML = '';
+    container.appendChild(noFoldersPage('Memories'));
+    return;
+  }
   container.innerHTML = `<div class="surface-loading">Loading your memory…</div>`;
 
   // A page at a time, so a folder of thousands is all reachable. The first page

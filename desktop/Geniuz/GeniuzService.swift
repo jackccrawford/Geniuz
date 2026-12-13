@@ -148,6 +148,10 @@ private struct GitHubRelease: Decodable {
 
 class GeniuzService: ObservableObject {
     @Published var folders: [FolderOption] = []
+    /// Whether the binary has answered with the folders at least once. Until then, "no
+    /// folders yet" would only be a guess.
+    @Published var foldersKnown: Bool = false
+    private var foldersListed = false
     @Published var memoryCount: Int = 0
     @Published var recentGists: [String] = []
     @Published var recentMemories: [RecentMemory] = []
@@ -216,21 +220,41 @@ class GeniuzService: ObservableObject {
         return "\(realHome)/.geniuz"
     }
 
-    /// The first folder, My memory: where a memory goes when no folder is named.
+    /// The first folder, My memory, where a Geniuz before 5.3.1 made one: what a read
+    /// that names no folder reads. It stays here; a fresh install has none.
     var firstFolderPath: String {
         return "\(dataDir)/memory.db"
     }
 
-    /// The folder this menu shows: the one picked here, else My memory. Picking
-    /// here only changes what the menu shows. The binary owns the rules for
-    /// finding folders, so this never has a second copy of them.
+    /// Whether anything is at the first folder's place, a link whose file is gone included.
+    /// Only where nothing is there does the menu show another folder in its stead: one that
+    /// is there and can't be read says so, rather than being passed over.
+    var firstFolderIsThere: Bool {
+        (try? FileManager.default.attributesOfItem(atPath: firstFolderPath)) != nil
+    }
+
+    /// The folder this menu shows: the one picked here, else the one the binary reads when
+    /// none is named (My memory, where there is one), else the first in the binary's list
+    /// (see `shownFolder`). Picking here only changes what the menu shows. The binary owns
+    /// the rules for finding folders, so this never has a second copy of them.
     var folderPath: String { folderPath(shown: shownFolderID) }
 
     /// The same, for a folder picked in the menu read on the main thread beforehand
     /// (refresh runs its reads on a background queue).
     func folderPath(shown: String?) -> String {
-        if let id = shown, let f = cachedFolders.first(where: { $0.uuid == id }) { return f.path }
-        return cachedFolders.first(where: { $0.inUse })?.path ?? firstFolderPath
+        shownFolder(in: cachedFolders, shown: shown)?.path ?? firstFolderPath
+    }
+
+    /// Which of `folders` the menu shows: the one picked here, else the one the binary
+    /// reads when none is named, else, only where nothing is at the first folder's place,
+    /// the first in the list. `nil` where the first folder is there and can't be read,
+    /// or there are no folders. The menu's name and the folder it reads both come from
+    /// here, so they can't differ.
+    func shownFolder(in folders: [FolderOption], shown: String?) -> FolderOption? {
+        if let id = shown, let f = folders.first(where: { $0.uuid == id }) { return f }
+        if let f = folders.first(where: { $0.inUse }) ?? folders.first(where: { $0.path == firstFolderPath }) { return f }
+        if firstFolderIsThere { return nil }
+        return folders.first
     }
 
     /// The folder picked in this menu, if any (kept for this run of the app).
@@ -289,6 +313,7 @@ class GeniuzService: ObservableObject {
             return cachedFolders
         }
         cachedFolders = listing.folders
+        foldersListed = true
         folderStamp = stamp
         foldersReadAt = Date()
         return cachedFolders
@@ -358,6 +383,7 @@ class GeniuzService: ObservableObject {
         work.async { [weak self] in
             guard let self = self else { return }
             let folders = self.readFolders()
+            let listed = self.foldersListed
             let folder = self.readFolder(shown: shown)
             // The full check runs the registered program, so once per launch is enough.
             let entry = self.readClaudeEntry(runIt: !self.verifiedThisLaunch)
@@ -375,6 +401,7 @@ class GeniuzService: ObservableObject {
 
             DispatchQueue.main.async {
                 self.folders = folders
+                self.foldersKnown = listed
                 // A refresh for the folder shown before a newer pick lands late: keep its
                 // folder list, drop its memories.
                 guard shown == self.shownFolderID else { return }

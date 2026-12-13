@@ -297,7 +297,7 @@ impl App {
     }
 
     fn new() -> Result<Self> {
-        let db = crate::open_resolved(crate::resolve_db_path).map_err(|e| anyhow::anyhow!(e))?;
+        let db = crate::open_resolved(crate::resolve_found).map_err(|e| anyhow::anyhow!(e))?;
         let total = db.count().map_err(|e| anyhow::anyhow!(e))?;
         let (memories, rows) = thread_order(db.recent(24).map_err(|e| anyhow::anyhow!(e))?, true);
         let mut list_state = ListState::default();

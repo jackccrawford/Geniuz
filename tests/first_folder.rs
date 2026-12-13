@@ -1,0 +1,361 @@
+//! The first folder from 5.3.1, run as a person runs the program: a data directory as
+//! Geniuz 5.3.0 left it, with "My memory" at the root, and a fresh one made by 5.3.1,
+//! which has no first folder.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+/// The program, with a data directory of its own and nothing of the person's: no
+/// GENIUZ_DB, no search helper, no embedding service. The data directory's `models` is a
+/// file, so the search model is neither loaded nor fetched; memories are kept unembedded.
+fn command(home: &Path, args: &[&str]) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_geniuz"));
+    c.args(args)
+        .env("GENIUZ_HOME", home)
+        .env("GENIUZ_EMBED_SOCKET", format!("first-folder-test-{}", std::process::id()))
+        .env("GENIUZ_EMBED_URL", "http://127.0.0.1:9")
+        .env_remove("GENIUZ_DB")
+        .env_remove("GENIUZ_STATION")
+        .env_remove("GENIUZ_MODELS_PATH")
+        .env_remove("GENIUZ_EMBED_SPAWN")
+        .env_remove("XDG_RUNTIME_DIR")
+        .current_dir(home);
+    c
+}
+
+fn geniuz(home: &Path, args: &[&str]) -> Output {
+    command(home, args).output().unwrap()
+}
+
+fn text(out: &Output) -> (String, String) {
+    (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// A data directory with nothing in it but `models` (a file, see `command`).
+fn fresh() -> (tempfile::TempDir, PathBuf) {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("models"), "No search model here.\n").unwrap();
+    (t, home)
+}
+
+/// A data directory as Geniuz 5.3.0 left it: "My memory" at the root, as `memory.db`,
+/// holding one memory, beside another folder. Made with the program, then the first
+/// folder's file put where 5.3.0 kept it. Returns the memory's address.
+fn as_530_left_it(home: &Path) -> String {
+    for args in [
+        &["folder", "create", "My memory"][..],
+        &["keep", "-f", "My memory", "-c", "The harbor survey is due in March.", "-g", "plan: harbor survey"],
+        &["folder", "create", "Work"],
+    ] {
+        let out = geniuz(home, args);
+        assert!(out.status.success(), "{:?}: {}", args, text(&out).1);
+    }
+    put_my_memory_at_root(home);
+    let conn = rusqlite::Connection::open(home.join("memory.db")).unwrap();
+    let folder: String = conn.query_row("SELECT value FROM _meta WHERE key = 'folder_uuid'", [], |r| r.get(0)).unwrap();
+    let memory: String = conn.query_row("SELECT memory_uuid FROM memories", [], |r| r.get(0)).unwrap();
+    format!("{}:{}", &folder[..8].to_uppercase(), &memory[..8].to_uppercase())
+}
+
+/// Put the folder called "My memory", made with the program, where 5.3.0 kept its first
+/// folder: its file at the root, and its directory gone.
+fn put_my_memory_at_root(home: &Path) {
+    let dir = std::fs::read_dir(home)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            if !p.join("memory.db").is_file() {
+                return false;
+            }
+            let conn = rusqlite::Connection::open(p.join("memory.db"));
+            conn.is_ok_and(|c| {
+                c.query_row("SELECT value FROM _meta WHERE key = 'folder_name'", [], |r| r.get::<_, String>(0))
+                    .is_ok_and(|n| n == "My memory")
+            })
+        })
+        .expect("My memory was made");
+    for end in ["", "-wal", "-shm"] {
+        let from = dir.join(format!("memory.db{end}"));
+        if from.exists() {
+            std::fs::rename(&from, home.join(format!("memory.db{end}"))).unwrap();
+        }
+    }
+    std::fs::remove_dir(&dir).unwrap();
+}
+
+/// 5.3.1 leaves "My memory" where 5.3.0 left it: a scan, a list, a read that names no
+/// folder, a keep and an address all use the root file, and nothing is made beside it,
+/// no note, no link, no directory of its own. (Why it is never moved: src/folders/first.rs.)
+#[test]
+fn a_data_directory_from_5_3_0_keeps_its_first_folder_where_it_is() {
+    let (_t, home) = fresh();
+    let address = as_530_left_it(&home);
+    let id_short = address.split(':').next().unwrap().to_string();
+    let root = home.join("memory.db");
+    let listing = |home: &Path| -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(home).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    };
+    let before = listing(&home);
+
+    let out = geniuz(&home, &["folder", "list"]);
+    let (list, err) = text(&out);
+    assert!(out.status.success(), "{err}");
+    assert!(list.contains(&format!("{id_short} | My memory | 1 memory")), "{list}");
+
+    // A read that names no folder reads it, and only it.
+    let out = geniuz(&home, &["recall"]);
+    let (recall, err) = text(&out);
+    assert!(out.status.success(), "{err}");
+    assert!(recall.contains("plan: harbor survey"), "{recall}");
+    assert!(!recall.contains("folders"), "one folder, not every one: {recall}");
+    let out = geniuz(&home, &["status", "--json"]);
+    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(std::fs::canonicalize(status["folder"]["path"].as_str().unwrap_or_default()).ok(), std::fs::canonicalize(&root).ok(), "{status}");
+
+    // An address opens the same memory.
+    let out = geniuz(&home, &["recall", &address]);
+    let (opened, err) = text(&out);
+    assert!(out.status.success(), "{err}");
+    assert!(opened.contains("The harbor survey is due in March."), "{opened}");
+
+    // Keeping by name goes to it, at the root.
+    let out = geniuz(&home, &["keep", "-f", "My memory", "-c", "Survey moved to April.", "-g", "plan: survey date"]);
+    assert!(out.status.success(), "{}", text(&out).1);
+    assert!(text(&out).0.contains(&id_short), "{}", text(&out).0);
+    let conn = rusqlite::Connection::open(&root).unwrap();
+    let n: i64 = conn.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 2);
+    drop(conn);
+
+    assert!(std::fs::symlink_metadata(&root).unwrap().is_file(), "a plain file, where it was");
+    let mut after = listing(&home);
+    after.retain(|n| !before.contains(n) && !["memory.db-wal", "memory.db-shm", "registry.lock", "run"].contains(&n.as_str()));
+    assert!(after.is_empty(), "made beside it: {after:?}");
+    assert!(!home.join("first-folder").exists());
+}
+
+/// A fresh data directory has no first folder. `recall` and `recent` read every folder,
+/// as --all does, and say so; every other command that reads one folder is refused in
+/// its own terms: --all is offered only where the command takes it, and where there are
+/// no folders at all, the way to make one.
+#[test]
+fn on_a_fresh_data_directory_a_read_that_names_no_folder_is_answered_in_its_own_terms() {
+    let (_t, home) = fresh();
+    assert!(!home.join("memory.db").exists());
+
+    for args in [&["recall"][..], &["recent"], &["recall", "harbor"]] {
+        let out = geniuz(&home, args);
+        let (said, err) = text(&out);
+        assert!(out.status.success(), "{args:?}: {err}");
+        assert!(said.contains("searched: 0 folders"), "{args:?}: {said}");
+        assert!(said.contains("There are no folders yet") && said.contains("geniuz folder create"), "{args:?}: {said}");
+    }
+    let out = geniuz(&home, &["folder", "list"]);
+    assert!(text(&out).0.contains("No folders yet. Make one with: geniuz folder create <name>"), "{:?}", text(&out));
+
+    let refused = |args: &[&str]| -> String {
+        let out = geniuz(&home, args);
+        assert!(!out.status.success(), "{args:?}: {:?}", text(&out));
+        text(&out).1
+    };
+    for args in [&["status"][..], &["image"], &["folder", "show"], &["recall", "--random"], &["backfill"], &["folder", "check"]] {
+        let err = refused(args);
+        assert!(err.contains("There are no folders yet") && err.contains("geniuz folder create"), "{args:?}: {err}");
+        assert!(!err.contains("--all"), "{args:?}: {err}");
+    }
+    let err = refused(&["keep", "-c", "x", "-g", "x"]);
+    assert!(err.contains("geniuz folder create"), "{err}");
+
+    // With a folder, the refusal names the way to name one, and --all only where it is taken.
+    assert!(geniuz(&home, &["folder", "create", "Work"]).status.success());
+    for args in [&["status"][..], &["image"], &["folder", "show"], &["recall", "--random"], &["watch", "--once", "--since", "13625F6B"]] {
+        let err = refused(args);
+        assert!(err.contains("No folder was named") && err.contains("-f <folder>"), "{args:?}: {err}");
+        assert!(!err.contains("--all"), "{args:?}: {err}");
+    }
+    for args in [&["backfill"][..], &["folder", "check"]] {
+        let err = refused(args);
+        assert!(err.contains("No folder was named") && err.contains("--all"), "{args:?}: {err}");
+    }
+    let out = geniuz(&home, &["recall"]);
+    assert!(out.status.success() && text(&out).0.contains("searched: 1 folder"), "{:?}", text(&out));
+}
+
+/// The MCP server on a fresh data directory: `recall {}`, the call that starts a
+/// conversation, reads every folder; the folders tool says there are none rather than
+/// answering with nothing; a call that needs one folder is refused in the server's own
+/// terms, never in command-line flags.
+#[test]
+fn over_mcp_a_fresh_data_directory_answers_in_the_tools_terms() {
+    let (_t, home) = fresh();
+    let calls = [
+        ("recall", serde_json::json!({})),
+        ("folders", serde_json::json!({})),
+        ("recall", serde_json::json!({ "thread": "13625F6B" })),
+        ("keep", serde_json::json!({ "content": "x", "gist": "x" })),
+    ];
+    let answers = mcp(&home, &calls);
+    let (recall, is_err) = &answers[0];
+    assert!(!is_err && recall.contains("searched: 0 folders"), "{recall}");
+    assert!(recall.contains("There are no folders yet") && recall.contains("folders tool"), "{recall}");
+    let (folders, is_err) = &answers[1];
+    assert!(!is_err && folders.contains("There are no folders yet"), "{folders}");
+    for (said, is_err) in &answers[2..] {
+        assert!(is_err, "{said}");
+        assert!(said.contains("There are no folders yet") && said.contains("folders tool"), "{said}");
+        for flag in ["-f", "--all", "geniuz folder"] {
+            assert!(!said.contains(flag), "{flag} in {said}");
+        }
+    }
+    // The description of folder is true on a fresh data directory too.
+    let tools = mcp_tools(&home);
+    assert!(!tools.contains("else My memory."), "{tools}");
+}
+
+/// The server, as a client starts it, given `calls` in order; each answer's text and
+/// whether it is an error.
+fn mcp(home: &Path, calls: &[(&str, serde_json::Value)]) -> Vec<(String, bool)> {
+    let mut lines = vec![
+        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string(),
+    ];
+    for (i, (name, args)) in calls.iter().enumerate() {
+        lines.push(serde_json::json!({ "jsonrpc": "2.0", "id": i + 1, "method": "tools/call", "params": { "name": name, "arguments": args } }).to_string());
+    }
+    let replies = serve(home, &lines);
+    (1..=calls.len())
+        .map(|id| {
+            let r = replies.iter().find(|r| r["id"] == id).unwrap_or_else(|| panic!("no answer {id}: {replies:?}"));
+            (r["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string(), r["result"]["isError"] == true)
+        })
+        .collect()
+}
+
+fn mcp_tools(home: &Path) -> String {
+    let lines = [
+        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.to_string(),
+    ];
+    serve(home, &lines).iter().find(|r| r["id"] == 1).map(|r| r.to_string()).unwrap_or_default()
+}
+
+fn serve(home: &Path, lines: &[String]) -> Vec<serde_json::Value> {
+    let mut server = command(home, &["mcp", "serve"])
+        .env("GENIUZ_MODELS_PATH", home.join("models").join("none"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = server.stdin.take().unwrap();
+    for line in lines {
+        writeln!(stdin, "{}", line).unwrap();
+    }
+    drop(stdin);
+    let out = server.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("Couldn't open your folder"), "no folder to read by default is nothing to report: {stderr}");
+    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+/// `recent --json` names itself `recent` whether it read one folder or, with no first
+/// folder, every folder: a script sees one name.
+#[test]
+fn recent_json_is_recent_with_or_without_a_first_folder() {
+    let (_t, home) = fresh();
+    assert!(geniuz(&home, &["folder", "create", "Work"]).status.success());
+    let action = |home: &Path, args: &[&str]| -> String {
+        let out = geniuz(home, args);
+        assert!(out.status.success(), "{:?}", text(&out));
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["action"].as_str().unwrap_or_default().to_string()
+    };
+    assert_eq!(action(&home, &["recent", "--json"]), "recent");
+    assert_eq!(action(&home, &["recent", "--json", "-f", "Work"]), "recent");
+    let (_t, upgraded) = fresh();
+    as_530_left_it(&upgraded);
+    assert_eq!(action(&upgraded, &["recent", "--json"]), "recent");
+}
+
+/// A first folder that is empty, read because no folder was named, while other folders
+/// hold memories: the answer says which folder was read and that there are others, on
+/// the command line and over MCP. With memories in it, nothing more is said.
+#[test]
+fn an_empty_first_folder_read_by_default_says_other_folders_exist() {
+    let (_t, home) = fresh();
+    for args in [
+        &["folder", "create", "My memory"][..],
+        &["folder", "create", "Work"],
+        &["keep", "-f", "Work", "-c", "Invoices go out weekly.", "-g", "decision: weekly invoices"],
+    ] {
+        assert!(geniuz(&home, args).status.success(), "{args:?}");
+    }
+    put_my_memory_at_root(&home);
+    let said = "My memory is the folder read when none is named, and it is empty. 1 other folder exists: -f <folder> reads one, and --all reads every folder.";
+    for args in [&["recall"][..], &["recent"], &["recall", "invoices"]] {
+        let out = geniuz(&home, args);
+        let (text, err) = text(&out);
+        assert!(out.status.success(), "{args:?}: {err}");
+        assert!(text.contains(said), "{args:?}: {text}");
+    }
+    // Named, it is just an empty folder.
+    let (named, _) = text(&geniuz(&home, &["recall", "-f", "My memory"]));
+    assert!(!named.contains("folder read when none is named"), "{named}");
+    let answers = mcp(&home, &[("recall", serde_json::json!({})), ("recall", serde_json::json!({ "folder": "My memory" }))]);
+    let (unnamed, is_err) = &answers[0];
+    assert!(!is_err, "{unnamed}");
+    assert!(unnamed.contains("My memory is the folder read when none is named, and it is empty. Other folders hold memories: Work (1).")
+        && unnamed.contains("The folder argument reads one of them, and all reads every folder."), "{unnamed}");
+    assert!(!answers[1].0.contains("read when none is named"), "{}", answers[1].0);
+
+    // With a memory in it, the usual answer and nothing more.
+    assert!(geniuz(&home, &["keep", "-f", "My memory", "-c", "Survey in March.", "-g", "plan: survey"]).status.success());
+    let (text, _) = text(&geniuz(&home, &["recall"]));
+    assert!(text.contains("plan: survey") && !text.contains("read when none is named"), "{text}");
+    let (recall, _) = &mcp(&home, &[("recall", serde_json::json!({}))])[0];
+    assert!(recall.contains("plan: survey") && !recall.contains("read when none is named"), "{recall}");
+}
+
+/// A root memory.db that is a link whose file is gone (a drive not plugged in) is the
+/// first folder that can't be opened, said everywhere as 5.3.0 said it: never taken for
+/// there being no first folder, which would hide its memories without a word. The texts
+/// below are 5.3.0's, run on 12 Dec 2026 against the released program.
+#[cfg(unix)]
+#[test]
+fn a_root_link_whose_file_is_gone_is_said_as_5_3_0_said_it() {
+    let (t, home) = fresh();
+    as_530_left_it(&home);
+    let gone = t.path().join("unplugged");
+    std::fs::create_dir_all(&gone).unwrap();
+    for end in ["", "-wal", "-shm"] {
+        let from = home.join(format!("memory.db{end}"));
+        if from.exists() {
+            std::fs::rename(&from, gone.join(format!("memory.db{end}"))).unwrap();
+        }
+    }
+    std::fs::rename(&gone, t.path().join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(&gone.join("memory.db"), home.join("memory.db")).unwrap();
+    let cant = format!("Failed to open database: unable to open database file: {}", home.join("memory.db").display());
+
+    for args in [&["recall"][..], &["recent"], &["status"], &["folder", "show"]] {
+        let out = geniuz(&home, args);
+        assert!(!out.status.success(), "{args:?}: {:?}", text(&out));
+        assert_eq!(text(&out).1.trim(), cant, "{args:?}");
+    }
+    let (list, _) = text(&geniuz(&home, &["folder", "list"]));
+    assert!(list.contains(&format!("? {cant}")) && list.contains("| Work |") && !list.contains("No folders yet"), "{list}");
+    let out = geniuz(&home, &["folder", "check", "--all"]);
+    assert!(!out.status.success());
+    let (report, summary) = text(&out);
+    assert!(report.contains(&format!("? Not checked: {}: {cant}", home.display())), "{report}");
+    assert_eq!(summary.trim(), "1 folder sound; 1 place not checked.");
+    let (all, _) = text(&geniuz(&home, &["recall", "--all"]));
+    assert!(all.contains("Not searched:") && all.contains(&cant), "{all}");
+    assert!(std::fs::symlink_metadata(home.join("memory.db")).unwrap().file_type().is_symlink(), "left as it is");
+}

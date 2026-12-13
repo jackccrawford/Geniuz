@@ -4,6 +4,20 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
+
+/// A data directory made by 5.3.1 or later has no first folder: the folder these tests
+/// keep in, "My memory", is made the way a person would make it.
+fn make_my_memory(home: &std::path::Path) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_geniuz"))
+        .args(["folder", "create", "My memory"])
+        .env("GENIUZ_HOME", home)
+        .env("GENIUZ_EMBED_URL", "http://127.0.0.1:9")
+        .env_remove("GENIUZ_DB")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// The program, with a data directory of its own and nothing of the person's, as in
 /// tests/keep.rs: memories are kept unembedded and found by their words.
 fn geniuz(home: &Path, args: &[&str]) -> Output {
@@ -27,6 +41,9 @@ fn scratch() -> (tempfile::TempDir, String) {
     let t = tempfile::tempdir().unwrap();
     let home = t.path();
     std::fs::write(home.join("models"), "No search model here.\n").unwrap();
+    make_my_memory(home);
+    // These tests read without naming a folder, from this directory: it names the folder.
+    std::fs::write(home.join(".geniuz-folder"), "My memory\n").unwrap();
     let mut address = String::new();
     for (content, gist) in [("alpha vendor note", "vendor"), ("beta unrelated note", "other")] {
         let out = geniuz(home, &["keep", "-f", "My memory", "-c", content, "-g", gist, "--json"]);

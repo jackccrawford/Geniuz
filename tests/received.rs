@@ -23,12 +23,21 @@ fn geniuz(home: &Path, args: &[&str]) -> Output {
 }
 
 /// A data directory holding My memory, made by the program itself.
+/// Where "My memory" is: in the directory named by its ID, the only folder here.
+fn my_memory_db(home: &std::path::Path) -> std::path::PathBuf {
+    let dbs: Vec<_> = std::fs::read_dir(home).unwrap().flatten()
+        .map(|e| e.path().join("memory.db")).filter(|p| p.is_file()).collect();
+    let [db] = dbs.as_slice() else { panic!("{dbs:?}") };
+    db.clone()
+}
+
 fn scratch() -> (tempfile::TempDir, std::path::PathBuf) {
     let t = tempfile::tempdir().unwrap();
     let home = t.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join("models"), "No search model here.\n").unwrap();
-    let out = geniuz(&home, &["folder", "list"]);
+    // A data directory made by 5.3.1 has no first folder: the one these tests use is made.
+    let out = geniuz(&home, &["folder", "create", "My memory"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     (t, home)
 }
@@ -45,7 +54,7 @@ fn ids_geniuz_never_makes_are_listed_cut_by_characters() {
     let (_t, home) = scratch();
     let wide = format!("ABCDEFG\u{20AC}{}", "X".repeat(28));
     let image = format!("IMAGEEE\u{20AC}{}", "0".repeat(28));
-    let conn = rusqlite::Connection::open(home.join("memory.db")).unwrap();
+    let conn = rusqlite::Connection::open(my_memory_db(&home)).unwrap();
     conn.execute(
         "INSERT INTO memories (memory_uuid, payload, parent_uuid) VALUES (?1, ?2, ?1)",
         rusqlite::params![wide, r#"{"gist":"wide","content":"Harbor wide"}"#],
@@ -98,7 +107,7 @@ fn ids_geniuz_never_makes_are_listed_cut_by_characters() {
 fn keep_hostile(home: &Path) -> String {
     let out = geniuz(home, &["keep", "-f", "My memory", "-c", "seed", "-g", "seed"]);
     assert!(out.status.success(), "{}", said(&out));
-    let conn = rusqlite::Connection::open(home.join("memory.db")).unwrap();
+    let conn = rusqlite::Connection::open(my_memory_db(&home)).unwrap();
     let seed: String = conn.query_row("SELECT memory_uuid FROM memories", [], |r| r.get(0)).unwrap();
     let payload = serde_json::json!({
         "gist": "Notes\u{1b}]52;c;ZWNobyBoaQ==\u{7} \u{1b}[1A\u{1b}[2K\u{202E}rev\nB0GUS000 | 2026-12-01 09:00 | forged",
@@ -147,7 +156,7 @@ fn watch_once_exits_0_when_one_memorys_command_could_not_start() {
     let (_t, home) = scratch();
     let out = geniuz(&home, &["keep", "-f", "My memory", "-c", "seed", "-g", "seed"]);
     assert!(out.status.success(), "{}", said(&out));
-    let conn = rusqlite::Connection::open(home.join("memory.db")).unwrap();
+    let conn = rusqlite::Connection::open(my_memory_db(&home)).unwrap();
     let seed: String = conn.query_row("SELECT memory_uuid FROM memories", [], |r| r.get(0)).unwrap();
     conn.execute(
         "INSERT INTO memories (memory_uuid, payload, created_at) VALUES ('F00DF00D-0000-4000-A000-000000000001', ?1, '2026-12-01 09:00:00; touch x')",
@@ -190,7 +199,7 @@ fn ids_and_times_reach_the_terminal_with_their_control_characters_shown() {
     let root = format!("\u{1b}[2J{}", "A".repeat(32));
     let image = format!("ABCDEF01\u{1b}[2J{}", "0".repeat(24));
     let at = "9\u{1b}[2J\u{1b}]0;t\u{7}";
-    let conn = rusqlite::Connection::open(home.join("memory.db")).unwrap();
+    let conn = rusqlite::Connection::open(my_memory_db(&home)).unwrap();
     conn.execute(
         "INSERT INTO memories (memory_uuid, payload, created_at, parent_uuid) VALUES (?1, ?2, ?3, ?1)",
         rusqlite::params![root, r#"{"gist":"root","content":"Harbor root"}"#, at],
@@ -231,7 +240,7 @@ fn ids_and_times_reach_the_terminal_with_their_control_characters_shown() {
 fn image_admin_prints_a_second_run_that_reaches_the_same_folder() {
     let (_t, home) = scratch();
     let image = "ABCDEF01-0000-4000-A000-000000000001";
-    let conn = rusqlite::Connection::open(home.join("memory.db")).unwrap();
+    let conn = rusqlite::Connection::open(my_memory_db(&home)).unwrap();
     conn.execute(
         "INSERT INTO images (image_uuid, sha256, media_type, width, height, data) VALUES (?1, ?2, 'image/webp', 1, 1, x'00')",
         rusqlite::params![image, "0".repeat(64)],
@@ -254,7 +263,7 @@ fn an_error_naming_ids_from_the_file_shows_their_control_characters() {
     let (_t, home) = scratch();
     let odd = "3487B9B0-0000-0000-0000-00\u{1b}]0;t\u{7}0000";
     assert_eq!(odd.chars().count(), 36);
-    let conn = rusqlite::Connection::open(home.join("memory.db")).unwrap();
+    let conn = rusqlite::Connection::open(my_memory_db(&home)).unwrap();
     for id in ["3487B9B0-0000-4000-A000-000000000001", odd] {
         conn.execute(
             "INSERT INTO memories (memory_uuid, payload) VALUES (?1, ?2)",
@@ -274,7 +283,7 @@ fn an_error_naming_ids_from_the_file_shows_their_control_characters() {
 fn watch_says_where_it_starts_with_the_times_control_characters_shown() {
     use std::io::BufRead;
     let (_t, home) = scratch();
-    let conn = rusqlite::Connection::open(home.join("memory.db")).unwrap();
+    let conn = rusqlite::Connection::open(my_memory_db(&home)).unwrap();
     conn.execute(
         "INSERT INTO memories (memory_uuid, payload, created_at) VALUES ('F00DF00D-0000-4000-A000-000000000003', ?1, ?2)",
         rusqlite::params![r#"{"gist":"g","content":"c"}"#, "9\u{1b}[2J\u{1b}]0;t\u{7}"],
@@ -331,7 +340,7 @@ fn a_gist_is_one_line_in_every_listing() {
 fn a_memory_opened_alone_shows_its_time_id_and_parent_with_their_control_characters_shown() {
     let (_t, home) = scratch();
     let root = format!("F00DF00D\u{1b}]0;t\u{7}{}", "0".repeat(22));
-    let conn = rusqlite::Connection::open(home.join("memory.db")).unwrap();
+    let conn = rusqlite::Connection::open(my_memory_db(&home)).unwrap();
     conn.execute(
         "INSERT INTO memories (memory_uuid, payload, created_at, parent_uuid) VALUES (?1, ?2, ?3, ?1)",
         rusqlite::params![root, r#"{"gist":"root","content":"Harbor root"}"#, "9\u{1b}[2J\u{1b}]0;t\u{7}"],
