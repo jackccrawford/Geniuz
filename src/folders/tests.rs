@@ -4290,3 +4290,31 @@ fn on_windows_an_older_geniuz_started_after_the_move_makes_a_new_root_file() {
     let (why, _) = refused(move_first(&reg));
     assert!(why.contains("holds nothing"), "{why}");
 }
+
+/// A run stopped while it was copying leaves its copy under a hidden name, never under a
+/// backup's own: the next run takes that away (and SQLite's journal for it), and leaves
+/// everything else in `backups` as it is, earlier backups included.
+#[test]
+fn a_copy_left_by_a_stopped_run_is_never_taken_for_a_backup_and_is_taken_away() {
+    let (_tmp, reg, _root, uuid) = root_with_a_memory();
+    let dir = reg.home.join(super::first::BACKUP_DIR);
+    std::fs::create_dir(&dir).unwrap();
+    let stopped = format!(".first-folder-{}-20261214-220000.db.partial-4242", &uuid[..8]);
+    for name in [stopped.clone(), format!("{stopped}-journal")] {
+        std::fs::write(dir.join(name), "half a copy").unwrap();
+    }
+    let keep = ["first-folder-0000ABCD-20261201-120000.db", ".someone's", "notes.txt"];
+    for name in keep {
+        std::fs::write(dir.join(name), "someone's").unwrap();
+    }
+    let (_, backup) = moved(move_first(&reg));
+    let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    let mut want: Vec<String> = keep.iter().map(|s| s.to_string()).collect();
+    want.push(backup.file_name().unwrap().to_string_lossy().into_owned());
+    want.sort();
+    assert_eq!(left, want);
+    for name in keep {
+        assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), "someone's");
+    }
+}

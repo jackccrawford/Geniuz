@@ -445,10 +445,15 @@ impl Registry {
         FirstMove::Moved { uuid: id, name, from: db.to_path_buf(), to, backup, memories, linked }
     }
 
-    /// Copy the held file, with SQLite's own backup, into a new file in [`BACKUP_DIR`],
-    /// and check the copy: SQLite's integrity check, the same folder ID, and as many
-    /// memories as the original. Returns where it is and how many memories it holds. A
-    /// copy that fails part way is taken away; one that is whole is never removed.
+    /// Copy the held file, with SQLite's own backup, into [`BACKUP_DIR`], and check the
+    /// copy: SQLite's integrity check, the same folder ID, and as many memories as the
+    /// original. Returns where it is and how many memories it holds.
+    ///
+    /// The copy is made under a hidden name and given its own only once it has been
+    /// checked, so a file under a backup's name is always a whole, checked one. A copy
+    /// that failed part way is taken away, and so is one a run that was stopped left
+    /// (this runs under the folders' lock, so no other copy is being made). A whole copy
+    /// that fails its check is kept, under a name that says so. None is ever removed.
     fn back_up(&self, conn: &Connection, db: &Path, id: &str) -> Result<(PathBuf, i64), String> {
         let count = |c: &Connection| {
             c.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get::<_, i64>(0))
@@ -457,74 +462,91 @@ impl Registry {
         let memories = count(conn)?;
         let dir = self.home.join(BACKUP_DIR);
         std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't create {}: {}", dir.display(), e))?;
+        clear_stopped_copies(&dir);
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
         let short: String = id.chars().take(SHORT_ID).collect();
-        // A name of its own, made new: never over a file already there.
-        let mut n = 1;
-        let (path, file) = loop {
-            let name = if n == 1 {
-                format!("first-folder-{}-{}.db", short, stamp)
-            } else {
-                format!("first-folder-{}-{}-{}.db", short, stamp, n)
-            };
-            let path = dir.join(name);
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(f) => break (path, f),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => n += 1,
-                Err(e) => return Err(format!("couldn't write {}: {}", path.display(), e)),
-            }
-        };
+        let stem = format!("first-folder-{}-{}", short, stamp);
+        let partial = dir.join(format!(".{}.db{}{}", stem, PARTIAL, std::process::id()));
+        // Made new: never through a file already there.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&partial)
+            .map_err(|e| format!("couldn't write {}: {}", partial.display(), e))?;
         // As private as the folder itself.
         if let Ok(m) = std::fs::metadata(db) {
             let _ = file.set_permissions(m.permissions());
         }
         drop(file);
         let copied = (|| {
-            let mut to = Connection::open(&path).map_err(|e| format!("couldn't open {}: {}", path.display(), e))?;
+            let mut to = Connection::open(&partial).map_err(|e| format!("couldn't open {}: {}", partial.display(), e))?;
             {
                 let backup = rusqlite::backup::Backup::new(conn, &mut to)
-                    .map_err(|e| format!("couldn't start the copy to {}: {}", path.display(), e))?;
+                    .map_err(|e| format!("couldn't start the copy to {}: {}", partial.display(), e))?;
                 backup
                     .run_to_completion(1024, std::time::Duration::ZERO, None)
-                    .map_err(|e| format!("the copy to {} failed: {}", path.display(), e))?;
+                    .map_err(|e| format!("the copy to {} failed: {}", partial.display(), e))?;
             }
-            to.close().map_err(|(_, e)| format!("couldn't finish {}: {}", path.display(), e))?;
-            std::fs::File::open(&path)
+            to.close().map_err(|(_, e)| format!("couldn't finish {}: {}", partial.display(), e))?;
+            std::fs::File::open(&partial)
                 .and_then(|f| f.sync_all())
-                .map_err(|e| format!("couldn't finish {}: {}", path.display(), e))
+                .map_err(|e| format!("couldn't finish {}: {}", partial.display(), e))
         })();
         if let Err(why) = copied {
-            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&partial);
             return Err(why);
         }
         // Checked through a connection of its own, as anyone opening it later would.
-        let check = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-            .map_err(|e| format!("couldn't open the copy at {}: {}", path.display(), e))
+        let checked = Connection::open_with_flags(&partial, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+            .map_err(|e| format!("couldn't open the copy: {}", e))
             .and_then(|c| {
                 let rows: Vec<String> = c
                     .prepare("PRAGMA integrity_check")
                     .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(0))?.collect())
-                    .map_err(|e| format!("couldn't check the copy at {}: {}", path.display(), e))?;
+                    .map_err(|e| format!("couldn't check the copy: {}", e))?;
                 if rows != ["ok"] {
                     return Err(format!(
-                        "the copy at {} failed SQLite's integrity check ({})",
-                        path.display(),
+                        "the copy failed SQLite's integrity check ({})",
                         rows.into_iter().take(3).collect::<Vec<_>>().join("; ")
                     ));
                 }
                 let got = count(&c)?;
                 if got != memories {
-                    return Err(format!("the copy at {} holds {} memories, not {}", path.display(), got, memories));
+                    return Err(format!("the copy holds {} memories, not {}", got, memories));
                 }
-                let same = get_meta(&c, KEY_UUID).is_some_and(|u| u.eq_ignore_ascii_case(id));
-                if !same {
-                    return Err(format!("the copy at {} doesn't carry the folder's ID", path.display()));
+                if !get_meta(&c, KEY_UUID).is_some_and(|u| u.eq_ignore_ascii_case(id)) {
+                    return Err("the copy doesn't carry the folder's ID".to_string());
                 }
                 Ok(())
             });
-        // A whole copy that failed its check is left where it is and named: it is what
-        // the file held, and the person may want it.
-        check.map(|_| (path, memories))
+        // Its own name, taken only if free: a link to it under that name, then the
+        // hidden name let go.
+        let name_it = |suffix: &str| -> Result<PathBuf, String> {
+            for n in 1..100 {
+                let name = if n == 1 { format!("{}{}.db", stem, suffix) } else { format!("{}-{}{}.db", stem, n, suffix) };
+                let path = dir.join(name);
+                match std::fs::hard_link(&partial, &path) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(&partial);
+                        let _ = std::fs::File::open(&dir).and_then(|d| d.sync_all());
+                        return Ok(path);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(format!("couldn't name the copy {}: {}", path.display(), e)),
+                }
+            }
+            Err(format!("couldn't find a free name for the copy in {}", dir.display()))
+        };
+        match checked {
+            Ok(()) => name_it("").map(|path| (path, memories)).map_err(|why| {
+                let _ = std::fs::remove_file(&partial);
+                why
+            }),
+            Err(why) => Err(match name_it("-not-verified") {
+                Ok(kept) => format!("{}; it is kept at {}", why, kept.display()),
+                Err(_) => why,
+            }),
+        }
     }
 
     /// Leave a link at the root, where the first folder's file used to be, leading to
@@ -667,6 +689,24 @@ fn back_in_wal(home: &Path, db: &Path) {
 
 /// Whether this system gets the link for older versions at the root after a move.
 const LINKS_FOR_OLDER: bool = cfg!(unix);
+
+/// What a copy is called in [`BACKUP_DIR`] while it is being made: `.<its name>.partial-<process ID>`.
+const PARTIAL: &str = ".partial-";
+
+/// Remove what a copy that was stopped part way left in [`BACKUP_DIR`]: its hidden
+/// file, and SQLite's journal for it. Called only under the folders' lock. Nothing else
+/// is touched: every backup's own name begins without a dot.
+fn clear_stopped_copies(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let ours = name.starts_with(".first-folder-") && name.contains(PARTIAL);
+        if ours && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
 
 /// Remove the temporary notes, `.first-folder.<process ID>`, that a move stopped while
 /// writing the note left behind. Called only under the folders' lock. Nothing else by
