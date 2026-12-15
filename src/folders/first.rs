@@ -176,6 +176,24 @@ impl Registry {
                 drop(lock);
             }
         }
+        // One file under two names, at the root and in the first folder's directory: a
+        // move stopped between giving the file its new name and putting the link over
+        // the old one. The link is put there now, as the move would have.
+        #[cfg(unix)]
+        if meta.is_file() {
+            if let Some(first) = self.first_noted() {
+                let noted = self.home.join(&first).join(DB_FILE);
+                if same_file(&db, &noted) {
+                    if let Some(lock) = self.try_folders_lock() {
+                        clear_stopped_links(&self.home);
+                        if same_file(&db, &noted) {
+                            let _ = self.link_over_root(&db, &first);
+                        }
+                        drop(lock);
+                    }
+                }
+            }
+        }
     }
 
     fn guards_present(&self) -> bool {
@@ -285,6 +303,8 @@ impl Registry {
 
     fn move_first_locked(&self, db: &Path) -> FirstMove {
         let refuse = |why: String| FirstMove::Refused { why, backup: None };
+        #[cfg(unix)]
+        clear_stopped_links(&self.home);
         let Ok(meta) = std::fs::symlink_metadata(db) else {
             return self.already().unwrap_or(FirstMove::Nothing);
         };
@@ -414,7 +434,15 @@ impl Registry {
             None::<Connection>
         };
         let to = dir.join(DB_FILE);
-        if let Err(e) = std::fs::rename(db, &to) {
+        // On Mac and Linux the root path is never empty, not even for a moment: an older
+        // Geniuz starting in such a moment would make a new, empty first folder there
+        // (measured: 1 trial in 300, before this). The file gets its new name beside its
+        // old one, then the link replaces the old name in one step (see `swap_in_link`).
+        #[cfg(unix)]
+        let placed = self.swap_in_link(db, &to);
+        #[cfg(not(unix))]
+        let placed = std::fs::rename(db, &to);
+        if let Err(e) = placed {
             if !empty_dir {
                 let _ = std::fs::remove_dir(&dir);
             }
@@ -430,11 +458,6 @@ impl Registry {
             {
                 return give_up(conn, why, kept);
             }
-        }
-        // The link before the file is let go: a Geniuz before 5.3.1 that opens the root
-        // path from here finds the folder through it, and makes no new one.
-        if !made_again {
-            self.link_for_older(db);
         }
         let linked = std::fs::symlink_metadata(db).is_ok_and(|m| m.file_type().is_symlink());
         drop(conn);
@@ -569,6 +592,41 @@ impl Registry {
         let _ = db;
     }
 
+    /// Give the root file its new name `to` and put the link for older versions in its
+    /// old place, with no moment in which nothing is at the root: first a second name,
+    /// `to`, for the same file; then a link, made under a hidden name, renamed over the
+    /// root name, which the system does in one step. The link leads to the first folder,
+    /// which the note names: this file, or, for one an older Geniuz made again, the first.
+    ///
+    /// If either step fails, the second name is taken away again and the file is where it
+    /// was. A move stopped between the two leaves one file under two names, which the
+    /// next scan finishes (see `tidy_root`).
+    #[cfg(unix)]
+    fn swap_in_link(&self, db: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::hard_link(db, to)?;
+        let first = self.first_noted().unwrap_or_default();
+        if let Err(e) = self.link_over_root(db, &first) {
+            let _ = std::fs::remove_file(to);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Replace whatever is at the root name with a link to `<first>/memory.db`, in one
+    /// step: made under a hidden name, then renamed over the root name.
+    #[cfg(unix)]
+    fn link_over_root(&self, db: &Path, first: &str) -> std::io::Result<()> {
+        if !is_folder_id(first) {
+            return Err(std::io::Error::other("no first folder is noted"));
+        }
+        let tmp = self.home.join(format!(".{}{}{}", DB_FILE, LINK_TMP, std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        std::os::unix::fs::symlink(Path::new(first).join(DB_FILE), &tmp)?;
+        std::fs::rename(&tmp, db).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+    }
+
     /// Put an empty directory at each name in [`GUARDS`], at the root. A program that
     /// opened the root path before the move, and tries afterwards to start a log, a
     /// shared memory or a journal under it, gets an error from the system: they are
@@ -689,6 +747,25 @@ fn back_in_wal(home: &Path, db: &Path) {
 
 /// Whether this system gets the link for older versions at the root after a move.
 const LINKS_FOR_OLDER: bool = cfg!(unix);
+
+/// What the link for older versions is called while it is made: `.memory.db.link-<process ID>`.
+#[cfg(unix)]
+const LINK_TMP: &str = ".link-";
+
+/// Remove the links a move stopped part way left under their hidden name. Called only
+/// under the folders' lock.
+#[cfg(unix)]
+fn clear_stopped_links(home: &Path) {
+    let prefix = format!(".{}{}", DB_FILE, LINK_TMP);
+    let Ok(entries) = std::fs::read_dir(home) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else { continue };
+        if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && entry.file_type().is_ok_and(|t| t.is_symlink()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
 
 /// What a copy is called in [`BACKUP_DIR`] while it is being made: `.<its name>.partial-<process ID>`.
 const PARTIAL: &str = ".partial-";

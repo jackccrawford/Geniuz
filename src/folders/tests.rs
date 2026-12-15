@@ -3390,6 +3390,7 @@ fn age(path: &Path, by: std::time::Duration) {
 
 /// Out of WAL mode, as the move leaves a file before it makes its guards: SQLite removes
 /// the `-wal` and `-shm`.
+#[cfg(unix)]
 fn out_of_wal(db: &Path) {
     let mode: String = Connection::open(db).unwrap().query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0)).unwrap();
     assert_eq!(mode, "delete");
@@ -4316,5 +4317,64 @@ fn a_copy_left_by_a_stopped_run_is_never_taken_for_a_backup_and_is_taken_away() 
     assert_eq!(left, want);
     for name in keep {
         assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), "someone's");
+    }
+}
+
+/// A move stopped after giving the file its new name and before the link replaced the
+/// old one leaves one file under two names. The next scan puts the link over the root
+/// name, as the move would have, and takes away a link left under its hidden name;
+/// nothing else at the root is touched, and every memory is in the one folder.
+#[cfg(unix)]
+#[test]
+fn a_move_stopped_between_the_new_name_and_the_link_is_finished_by_the_next_scan() {
+    let (_tmp, reg, root, uuid) = root_with_a_memory();
+    out_of_wal(&root);
+    std::fs::write(reg.home.join(super::first::FIRST_FOLDER_FILE), format!("{uuid}\n")).unwrap();
+    for g in guard_paths(&reg) {
+        std::fs::create_dir(&g).unwrap();
+    }
+    std::fs::create_dir(reg.home.join(&uuid)).unwrap();
+    let to = reg.home.join(&uuid).join(DB_FILE);
+    std::fs::hard_link(&root, &to).unwrap();
+    let stray = reg.home.join(".memory.db.link-4242");
+    std::os::unix::fs::symlink(Path::new(&uuid).join(DB_FILE), &stray).unwrap();
+    let scan = reg.scan();
+    assert_eq!(std::fs::read_link(&root).unwrap(), Path::new(&uuid).join(DB_FILE));
+    assert!(std::fs::symlink_metadata(&stray).is_err(), "the hidden link is gone");
+    assert!(scan.blocked.is_empty(), "{:?}", scan.blocked);
+    assert_eq!(names(&reg), [DEFAULT_NAME]);
+    assert_eq!(memory_ids(&to), [M1.to_lowercase()]);
+    for g in guard_paths(&reg) {
+        assert_guard_or_nothing(&g);
+    }
+    assert!(matches!(move_first(&reg), FirstMove::Already { .. }));
+}
+
+/// The move leaves no moment with nothing at the root: the link replaces the file's old
+/// name in one step. Watched from another thread, the root name is always there.
+#[cfg(unix)]
+#[test]
+fn the_root_name_is_never_empty_during_the_move() {
+    for _ in 0..20 {
+        let (_tmp, reg, root, _) = root_with_a_memory();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen_empty = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let watcher = {
+            let (stop, seen_empty, root) = (stop.clone(), seen_empty.clone(), root.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if std::fs::symlink_metadata(&root).is_err() {
+                        seen_empty.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            })
+        };
+        moved(move_first(&reg));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        watcher.join().unwrap();
+        assert_eq!(seen_empty.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(std::fs::symlink_metadata(&root).unwrap().file_type().is_symlink());
+        let leftovers: Vec<_> = std::fs::read_dir(&reg.home).unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().starts_with(".memory.db")).collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 }
