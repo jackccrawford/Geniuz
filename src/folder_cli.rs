@@ -1,7 +1,7 @@
 //! `geniuz folder`: the command-line face of the folder registry.
 
 use crate::cli::FolderCommand;
-use geniuz::folders::{Checked, Folder, Registry, Scan};
+use geniuz::folders::{AtRoot, Checked, FirstMove, Folder, MoveFirstReport, Registry, Scan};
 use std::path::PathBuf;
 
 const CLIPPED: usize = 200;
@@ -98,6 +98,7 @@ pub fn run(cmd: FolderCommand) -> Result<String, String> {
             let f = reg.set_pinned(&name, false)?;
             Ok(format!("Unpinned {}.", f.name))
         }
+        FolderCommand::MoveFirst { json } => move_first(&reg, json),
         FolderCommand::Restore { name } => {
             let f = reg.restore(&name)?;
             Ok(format!("Restored {}.", f.name))
@@ -179,6 +180,10 @@ fn list_text(reg: &Registry, scan: &Scan, using: &Option<PathBuf>) -> String {
     for (_, why) in &scan.unreadable {
         lines.push(format!("? Not listed: {}", why));
     }
+    // Said only where a folder is still at the root of the data directory.
+    if let Some(line) = at_root_line(reg) {
+        lines.push(line);
+    }
     // Said only when GENIUZ_HOME puts it somewhere else, so the usual list doesn't change.
     if !same_place(reg.home(), &geniuz::default_data_dir()) {
         lines.push(format!("Data directory: {} (from GENIUZ_HOME)", data_dir(reg).display()));
@@ -249,7 +254,7 @@ fn list_json(reg: &Registry, scan: &Scan, using: &Option<PathBuf>) -> Result<Str
         .iter()
         .map(|(path, why)| serde_json::json!({ "path": path, "reason": why }))
         .collect();
-    serde_json::to_string_pretty(&serde_json::json!({
+    let mut out = serde_json::json!({
         "folders": folders,
         "blocked": blocked,
         "unavailable": scan.unavailable,
@@ -258,8 +263,18 @@ fn list_json(reg: &Registry, scan: &Scan, using: &Option<PathBuf>) -> Result<Str
         "unreadable": unreadable,
         "data_dir": data_dir(reg),
         "pending_moves": scan.pending_moves,
-    }))
-    .map_err(|e| e.to_string())
+    });
+    // Present only where a folder is still at the root of the data directory.
+    if let (Some(at), Some(line)) = (reg.at_root(), at_root_line(reg)) {
+        let (kind, path) = match at {
+            AtRoot::FirstFolder(p) => ("first_folder", p),
+            AtRoot::MadeAgain(p) => ("made_by_an_older_geniuz", p),
+        };
+        out["at_root"] = serde_json::json!({
+            "what": kind, "path": path, "command": geniuz::folders::MOVE_FIRST, "message": line,
+        });
+    }
+    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
 }
 
 fn folder_json(f: &Folder, using: bool) -> serde_json::Value {
@@ -925,4 +940,115 @@ mod export_tests {
         assert!(!text.contains('\u{2028}'), "{text:?}");
         assert_eq!(text.lines().count(), 4, "one line each, as before: {text:?}");
     }
+}
+
+/// The one line `folder list` adds where a folder is still at the root of the data
+/// directory, naming the command that gives it a directory of its own.
+fn at_root_line(reg: &Registry) -> Option<String> {
+    Some(match reg.at_root()? {
+        AtRoot::FirstFolder(_) => format!(
+            "My memory, your first folder, is still at the root of the data directory, as a Geniuz before 5.3.1 left it. `{}` gives it a directory of its own.",
+            geniuz::folders::MOVE_FIRST
+        ),
+        AtRoot::MadeAgain(p) => format!(
+            "{} was made by an older Geniuz after your first folder moved. `{}` gives it a directory of its own once it holds something.",
+            p.display(),
+            geniuz::folders::MOVE_FIRST
+        ),
+    })
+}
+
+/// `folder move-first`: what was done, in words or as data. Refused, it exits 1.
+fn move_first(reg: &Registry, json: bool) -> Result<String, String> {
+    let report = reg.move_first();
+    let refused = matches!(report.outcome, FirstMove::Refused { .. });
+    let text = if json { move_first_json(&report) } else { move_first_text(&report) };
+    if refused {
+        if json {
+            println!("{}", text);
+            return Err("Nothing was moved.".to_string());
+        }
+        return Err(text);
+    }
+    Ok(text)
+}
+
+fn running_lines(report: &MoveFirstReport) -> Vec<String> {
+    match &report.running {
+        Ok(list) if list.is_empty() => Vec::new(),
+        Ok(list) => {
+            let mut lines = vec![
+                "Other Geniuz programs are running. If one is a version before 5.3.1, quit it and start it again once this is done:".to_string(),
+            ];
+            lines.extend(list.iter().map(|r| format!("  {} (process {})", r.program, r.pid)));
+            lines
+        }
+        Err(why) => vec![format!("Couldn't list the other programs running: {}", why)],
+    }
+}
+
+fn move_first_text(report: &MoveFirstReport) -> String {
+    let mut lines = Vec::new();
+    match &report.outcome {
+        FirstMove::Moved { uuid, name, from, to, backup, memories: n, linked } => {
+            lines.push(format!("Moved {} ({}) from {} to {}.", name, short(uuid), from.display(), to.display()));
+            lines.push(format!("Its ID and its {} are the same, and every address into it still opens.", memories(*n)));
+            lines.push(format!("A backup, checked by SQLite and holding the same {}, is at {}. It is never removed.", memories(*n), backup.display()));
+            if *linked {
+                lines.push(format!("A link at {} leads older versions of Geniuz to it.", from.display()));
+            }
+        }
+        FirstMove::SetAside(to) => lines.push(format!(
+            "An empty memory.db an older Geniuz left at the root was renamed {}. Nothing was in it.",
+            to.display()
+        )),
+        FirstMove::Nothing => lines.push("There is no first folder at the root of the data directory, so there is nothing to move.".to_string()),
+        FirstMove::Already { uuid, at } => lines.push(format!(
+            "Your first folder ({}) already has a directory of its own, at {}. Nothing was changed.",
+            short(uuid),
+            at.display()
+        )),
+        FirstMove::Refused { why, backup } => {
+            lines.push(why.clone());
+            if let Some(b) = backup {
+                lines.push(format!("A backup was made first, and is kept at {}.", b.display()));
+            }
+        }
+    }
+    // Said where something was moved or tried: where nothing needed moving it is noise.
+    if matches!(report.outcome, FirstMove::Moved { .. } | FirstMove::Refused { .. }) {
+        lines.extend(running_lines(report));
+    }
+    lines.iter().map(|l| crate::on_screen(l)).collect::<Vec<_>>().join("\n")
+}
+
+fn move_first_json(report: &MoveFirstReport) -> String {
+    let (outcome, mut v) = match &report.outcome {
+        FirstMove::Moved { uuid, name, from, to, backup, memories, linked } => ("moved", serde_json::json!({
+            "uuid": uuid, "id": short(uuid), "name": name, "from": from, "to": to,
+            "backup": backup, "memories": memories, "linked_for_older_versions": linked,
+        })),
+        FirstMove::SetAside(to) => ("set_aside", serde_json::json!({ "to": to })),
+        FirstMove::Nothing => ("nothing_to_move", serde_json::json!({})),
+        FirstMove::Already { uuid, at } => ("already_moved", serde_json::json!({ "uuid": uuid, "id": short(uuid), "path": at })),
+        FirstMove::Refused { why, backup } => ("refused", serde_json::json!({ "reason": why, "backup": backup })),
+    };
+    v["ok"] = serde_json::json!(outcome != "refused");
+    v["action"] = serde_json::json!("move-first");
+    v["outcome"] = serde_json::json!(outcome);
+    v["message"] = serde_json::json!(move_first_text(&MoveFirstReport { outcome: report.outcome.clone(), running: Ok(Vec::new()) }));
+    match &report.running {
+        Ok(list) => {
+            v["other_programs"] = serde_json::json!(list.iter().map(|r| serde_json::json!({ "pid": r.pid, "program": r.program })).collect::<Vec<_>>());
+        }
+        Err(why) => {
+            v["other_programs"] = serde_json::Value::Null;
+            v["other_programs_unknown"] = serde_json::json!(why);
+        }
+    }
+    serde_json::to_string_pretty(&v).unwrap_or_default()
+}
+
+fn short(uuid: &str) -> String {
+    uuid.chars().take(8).collect::<String>().to_uppercase()
 }

@@ -315,7 +315,9 @@ impl Registry {
             return identity::stamp(&db, DEFAULT_NAME);
         }
         let old = self.home.join(OLD_DB_FILE);
-        if !old.exists() {
+        // Nothing at the root because the first folder has a directory of its own now:
+        // a station.db beside it is named as one beside the first folder (see scan).
+        if !old.exists() || self.first_noted().is_some() {
             return Ok(());
         }
         if in_current_format(&old) {
@@ -360,7 +362,9 @@ impl Registry {
 
     fn scan_with(&self, mut seen: Option<&mut Remembered>) -> Scan {
         let mut out = Scan::default();
-        // A first folder made by a Geniuz before 5.3.1 is read where it is; none is made.
+        // A first folder made by a Geniuz before 5.3.1 is read where it is; none is made,
+        // and none is moved: only what a move left is finished (see first.rs).
+        self.tidy_root();
         if let Err(e) = self.root_problem() {
             out.unavailable.push(self.home.clone());
             out.first_folder_problem = Some(e);
@@ -397,7 +401,8 @@ impl Registry {
                 if canonical(&dir) == canonical(&self.home) {
                     // One beside the first folder's memory.db holds memories that no
                     // list shows: an older Geniuz made that memory.db beside it, empty.
-                    if dir.join(OLD_DB_FILE).is_file() && dir.join(DB_FILE).is_file() {
+                    // It stays named once that memory.db has moved into its own directory.
+                    if dir.join(OLD_DB_FILE).is_file() && (dir.join(DB_FILE).is_file() || self.first_noted().is_some()) {
                         out.old_format.push(dir.join(OLD_DB_FILE));
                     }
                     continue;
@@ -566,7 +571,14 @@ impl Registry {
             return self.find(q).map(Found::from);
         }
         if let Some(path) = env_db.filter(|s| !s.is_empty()) {
-            return Ok(Found { path: PathBuf::from(path), uuid: None });
+            let path = PathBuf::from(path);
+            // GENIUZ_DB naming the first folder's old place, which it has left for a
+            // directory of its own, with no link there: it means the first folder, not a
+            // new, empty file there.
+            if absent(&path) && self.is_root_path(&path) && self.first_noted().is_some() {
+                return self.first_folder();
+            }
+            return Ok(Found { path, uuid: None });
         }
         if let Some(dir) = cwd {
             if let Some((file, q)) = read_dotfile(dir) {
@@ -581,21 +593,34 @@ impl Registry {
 
     /// The first folder, for a read that names none, or why there is none to read.
     fn first_folder(&self) -> Result<Found, String> {
+        let noted = self.first_noted().is_some();
         // Settled before any scan, as 5.3.0 did: a first folder that can't be used, or
         // none, is said without opening every folder (a window asks every few seconds).
-        self.root_problem()?;
-        if absent(&self.default_db()) {
-            return Err(NO_FOLDER_NAMED.to_string());
+        // Once the first folder has been moved (the note names it), the root is not it.
+        if !noted {
+            self.root_problem()?;
+            if absent(&self.default_db()) {
+                return Err(NO_FOLDER_NAMED.to_string());
+            }
         }
-        let scan = self.scan();
-        let Some((path, uuid)) = self.first_folder_in(&scan) else {
+        let mut scan = self.scan();
+        let mut first = self.first_folder_in(&scan);
+        // A note naming a folder the scan didn't hold: the scan may have run while
+        // `folder move-first` was moving it. Looked for once more before saying so.
+        if first.is_none() && noted {
+            scan = self.scan();
+            first = self.first_folder_in(&scan);
+        }
+        let Some((path, uuid)) = first else {
             // A station.db from before 4.0 with nothing in its place says what to do with it.
             return Err(scan.first_folder_problem.unwrap_or_else(|| NO_FOLDER_NAMED.to_string()));
         };
         // A file at the root that can't be identified is refused with the reason, as
         // before 5.3.1, rather than read, which would make it a folder.
-        if let Some(why) = scan.first_folder_problem {
-            return Err(why);
+        if canonical(&path) == canonical(&self.default_db()) {
+            if let Some(why) = scan.first_folder_problem {
+                return Err(why);
+            }
         }
         if let Some(b) = scan.blocked.iter().find(|b| canonical(&b.db_path) == canonical(&path)) {
             return Err(format!(
@@ -607,6 +632,13 @@ impl Registry {
         Ok(Found { path, uuid })
     }
 
+    /// Whether `path` names the data directory's own `memory.db`, however it is written.
+    fn is_root_path(&self, path: &Path) -> bool {
+        let root = self.default_db();
+        path == root
+            || (path.file_name() == root.file_name()
+                && path.parent().is_some_and(|p| canonical(p) == canonical(&self.home)))
+    }
 
     /// Create a folder, in the data directory unless `at` names another place.
     /// A new place goes on the allow list so the folder can be seen.
@@ -1034,11 +1066,21 @@ fn absent(path: &Path) -> bool {
 /// The databases directly in `root` and one level below it.
 fn candidates(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let db = root.join(DB_FILE);
-    if db.is_file() {
-        out.push(db);
+    // The file at the root comes first, as it always has, except the link
+    // `folder move-first` leaves for older versions: that comes last, so the folder it
+    // leads to is found first at its own path, and one file reached by two paths is
+    // counted once, as the first found.
+    let at_root = root.join(DB_FILE);
+    let root_last = first::is_link_for_older(&at_root);
+    if at_root.is_file() && !root_last {
+        out.push(at_root.clone());
     }
-    let Ok(entries) = std::fs::read_dir(root) else { return out };
+    let Ok(entries) = std::fs::read_dir(root) else {
+        if at_root.is_file() && root_last {
+            out.push(at_root);
+        }
+        return out;
+    };
     let mut dirs: Vec<_> = entries
         .flatten()
         .map(|e| e.path())
@@ -1055,6 +1097,9 @@ fn candidates(root: &Path) -> Vec<PathBuf> {
         if db.is_file() {
             out.push(db);
         }
+    }
+    if at_root.is_file() && root_last {
+        out.push(at_root);
     }
     out
 }
@@ -1329,6 +1374,7 @@ mod remembered;
 pub use across::*;
 pub use check::{check_file, guards, not_checked, Checked, MOST_PROBLEMS};
 pub use identity::identity_at;
+pub use first::{other_geniuz_programs, AtRoot, FirstMove, MoveFirstReport, Running, BACKUP_DIR, MOVE_FIRST};
 pub use import::Imported;
 pub use moving::backup_to;
 pub use remembered::Remembered;
