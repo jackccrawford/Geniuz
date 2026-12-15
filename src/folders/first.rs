@@ -730,8 +730,9 @@ impl Registry {
     /// file of its own, which is taken away again.
     #[cfg(unix)]
     fn can_hard_link(&self) -> std::io::Result<()> {
-        let a = self.home.join(format!(".move-first-probe-{}", std::process::id()));
-        let b = self.home.join(format!(".move-first-probe-{}.2", std::process::id()));
+        clear_stopped_probes(&self.home);
+        let a = self.home.join(format!("{}{}", PROBE, std::process::id()));
+        let b = self.home.join(format!("{}{}.2", PROBE, std::process::id()));
         let _ = std::fs::remove_file(&b);
         std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&a)?;
         let linked = std::fs::hard_link(&a, &b);
@@ -896,6 +897,27 @@ fn others_in_the_way(running: &Result<Vec<Running>, String>) -> Option<String> {
 
 /// Whether this system gets the link for older versions at the root after a move.
 const LINKS_FOR_OLDER: bool = cfg!(unix);
+
+/// What the file the move makes to ask whether the drive can give a file a second name
+/// is called: `.move-first-probe-<process ID>`, and its second name the same with `.2`.
+#[cfg(unix)]
+const PROBE: &str = ".move-first-probe-";
+
+/// Remove the probes a move killed in that moment left. Called only under the folders'
+/// lock; only empty files by those names are touched.
+#[cfg(unix)]
+fn clear_stopped_probes(home: &Path) {
+    let Ok(entries) = std::fs::read_dir(home) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(PROBE)) else { continue };
+        let pid = rest.strip_suffix(".2").unwrap_or(rest);
+        let empty_file = entry.metadata().is_ok_and(|m| m.is_file() && m.len() == 0) && entry.file_type().is_ok_and(|t| t.is_file());
+        if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && empty_file {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
 
 /// What the link for older versions is called while it is made: `.memory.db.link-<process ID>`.
 #[cfg(unix)]

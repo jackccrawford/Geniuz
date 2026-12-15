@@ -4610,3 +4610,21 @@ fn the_other_programs_are_listed_again_just_before_the_rename_where_there_is_no_
         assert_eq!(journal_mode(&root), "wal");
     }
 }
+
+/// A move killed while it asked whether the drive can give a file a second name leaves
+/// its probe files: the next run, under the folders' lock, takes them away (found by
+/// trial D on 33772d7). Anything else by a like name is left.
+#[cfg(unix)]
+#[test]
+fn probes_a_killed_move_left_are_taken_away_by_the_next() {
+    let (_tmp, reg, _root, _) = root_with_a_memory();
+    for name in [".move-first-probe-4242", ".move-first-probe-4242.2"] {
+        std::fs::write(reg.home.join(name), "").unwrap();
+    }
+    std::fs::write(reg.home.join(".move-first-probe-mine"), "").unwrap();
+    std::fs::write(reg.home.join(".move-first-probe-77"), "someone's").unwrap();
+    moved(move_first(&reg));
+    let mut left: Vec<_> = std::fs::read_dir(&reg.home).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains("probe")).collect();
+    left.sort();
+    assert_eq!(left, [".move-first-probe-77", ".move-first-probe-mine"]);
+}
