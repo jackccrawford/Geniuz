@@ -631,7 +631,11 @@ impl Registry {
                     .map_err(|e| format!("the copy to {} failed: {}", partial.display(), e))?;
             }
             to.close().map_err(|(_, e)| format!("couldn't finish {}: {}", partial.display(), e))?;
-            std::fs::File::open(&partial)
+            // A handle that can write: Windows flushes a file only through one (a read-only
+            // handle is refused, "Access is denied"), where Mac and Linux take either.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&partial)
                 .and_then(|f| f.sync_all())
                 .map_err(|e| format!("couldn't finish {}: {}", partial.display(), e))
         })();
@@ -673,7 +677,7 @@ impl Registry {
                 .find(|p| std::fs::symlink_metadata(p).is_err())
                 .ok_or_else(|| format!("couldn't find a free name for the copy in {}", dir.display()))?;
             std::fs::rename(&partial, &path).map_err(|e| format!("couldn't name the copy {}: {}", path.display(), e))?;
-            let _ = std::fs::File::open(&dir).and_then(|d| d.sync_all());
+            sync_dir(&dir);
             Ok(path)
         };
         match checked {
@@ -692,7 +696,7 @@ impl Registry {
                         .find(|p| std::fs::symlink_metadata(p).is_err())
                         .ok_or_else(|| format!("couldn't find a free name for the copy in {}", dir.display()))?;
                     std::fs::rename(partial, &path).map_err(|e| format!("couldn't name the copy {}: {}", path.display(), e))?;
-                    let _ = std::fs::File::open(&dir).and_then(|d| d.sync_all());
+                    sync_dir(&dir);
                     Ok(path)
                 };
                 name_it("").map(|path| (path, memories)).map_err(|why| {
@@ -895,6 +899,16 @@ fn others_in_the_way(running: &Result<Vec<Running>, String>) -> Option<String> {
     }
 }
 
+/// Make a directory's new names last, where the system can: on Mac and Linux by syncing
+/// the directory. Windows opens no directory as a file this way, and its file system
+/// keeps names by itself; nothing is done there.
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
 /// Whether this system gets the link for older versions at the root after a move.
 const LINKS_FOR_OLDER: bool = cfg!(unix);
 
@@ -1076,6 +1090,13 @@ pub(super) fn is_geniuz_program(file_name: &str) -> bool {
 /// by `tasklist` on Windows. Whatever data directory each uses: that can't be read
 /// from outside it.
 pub fn other_geniuz_programs() -> Result<Vec<Running>, String> {
+    // Only in a build made for testing, never in a release: the command-line tests run
+    // the program several at a time, and on a computer where Geniuz itself may be
+    // running. Each such test says, through this, that it has no other program to name.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("GENIUZ_TEST_NO_OTHER_PROGRAMS").is_some_and(|v| v == "1") {
+        return Ok(Vec::new());
+    }
     let me = std::process::id();
     let mut found = list_programs()?;
     found.retain(|r| r.pid != me);

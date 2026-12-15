@@ -28,6 +28,16 @@ fn geniuz(home: &Path, args: &[&str]) -> Output {
     command(home, args).output().unwrap()
 }
 
+/// `folder move-first` as if no other Geniuz program were running. The tests in this
+/// file run the program several at a time, and the computer that runs them may have
+/// Geniuz running too: on Windows, where the command refuses while any other runs, that
+/// would decide these tests. The variable is read only by a build made for testing
+/// (`debug_assertions`), never by a release. The refusal itself is tested in the
+/// library, with the list given (`other_geniuz_programs_stop_the_move_only_where_there_is_no_link`).
+fn alone(home: &Path, args: &[&str]) -> Output {
+    command(home, args).env("GENIUZ_TEST_NO_OTHER_PROGRAMS", "1").output().unwrap()
+}
+
 fn text(out: &Output) -> (String, String) {
     (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
@@ -159,7 +169,7 @@ fn folder_move_first_moves_my_memory_when_a_person_asks() {
     assert_eq!(listed["at_root"]["command"], "geniuz folder move-first");
     assert!(std::fs::symlink_metadata(&root).unwrap().is_file(), "a list moved nothing");
 
-    let out = geniuz(&home, &["folder", "move-first"]);
+    let out = alone(&home, &["folder", "move-first"]);
     let (said, err) = text(&out);
     assert!(out.status.success(), "{said}{err}");
     assert!(said.starts_with(&format!("Moved My memory ({id_short}) from ")), "{said}");
@@ -191,14 +201,14 @@ fn folder_move_first_moves_my_memory_when_a_person_asks() {
     assert!(out.status.success() && text(&out).0.contains(&id_short), "{:?}", text(&out));
 
     // Run again: nothing to do, said, exit 0, nothing changed.
-    let out = geniuz(&home, &["folder", "move-first", "--json"]);
+    let out = alone(&home, &["folder", "move-first", "--json"]);
     assert!(out.status.success(), "{:?}", text(&out));
     let again: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(again["ok"], true);
     assert_eq!(again["outcome"], "already_moved");
     assert_eq!(again["uuid"], id.as_str());
     assert_eq!(std::fs::read_dir(home.join("backups")).unwrap().count(), 1, "no second backup");
-    let (said, _) = text(&geniuz(&home, &["folder", "move-first"]));
+    let (said, _) = text(&alone(&home, &["folder", "move-first"]));
     assert!(said.starts_with("Your first folder") && said.contains("already has a directory of its own"), "{said}");
 }
 
@@ -208,7 +218,7 @@ fn folder_move_first_moves_my_memory_when_a_person_asks() {
 #[test]
 fn folder_move_first_answers_as_data() {
     let (_t, home) = fresh();
-    let out = geniuz(&home, &["folder", "move-first", "--json"]);
+    let out = alone(&home, &["folder", "move-first", "--json"]);
     assert!(out.status.success());
     let none: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(none["outcome"], "nothing_to_move");
@@ -217,7 +227,7 @@ fn folder_move_first_answers_as_data() {
     as_530_left_it(&home);
     // Where the backups go is taken: refused, and nothing moves.
     std::fs::write(home.join("backups"), "someone's").unwrap();
-    let out = geniuz(&home, &["folder", "move-first", "--json"]);
+    let out = alone(&home, &["folder", "move-first", "--json"]);
     assert!(!out.status.success());
     let refused: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(refused["ok"], false);
@@ -227,7 +237,7 @@ fn folder_move_first_answers_as_data() {
     assert!(std::fs::symlink_metadata(home.join("memory.db")).unwrap().is_file());
     std::fs::remove_file(home.join("backups")).unwrap();
 
-    let out = geniuz(&home, &["folder", "move-first", "--json"]);
+    let out = alone(&home, &["folder", "move-first", "--json"]);
     assert!(out.status.success(), "{:?}", text(&out));
     let done: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(done["ok"], true);
