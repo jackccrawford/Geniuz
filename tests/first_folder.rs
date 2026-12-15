@@ -140,6 +140,105 @@ fn a_data_directory_from_5_3_0_keeps_its_first_folder_where_it_is() {
     assert!(!home.join("first-folder").exists());
 }
 
+/// `folder list` says, only where the first folder is still at the root, that it is, and
+/// names the command; `folder move-first` backs it up and moves it, says so in words or
+/// as data, and run again says there is nothing more to do. Reads that name no folder,
+/// addresses and keeps by name all reach it where it went.
+#[test]
+fn folder_move_first_moves_my_memory_when_a_person_asks() {
+    let (_t, home) = fresh();
+    let address = as_530_left_it(&home);
+    let id_short = address.split(':').next().unwrap().to_string();
+    let root = home.join("memory.db");
+
+    let (list, _) = text(&geniuz(&home, &["folder", "list"]));
+    assert!(list.contains("My memory, your first folder, is still at the root") && list.contains("`geniuz folder move-first`"), "{list}");
+    let out = geniuz(&home, &["folder", "list", "--json"]);
+    let listed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(listed["at_root"]["what"], "first_folder", "{listed}");
+    assert_eq!(listed["at_root"]["command"], "geniuz folder move-first");
+    assert!(std::fs::symlink_metadata(&root).unwrap().is_file(), "a list moved nothing");
+
+    let out = geniuz(&home, &["folder", "move-first"]);
+    let (said, err) = text(&out);
+    assert!(out.status.success(), "{said}{err}");
+    assert!(said.starts_with(&format!("Moved My memory ({id_short}) from ")), "{said}");
+    assert!(said.contains("A backup, checked by SQLite and holding the same 1 memory, is at ") && said.contains("never removed"), "{said}");
+    let id = std::fs::read_to_string(home.join("first-folder")).unwrap().trim().to_string();
+    let moved = home.join(&id).join("memory.db");
+    assert!(moved.is_file());
+    let backups: Vec<_> = std::fs::read_dir(home.join("backups")).unwrap().flatten().map(|e| e.path()).collect();
+    assert_eq!(backups.len(), 1);
+    assert!(said.contains(&*backups[0].display().to_string()), "{said}");
+    #[cfg(unix)]
+    assert_eq!(std::fs::read_link(&root).unwrap(), Path::new(&id).join("memory.db"), "a link for older versions");
+    #[cfg(not(unix))]
+    assert!(!root.exists());
+
+    // No line in the list now, and none in its data.
+    let (list, _) = text(&geniuz(&home, &["folder", "list"]));
+    assert!(!list.contains("move-first") && list.contains(&format!("{id_short} | My memory | 1 memory")), "{list}");
+    let out = geniuz(&home, &["folder", "list", "--json"]);
+    let listed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(listed.get("at_root").is_none(), "{listed}");
+
+    // As before the move: a read that names no folder, an address, a keep by name.
+    let (recall, _) = text(&geniuz(&home, &["recall"]));
+    assert!(recall.contains("plan: harbor survey") && !recall.contains("folders"), "{recall}");
+    let (opened, _) = text(&geniuz(&home, &["recall", &address]));
+    assert!(opened.contains("The harbor survey is due in March."), "{opened}");
+    let out = geniuz(&home, &["keep", "-f", "My memory", "-c", "Survey moved to April.", "-g", "plan: survey date"]);
+    assert!(out.status.success() && text(&out).0.contains(&id_short), "{:?}", text(&out));
+
+    // Run again: nothing to do, said, exit 0, nothing changed.
+    let out = geniuz(&home, &["folder", "move-first", "--json"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let again: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(again["ok"], true);
+    assert_eq!(again["outcome"], "already_moved");
+    assert_eq!(again["uuid"], id.as_str());
+    assert_eq!(std::fs::read_dir(home.join("backups")).unwrap().count(), 1, "no second backup");
+    let (said, _) = text(&geniuz(&home, &["folder", "move-first"]));
+    assert!(said.starts_with("Your first folder") && said.contains("already has a directory of its own"), "{said}");
+}
+
+/// `folder move-first --json` on a data directory with the first folder at the root: the
+/// same as data. With none, it says there is nothing to move. Refused, it exits 1, with
+/// the reason in the data and a line on stderr.
+#[test]
+fn folder_move_first_answers_as_data() {
+    let (_t, home) = fresh();
+    let out = geniuz(&home, &["folder", "move-first", "--json"]);
+    assert!(out.status.success());
+    let none: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(none["outcome"], "nothing_to_move");
+    assert!(!home.join("backups").exists());
+
+    as_530_left_it(&home);
+    // Where the backups go is taken: refused, and nothing moves.
+    std::fs::write(home.join("backups"), "someone's").unwrap();
+    let out = geniuz(&home, &["folder", "move-first", "--json"]);
+    assert!(!out.status.success());
+    let refused: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(refused["ok"], false);
+    assert_eq!(refused["outcome"], "refused");
+    assert!(refused["reason"].as_str().unwrap().contains("backup couldn't be made"), "{refused}");
+    assert!(text(&out).1.contains("Nothing was moved"), "{:?}", text(&out));
+    assert!(std::fs::symlink_metadata(home.join("memory.db")).unwrap().is_file());
+    std::fs::remove_file(home.join("backups")).unwrap();
+
+    let out = geniuz(&home, &["folder", "move-first", "--json"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let done: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(done["ok"], true);
+    assert_eq!(done["outcome"], "moved");
+    assert_eq!(done["memories"], 1);
+    assert_eq!(done["name"], "My memory");
+    assert!(std::path::Path::new(done["backup"].as_str().unwrap()).is_file());
+    assert!(std::path::Path::new(done["to"].as_str().unwrap()).is_file());
+    assert!(done["other_programs"].is_array() || done["other_programs_unknown"].is_string(), "{done}");
+}
+
 /// A fresh data directory has no first folder. `recall` and `recent` read every folder,
 /// as --all does, and say so; every other command that reads one folder is refused in
 /// its own terms: --all is offered only where the command takes it, and where there are

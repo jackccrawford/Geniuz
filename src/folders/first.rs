@@ -200,7 +200,12 @@ impl Registry {
     /// the file open. Anything in doubt and nothing moves. Safe to run again: with
     /// nothing at the root, or the folder moved already, it says so and changes nothing.
     pub fn move_first(&self) -> MoveFirstReport {
-        let running = other_geniuz_programs();
+        self.move_first_given(other_geniuz_programs())
+    }
+
+    /// [`Registry::move_first`], with the other Geniuz programs already listed: tests
+    /// give the list, so a Geniuz running on the computer that runs them changes nothing.
+    pub(super) fn move_first_given(&self, running: Result<Vec<Running>, String>) -> MoveFirstReport {
         // What an earlier move left is finished first, as any scan does.
         self.tidy_root();
         let outcome = self.move_first_checked(&running);
@@ -366,9 +371,7 @@ impl Registry {
         // Let go without moving: back in WAL mode at the root, as every Geniuz sets it.
         let give_up = |conn: Connection, why: String, backup: Option<PathBuf>| {
             drop(conn);
-            if let Ok(c) = identity::open_read_write(db) {
-                let _ = c.execute_batch("PRAGMA journal_mode=WAL;");
-            }
+            back_in_wal(&self.home, db);
             FirstMove::Refused { why, backup }
         };
         let (backup, memories) = match self.back_up(&conn, db, &id) {
@@ -420,9 +423,7 @@ impl Registry {
             #[cfg(windows)]
             {
                 drop(conn);
-                if let Ok(c) = identity::open_read_write(db) {
-                    let _ = c.execute_batch("PRAGMA journal_mode=WAL;");
-                }
+                back_in_wal(&self.home, db);
                 return FirstMove::Refused { why, backup: kept };
             }
             #[cfg(not(windows))]
@@ -648,6 +649,19 @@ impl Registry {
             let _ = std::fs::remove_file(&tmp);
         }
         written.map_err(|e| format!("Couldn't note the first folder in {}: {}", path.display(), e))
+    }
+}
+
+/// Put a root file a move gave up on back in WAL mode, as it was. Not where something
+/// other than a file stands at a name SQLite gives its log or shared memory: in WAL mode
+/// it couldn't be written at all, and as it is it still can.
+fn back_in_wal(home: &Path, db: &Path) {
+    let taken = GUARDS.iter().any(|g| std::fs::symlink_metadata(home.join(g)).is_ok_and(|m| !m.is_file()));
+    if taken {
+        return;
+    }
+    if let Ok(c) = identity::open_read_write(db) {
+        let _ = c.execute_batch("PRAGMA journal_mode=WAL;");
     }
 }
 
