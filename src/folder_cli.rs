@@ -269,10 +269,11 @@ fn list_json(reg: &Registry, scan: &Scan, using: &Option<PathBuf>) -> Result<Str
         let (kind, path) = match at {
             AtRoot::FirstFolder(p) => ("first_folder", p),
             AtRoot::MadeAgain(p) => ("made_by_an_older_geniuz", p),
+            AtRoot::Empty(p) => ("empty_file_left_by_an_older_geniuz", p),
         };
-        out["at_root"] = serde_json::json!({
-            "what": kind, "path": path, "command": geniuz::folders::MOVE_FIRST, "message": line,
-        });
+        // The command is named only where it has something to do.
+        let command = (kind != "empty_file_left_by_an_older_geniuz").then_some(geniuz::folders::MOVE_FIRST);
+        out["at_root"] = serde_json::json!({ "what": kind, "path": path, "command": command, "message": line });
     }
     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
 }
@@ -955,6 +956,10 @@ fn at_root_line(reg: &Registry) -> Option<String> {
             p.display(),
             geniuz::folders::MOVE_FIRST
         ),
+        AtRoot::Empty(p) => format!(
+            "{} is an empty file an older Geniuz left after your first folder moved. It holds nothing, and is set aside within a few seconds.",
+            p.display()
+        ),
     })
 }
 
@@ -995,7 +1000,7 @@ fn move_first_text(report: &MoveFirstReport) -> String {
             lines.push(format!("Its ID and its {} are the same, and every address into it still opens.", memories(*n)));
             lines.push(format!("A backup, checked by SQLite and holding the same {}, is at {}. It is never removed.", memories(*n), backup.display()));
             if *linked {
-                lines.push(format!("A link at {} leads older versions of Geniuz to it.", from.display()));
+                lines.push(format!("A link at {} leads older versions of Geniuz to your first folder.", from.display()));
             }
         }
         FirstMove::SetAside(to) => lines.push(format!(

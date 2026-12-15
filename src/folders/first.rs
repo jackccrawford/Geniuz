@@ -11,10 +11,15 @@
 //! only while no other program has the file open, and with the root guarded (see
 //! [`hold_alone`] and `guard_root`).
 //!
-//! What a scan does is finish what a move left: guards an hour old are taken away, a
-//! move stopped before its rename has its guards taken away at once (the file is still
-//! at the root, and they would keep everyone from writing to it), and a move stopped
-//! after its rename gets the link for older versions. Nothing else.
+//! On Mac and Linux, after the move, the root holds a link for older versions and three
+//! guards (see `guard_root`), and they live exactly as long as each other: put up
+//! together, taken down together, under the folders' lock, with no clock.
+//!
+//! What a scan does is keep that true and finish what a move left (see `tidy_root`):
+//! the link and its guards for a moved folder; both taken away once the folder has gone
+//! elsewhere; the guards of a move stopped before its new name taken away; a file under
+//! two names given its link; an empty `memory.db` an older Geniuz left after the move
+//! set aside. Never a move.
 //!
 //! Once moved, the folder keeps its ID and every address into it; nothing is copied or
 //! deleted. Reads that name no folder still go to it, through the note written here.
@@ -40,9 +45,23 @@ const EMPTY_FOR: std::time::Duration = std::time::Duration::from_secs(10);
 /// first folder moves, an empty directory is put at each (see `guard_root`).
 pub(super) const GUARDS: [&str; 3] = ["memory.db-wal", "memory.db-shm", "memory.db-journal"];
 
-/// How long the guards stay after a move. A program that opened the root path before the
-/// move fails at its next statement, within a few seconds; an hour is ample.
-pub(super) const GUARD_FOR: std::time::Duration = std::time::Duration::from_secs(3600);
+/// What a scan has to do about the root (see `tidy_root`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Tidy {
+    Nothing,
+    /// Nothing at the root, the moved folder there: put up the link and its guards.
+    Link,
+    /// The link stands and a guard is missing.
+    GuardsUp,
+    /// The link leads nowhere now: take it and its guards away.
+    LinkGone,
+    /// One file under two names: put the link over the root name.
+    FinishTwoNames,
+    /// An empty root file an older Geniuz left after the move.
+    SetAside,
+    /// Guards with no link beside them.
+    GuardsDown,
+}
 
 /// What is at the root of the data directory, for the line `folder list` adds.
 #[derive(Debug, Clone, PartialEq)]
@@ -51,6 +70,9 @@ pub enum AtRoot {
     FirstFolder(PathBuf),
     /// A file an older Geniuz made there after the first folder had moved.
     MadeAgain(PathBuf),
+    /// An empty file an older Geniuz left after the first folder had moved, which a scan
+    /// sets aside once it has stayed empty a few seconds.
+    Empty(PathBuf),
 }
 
 /// Another Geniuz program running while the first folder is moved.
@@ -129,8 +151,14 @@ impl Registry {
     /// there, or one an older Geniuz made after it moved. A link is neither.
     pub fn at_root(&self) -> Option<AtRoot> {
         let db = self.default_db();
-        if !std::fs::symlink_metadata(&db).is_ok_and(|m| m.is_file()) {
+        let meta = std::fs::symlink_metadata(&db).ok().filter(|m| m.is_file())?;
+        if second_name_at_root(&self.home) {
             return None;
+        }
+        if meta.len() == 0 {
+            // With no note, an empty file at the root is no folder at all, as on main:
+            // the list says why it can't be read.
+            return self.first_noted().map(|_| AtRoot::Empty(db));
         }
         Some(if self.moved_already() { AtRoot::MadeAgain(db) } else { AtRoot::FirstFolder(db) })
     }
@@ -141,59 +169,146 @@ impl Registry {
             .is_some_and(|id| std::fs::symlink_metadata(self.home.join(&id).join(DB_FILE)).is_ok())
     }
 
-    /// What every scan does about the root: finish what a move left, never start one.
-    /// With the old layout in place and no move ever tried, it only looks: nothing on
-    /// disk changes.
+    /// What every scan does about the root: finish what a move left and keep the link
+    /// and its guards together, never start a move. With the old layout in place and no
+    /// move ever tried, it only looks: nothing on disk changes, and no lock is taken.
     pub(super) fn tidy_root(&self) {
-        // Guards a move left, once they are an hour old.
-        self.clear_guards(GUARD_FOR);
-        let db = self.default_db();
-        let Ok(meta) = std::fs::symlink_metadata(&db) else {
-            // Nothing at the root: a move that stopped after its rename, or a link taken
-            // away, gets the link for older versions (where the system has them).
-            self.link_for_older(&db);
-            return;
-        };
-        if meta.file_type().is_symlink() {
-            // The link this module left, once the folder it leads to has gone elsewhere
-            // (archived, or moved to another directory): an older Geniuz would find a
-            // first folder it can't open. Any other link is the person's own.
-            if is_link_for_older(&db) && self.first_noted().is_some() && !db.exists() {
-                let _ = std::fs::remove_file(&db);
-            }
+        let plan = self.root_plan();
+        if plan == Tidy::Nothing {
             return;
         }
-        // Guards beside a root file whose first folder never left the root (no note, or
-        // the noted folder has no file of its own) are those of a move that stopped
-        // before the rename. They guard nothing: whoever opened this path opened this
-        // file, which is still here. And while they stay, nothing can write to it. Under
-        // the folders' lock, so they are never a move's still under way.
-        if meta.is_file() && self.guards_present() && !self.moved_already() {
-            if let Some(lock) = self.try_folders_lock() {
-                if !self.moved_already() && std::fs::symlink_metadata(&db).is_ok_and(|m| m.is_file()) {
-                    self.clear_guards(std::time::Duration::ZERO);
+        // One file under two names is finished before anything opens either name: a
+        // moment's wait for the lock, which the move holds for microseconds there.
+        let tries = if plan == Tidy::FinishTwoNames { 20 } else { 1 };
+        let Some(lock) = self.folders_lock(tries) else { return };
+        // Looked at again under the lock: another program may have done it meanwhile.
+        match self.root_plan() {
+            Tidy::Nothing => {}
+            Tidy::Link => {
+                self.put_guards_up();
+                #[cfg(unix)]
+                if let Some(first) = self.first_noted() {
+                    let _ = self.link_over_root(&self.default_db(), &first);
                 }
-                drop(lock);
             }
-        }
-        // One file under two names, at the root and in the first folder's directory: a
-        // move stopped between giving the file its new name and putting the link over
-        // the old one. The link is put there now, as the move would have.
-        #[cfg(unix)]
-        if meta.is_file() {
-            if let Some(first) = self.first_noted() {
-                let noted = self.home.join(&first).join(DB_FILE);
-                if same_file(&db, &noted) {
-                    if let Some(lock) = self.try_folders_lock() {
-                        clear_stopped_links(&self.home);
-                        if same_file(&db, &noted) {
-                            let _ = self.link_over_root(&db, &first);
-                        }
-                        drop(lock);
+            Tidy::GuardsUp => self.put_guards_up(),
+            Tidy::LinkGone => {
+                // The link first, then its guards: never a link without them.
+                let _ = std::fs::remove_file(self.default_db());
+                self.take_guards_down();
+            }
+            Tidy::FinishTwoNames => {
+                self.put_guards_up();
+                #[cfg(unix)]
+                {
+                    clear_stopped_links(&self.home);
+                    if let Some(first) = self.first_noted() {
+                        let _ = self.link_over_root(&self.default_db(), &first);
                     }
                 }
             }
+            Tidy::SetAside => {
+                let _ = self.set_aside(&self.default_db());
+            }
+            Tidy::GuardsDown => self.take_guards_down(),
         }
+        drop(lock);
+    }
+
+    /// What `tidy_root` has to do, from a few looks (no file is opened).
+    fn root_plan(&self) -> Tidy {
+        let db = self.default_db();
+        let noted = self.first_noted();
+        let noted_file = noted.as_ref().map(|id| self.home.join(id).join(DB_FILE));
+        let noted_there = noted_file.as_ref().is_some_and(|p| p.is_file());
+        let guards = self.guards_present();
+        match std::fs::symlink_metadata(&db) {
+            // Nothing at the root: the moved folder gets its link (and guards) back; with
+            // no moved folder to lead to, no guards stand.
+            Err(_) if noted_there && LINKS_FOR_OLDER => Tidy::Link,
+            Err(_) if guards => Tidy::GuardsDown,
+            Err(_) => Tidy::Nothing,
+            Ok(m) if m.file_type().is_symlink() => {
+                // Any link but the one this module makes is the person's own.
+                if !is_link_for_older(&db) || noted.is_none() {
+                    Tidy::Nothing
+                } else if !db.exists() {
+                    // The folder it led to has gone elsewhere (archived, or moved to
+                    // another directory): an older Geniuz would find a first folder it
+                    // can't open.
+                    Tidy::LinkGone
+                } else if !self.all_guards_up() {
+                    Tidy::GuardsUp
+                } else {
+                    Tidy::Nothing
+                }
+            }
+            Ok(m) if m.is_file() => {
+                if noted_there && noted_file.as_ref().is_some_and(|f| same_file(&db, f)) {
+                    // A move stopped between giving the file its new name and putting
+                    // the link over the old one.
+                    Tidy::FinishTwoNames
+                } else if noted.is_some() && self.empty_left_by_older(&m) {
+                    Tidy::SetAside
+                } else if guards {
+                    // Guards beside a plain file, with no link: a move stopped before the
+                    // file's new name. They guard nothing (whoever opened this path opened
+                    // this file, still here) and keep everyone from writing to it.
+                    Tidy::GuardsDown
+                } else {
+                    Tidy::Nothing
+                }
+            }
+            Ok(_) => Tidy::Nothing,
+        }
+    }
+
+    /// Whether the root file is an empty one an older Geniuz left: no bytes, nothing in
+    /// a `-wal` (SQLite writes a new file's first pages there), and left alone for
+    /// [`EMPTY_FOR`]: one made a moment ago may be an older Geniuz's in the making.
+    fn empty_left_by_older(&self, meta: &std::fs::Metadata) -> bool {
+        let wal = self.home.join(format!("{}-wal", DB_FILE));
+        // A directory there is a guard, not a log.
+        let wal_empty = std::fs::metadata(&wal).map_or(true, |m| !m.is_file() || m.len() == 0);
+        let old = meta.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age >= EMPTY_FOR);
+        meta.len() == 0 && wal_empty && old
+    }
+
+    fn all_guards_up(&self) -> bool {
+        !LINKS_FOR_OLDER || GUARDS.iter().all(|g| std::fs::symlink_metadata(self.home.join(g)).is_ok_and(|m| m.is_dir()))
+    }
+
+    /// Put up whichever guards are missing. A name something else already has is left
+    /// as it is.
+    fn put_guards_up(&self) {
+        #[cfg(unix)]
+        for name in GUARDS {
+            let _ = std::fs::create_dir(self.home.join(name));
+        }
+    }
+
+    /// Take the guards away. Only an empty directory is removed: anything else by one of
+    /// these names is someone's.
+    pub(super) fn take_guards_down(&self) {
+        for name in GUARDS {
+            let path = self.home.join(name);
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                let _ = std::fs::remove_dir(&path);
+            }
+        }
+    }
+
+    /// The folders' lock, trying `tries` times a tenth of a second apart.
+    fn folders_lock(&self, tries: usize) -> Option<std::fs::File> {
+        for n in 0..tries {
+            if let Some(l) = self.try_folders_lock() {
+                return Some(l);
+            }
+            if n + 1 < tries {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        None
     }
 
     fn guards_present(&self) -> bool {
@@ -218,19 +333,22 @@ impl Registry {
     /// the file open. Anything in doubt and nothing moves. Safe to run again: with
     /// nothing at the root, or the folder moved already, it says so and changes nothing.
     pub fn move_first(&self) -> MoveFirstReport {
-        self.move_first_given(other_geniuz_programs())
+        self.move_first_with(&other_geniuz_programs)
     }
 
-    /// [`Registry::move_first`], with the other Geniuz programs already listed: tests
-    /// give the list, so a Geniuz running on the computer that runs them changes nothing.
-    pub(super) fn move_first_given(&self, running: Result<Vec<Running>, String>) -> MoveFirstReport {
+    /// [`Registry::move_first`], with the way to list the other Geniuz programs given:
+    /// tests give it, so a Geniuz running on the computer that runs them changes nothing.
+    /// It is asked once at the start and, where there is no link for older versions,
+    /// again just before the rename.
+    pub(super) fn move_first_with(&self, list: &dyn Fn() -> Result<Vec<Running>, String>) -> MoveFirstReport {
         // What an earlier move left is finished first, as any scan does.
         self.tidy_root();
-        let outcome = self.move_first_checked(&running);
+        let running = list();
+        let outcome = self.move_first_checked(&running, list);
         MoveFirstReport { outcome, running }
     }
 
-    fn move_first_checked(&self, running: &Result<Vec<Running>, String>) -> FirstMove {
+    fn move_first_checked(&self, running: &Result<Vec<Running>, String>, list: &dyn Fn() -> Result<Vec<Running>, String>) -> FirstMove {
         let refuse = |why: String| FirstMove::Refused { why, backup: None };
         let db = self.default_db();
         match std::fs::symlink_metadata(&db) {
@@ -254,21 +372,8 @@ impl Registry {
         // make a new, empty first folder at the root once this one has gone: so there,
         // nothing moves while one runs, or while that can't be known.
         if !LINKS_FOR_OLDER {
-            match running {
-                Ok(list) if list.is_empty() => {}
-                Ok(list) => {
-                    return refuse(format!(
-                        "Other Geniuz programs are running: {}. Quit them (Claude Desktop runs Geniuz for its tools, \
-                         and the Geniuz window and menu app are others), then run this again. Nothing was moved.",
-                        list.iter().map(|r| format!("{} (process {})", r.program, r.pid)).collect::<Vec<_>>().join(", ")
-                    ))
-                }
-                Err(why) => {
-                    return refuse(format!(
-                        "Couldn't tell whether other Geniuz programs are running ({}), so nothing was moved.",
-                        why
-                    ))
-                }
+            if let Some(why) = others_in_the_way(running) {
+                return refuse(why);
             }
         }
         if let Err(e) = std::fs::create_dir_all(&self.home) {
@@ -289,7 +394,7 @@ impl Registry {
         let Some(lock) = lock else {
             return refuse("Another program is changing the folders just now. Nothing was moved; try again in a moment.".into());
         };
-        let done = self.move_first_locked(&db);
+        let done = self.move_first_locked(&db, list);
         drop(lock);
         done
     }
@@ -301,7 +406,7 @@ impl Registry {
         at.is_file().then_some(FirstMove::Already { uuid: id, at })
     }
 
-    fn move_first_locked(&self, db: &Path) -> FirstMove {
+    fn move_first_locked(&self, db: &Path, list: &dyn Fn() -> Result<Vec<Running>, String>) -> FirstMove {
         let refuse = |why: String| FirstMove::Refused { why, backup: None };
         #[cfg(unix)]
         clear_stopped_links(&self.home);
@@ -312,24 +417,17 @@ impl Registry {
             return refuse(format!("{} changed while it was being looked at. Nothing was moved; try again.", db.display()));
         }
         // An empty file where the first folder was, after it moved: an older Geniuz's
-        // start made it and stopped. It holds nothing, and as it is it is an error on
-        // every list in every version, so it is renamed where nothing opens it. Never
-        // deleted. One whose -wal holds something is not empty: SQLite writes a new
-        // file's first pages there. One made a moment ago may be an older Geniuz's in the
-        // making, which would go on writing to it under its new name.
-        let wal = self.home.join(format!("{}-wal", DB_FILE));
-        // A directory there is a move's guard, not a log.
-        let wal_empty = std::fs::metadata(&wal).map_or(true, |m| !m.is_file() || m.len() == 0);
-        if meta.len() == 0 && self.moved_already() && wal_empty {
-            let young = meta.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < EMPTY_FOR);
-            if young {
-                return refuse(format!(
-                    "{} is an empty file made a moment ago, perhaps by an older Geniuz starting now. \
-                     Nothing was moved; run this again in a few seconds.",
-                    db.display()
-                ));
+        // start made it and stopped. A scan sets it aside (see `tidy_root`); here only one
+        // made a moment ago is left, as one an older Geniuz may still be making.
+        if meta.len() == 0 && self.first_noted().is_some() {
+            if self.empty_left_by_older(&meta) {
+                return self.set_aside(db);
             }
-            return self.set_aside(db);
+            return refuse(format!(
+                "{} is an empty file made a moment ago, perhaps by an older Geniuz starting now. \
+                 Nothing was moved; run this again in a few seconds.",
+                db.display()
+            ));
         }
         // One that can't be identified (empty, or not Geniuz's) is left where it is,
         // with the reason. One written by an older Geniuz may have no identity yet.
@@ -382,6 +480,18 @@ impl Registry {
                 return refuse(format!("{} Nothing was moved.", e));
             }
         }
+        // On Mac and Linux the move needs a second name for the file (see
+        // `swap_in_link`). Asked before anything is written: on a drive without them
+        // (exFAT, FAT, some network shares) nothing is copied or moved.
+        #[cfg(unix)]
+        if let Err(e) = self.can_hard_link() {
+            return refuse(format!(
+                "The drive that holds {} can't give a file a second name ({}), which the move needs. \
+                 Nothing was copied or moved; your first folder stays where it is and works as before.",
+                self.home.display(),
+                e
+            ));
+        }
         // The file is held alone from here to the end: no other program reads or writes
         // it while it is copied and moved (see `hold_alone`).
         let conn = match hold_alone(db, || {}) {
@@ -400,8 +510,10 @@ impl Registry {
         };
         let kept = Some(backup.clone());
         // Noted before anything moves: a move that stops between the two still knows
-        // which folder is the first, wherever its file is.
-        if self.first_noted().is_none() {
+        // which folder is the first, wherever its file is. A note naming a folder that
+        // has no file of its own any more (archived, say) is rewritten: the file at the
+        // root is the first folder now, the one an older Geniuz reads.
+        if self.first_noted().is_none() || !self.moved_already() {
             if let Err(e) = self.note_first(&id) {
                 return give_up(conn, format!("{} Nothing was moved.", e), kept);
             }
@@ -415,10 +527,7 @@ impl Registry {
         }
         // From here, a move that doesn't happen takes its guards away: the file stays at
         // the root, and they would keep everyone from writing to it.
-        let unguard = || {
-            #[cfg(unix)]
-            self.clear_guards(std::time::Duration::ZERO);
-        };
+        let unguard = || self.take_guards_down();
         if !empty_dir {
             if let Err(e) = std::fs::create_dir(&dir) {
                 unguard();
@@ -430,9 +539,19 @@ impl Registry {
         // rename a file another program has open, as SQLite opens every file.
         #[cfg(windows)]
         let conn = {
+            // Asked again just before the rename: one started during the backup would
+            // make a new first folder at the root once this one had gone.
+            if let Some(why) = others_in_the_way(&list()) {
+                if !empty_dir {
+                    let _ = std::fs::remove_dir(&dir);
+                }
+                return give_up(conn, why, kept);
+            }
             drop(conn);
             None::<Connection>
         };
+        #[cfg(not(windows))]
+        let _ = list;
         let to = dir.join(DB_FILE);
         // On Mac and Linux the root path is never empty, not even for a moment: an older
         // Geniuz starting in such a moment would make a new, empty first folder there
@@ -459,7 +578,8 @@ impl Registry {
                 return give_up(conn, why, kept);
             }
         }
-        let linked = std::fs::symlink_metadata(db).is_ok_and(|m| m.file_type().is_symlink());
+        // Said only if it is so: a link at the root that leads to a folder.
+        let linked = std::fs::symlink_metadata(db).is_ok_and(|m| m.file_type().is_symlink()) && db.exists();
         drop(conn);
         // Back in WAL mode, under its new name.
         if let Ok(moved) = identity::open_read_write(&to) {
@@ -542,54 +662,48 @@ impl Registry {
                 }
                 Ok(())
             });
-        // Its own name, taken only if free: a link to it under that name, then the
-        // hidden name let go.
+        // Its own name, one nothing has: this runs under the folders' lock, and nothing
+        // else writes in this directory. A rename, not a second name, so a drive without
+        // those can still hold a backup. A copy whose name can't be given stays where it
+        // is and is named: once checked, it is never removed.
         let name_it = |suffix: &str| -> Result<PathBuf, String> {
-            for n in 1..100 {
-                let name = if n == 1 { format!("{}{}.db", stem, suffix) } else { format!("{}-{}{}.db", stem, n, suffix) };
-                let path = dir.join(name);
-                match std::fs::hard_link(&partial, &path) {
-                    Ok(()) => {
-                        let _ = std::fs::remove_file(&partial);
-                        let _ = std::fs::File::open(&dir).and_then(|d| d.sync_all());
-                        return Ok(path);
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => return Err(format!("couldn't name the copy {}: {}", path.display(), e)),
-                }
-            }
-            Err(format!("couldn't find a free name for the copy in {}", dir.display()))
+            let path = (1..100)
+                .map(|n| if n == 1 { format!("{}{}.db", stem, suffix) } else { format!("{}-{}{}.db", stem, n, suffix) })
+                .map(|name| dir.join(name))
+                .find(|p| std::fs::symlink_metadata(p).is_err())
+                .ok_or_else(|| format!("couldn't find a free name for the copy in {}", dir.display()))?;
+            std::fs::rename(&partial, &path).map_err(|e| format!("couldn't name the copy {}: {}", path.display(), e))?;
+            let _ = std::fs::File::open(&dir).and_then(|d| d.sync_all());
+            Ok(path)
         };
         match checked {
-            Ok(()) => name_it("").map(|path| (path, memories)).map_err(|why| {
-                let _ = std::fs::remove_file(&partial);
-                why
-            }),
+            Ok(()) => {
+                // Marked as checked first: from here it is a backup, and never removed.
+                let checked = dir.join(format!(".{}.db{}{}", stem, CHECKED, std::process::id()));
+                if let Err(e) = std::fs::rename(&partial, &checked) {
+                    let _ = std::fs::remove_file(&partial);
+                    return Err(format!("couldn't keep the checked copy: {}", e));
+                }
+                let partial = &checked;
+                let name_it = |suffix: &str| -> Result<PathBuf, String> {
+                    let path = (1..100)
+                        .map(|n| if n == 1 { format!("{}{}.db", stem, suffix) } else { format!("{}-{}{}.db", stem, n, suffix) })
+                        .map(|name| dir.join(name))
+                        .find(|p| std::fs::symlink_metadata(p).is_err())
+                        .ok_or_else(|| format!("couldn't find a free name for the copy in {}", dir.display()))?;
+                    std::fs::rename(partial, &path).map_err(|e| format!("couldn't name the copy {}: {}", path.display(), e))?;
+                    let _ = std::fs::File::open(&dir).and_then(|d| d.sync_all());
+                    Ok(path)
+                };
+                name_it("").map(|path| (path, memories)).map_err(|why| {
+                    format!("{}; the checked copy is kept at {}", why, partial.display())
+                })
+            }
             Err(why) => Err(match name_it("-not-verified") {
                 Ok(kept) => format!("{}; it is kept at {}", why, kept.display()),
                 Err(_) => why,
             }),
         }
-    }
-
-    /// Leave a link at the root, where the first folder's file used to be, leading to
-    /// where it is now. A Geniuz before 5.3.1 that is still running, or is run again,
-    /// then finds its first folder as it always did: it reads it when no folder is
-    /// named, keeps in it by name, and makes no new one. Every 5.x release counts one
-    /// file reached by two paths as one folder, and SQLite keeps a linked file's `-wal`
-    /// beside the file itself, not beside the link.
-    ///
-    /// Only where the system has such links without special rights: not on Windows.
-    fn link_for_older(&self, db: &Path) {
-        #[cfg(unix)]
-        if let Some(first) = self.first_noted() {
-            if self.home.join(&first).join(DB_FILE).is_file() {
-                // If one is there already, or one can't be made, nothing is lost.
-                let _ = std::os::unix::fs::symlink(Path::new(&first).join(DB_FILE), db);
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = db;
     }
 
     /// Give the root file its new name `to` and put the link for older versions in its
@@ -610,6 +724,20 @@ impl Registry {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Whether the data directory's drive can give a file a second name: tried on a
+    /// file of its own, which is taken away again.
+    #[cfg(unix)]
+    fn can_hard_link(&self) -> std::io::Result<()> {
+        let a = self.home.join(format!(".move-first-probe-{}", std::process::id()));
+        let b = self.home.join(format!(".move-first-probe-{}.2", std::process::id()));
+        let _ = std::fs::remove_file(&b);
+        std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&a)?;
+        let linked = std::fs::hard_link(&a, &b);
+        let _ = std::fs::remove_file(&b);
+        let _ = std::fs::remove_file(&a);
+        linked
     }
 
     /// Replace whatever is at the root name with a link to `<first>/memory.db`, in one
@@ -657,24 +785,6 @@ impl Registry {
         Ok(())
     }
 
-    /// Take away the guards that are at least `age` old. Only an empty directory is
-    /// removed: anything else by one of these names is someone's, and is left alone.
-    pub(super) fn clear_guards(&self, age: std::time::Duration) {
-        for name in GUARDS {
-            let path = self.home.join(name);
-            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-            if !meta.is_dir() {
-                continue;
-            }
-            // A time in the future (a clock put back) counts as new: a guard taken away
-            // too early lets a waiting program write where nobody reads.
-            let old = age.is_zero() || meta.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a >= age);
-            if old {
-                let _ = std::fs::remove_dir(&path);
-            }
-        }
-    }
-
     /// Whether a folder other than the file at `except` is called `name`, in any place
     /// Geniuz reads.
     fn another_named(&self, name: &str, except: &Path) -> bool {
@@ -688,11 +798,19 @@ impl Registry {
             .any(|f| name_key(&f.name) == name_key(name) && canonical(&f.db_path) != except)
     }
 
-    /// Rename an empty root file to a name nothing opens, beside where it was, and put
-    /// the link for older versions back in its place.
+    /// Give an empty root file, left by an older Geniuz after the first folder moved, a
+    /// name nothing opens, beside where it was. Never deleted. Called under the folders'
+    /// lock. Not opened: SQLite, taking even an empty transaction on an empty file, writes
+    /// its first page and keeps a journal. A program that has it open and writes after
+    /// this fails on the guards, where the link stands (see below).
+    ///
+    /// Where the moved first folder is there to lead to, the link for older versions
+    /// (and its guards) takes the old name in the same step that the file leaves it, as
+    /// in the move: there is never a moment with nothing at the root. With no folder to
+    /// lead to, the root is left empty, as it should be.
     fn set_aside(&self, db: &Path) -> FirstMove {
+        let left = |why: String| FirstMove::Refused { why, backup: None };
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-        // Under the folders' lock, so nothing else is naming one in the same second.
         let mut n = 1;
         let aside = loop {
             let name = if n == 1 { format!("{}.empty-{}", DB_FILE, stamp) } else { format!("{}.empty-{}-{}", DB_FILE, stamp, n) };
@@ -702,14 +820,31 @@ impl Registry {
             }
             n += 1;
         };
-        if let Err(e) = std::fs::rename(db, &aside) {
-            return FirstMove::Refused {
-                why: format!("Couldn't rename the empty {} just now: {}", db.display(), e),
-                backup: None,
-            };
+        if !std::fs::symlink_metadata(db).is_ok_and(|m| m.is_file() && m.len() == 0) {
+            return left(format!("{} is no longer empty, so it is left where it is.", db.display()));
         }
-        self.link_for_older(db);
-        FirstMove::SetAside(aside)
+        let first = self.first_noted().filter(|id| self.home.join(id).join(DB_FILE).is_file());
+        #[cfg(unix)]
+        let done = std::fs::hard_link(db, &aside).and_then(|_| match &first {
+            Some(id) => {
+                // Up before the name changes: a program that opened the empty file
+                // fails on them rather than writing into the file set aside.
+                self.put_guards_up();
+                self.link_over_root(db, id).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&aside);
+                })
+            }
+            None => std::fs::remove_file(db),
+        });
+        #[cfg(not(unix))]
+        let done = {
+            let _ = &first;
+            std::fs::rename(db, &aside)
+        };
+        match done {
+            Ok(()) => FirstMove::SetAside(aside),
+            Err(e) => left(format!("Couldn't rename the empty {} just now: {}", db.display(), e)),
+        }
     }
 
     /// Write the note naming the first folder, whole or not at all.
@@ -745,6 +880,20 @@ fn back_in_wal(home: &Path, db: &Path) {
     }
 }
 
+/// Why the move can't go on with these other Geniuz programs running, where there is no
+/// link for older versions; `None` when there are none and that is known.
+fn others_in_the_way(running: &Result<Vec<Running>, String>) -> Option<String> {
+    match running {
+        Ok(list) if list.is_empty() => None,
+        Ok(list) => Some(format!(
+            "Other Geniuz programs are running: {}. Quit them (Claude Desktop runs Geniuz for its tools, \
+             and the Geniuz window and menu app are others), then run this again. Nothing was moved.",
+            list.iter().map(|r| format!("{} (process {})", r.program, r.pid)).collect::<Vec<_>>().join(", ")
+        )),
+        Err(why) => Some(format!("Couldn't tell whether other Geniuz programs are running ({}), so nothing was moved.", why)),
+    }
+}
+
 /// Whether this system gets the link for older versions at the root after a move.
 const LINKS_FOR_OLDER: bool = cfg!(unix);
 
@@ -770,17 +919,34 @@ fn clear_stopped_links(home: &Path) {
 /// What a copy is called in [`BACKUP_DIR`] while it is being made: `.<its name>.partial-<process ID>`.
 const PARTIAL: &str = ".partial-";
 
-/// Remove what a copy that was stopped part way left in [`BACKUP_DIR`]: its hidden
-/// file, and SQLite's journal for it. Called only under the folders' lock. Nothing else
-/// is touched: every backup's own name begins without a dot.
+/// What a copy is called once it has passed its check, for the moment before it gets its
+/// own name: `.<its name>.checked-<process ID>`.
+const CHECKED: &str = ".checked-";
+
+/// Clear up what a copy that was stopped part way left in [`BACKUP_DIR`]. A copy not yet
+/// checked (`.partial-`), and SQLite's journal for one, are removed. A checked copy
+/// (`.checked-`) is never removed: it is given a name of its own, ending `-recovered`.
+/// Called only under the folders' lock. Nothing else is touched: every backup's own
+/// name begins without a dot.
 fn clear_stopped_copies(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let ours = name.starts_with(".first-folder-") && name.contains(PARTIAL);
-        if ours && entry.file_type().is_ok_and(|t| t.is_file()) {
+        if !name.starts_with(".first-folder-") || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        if name.contains(PARTIAL) {
             let _ = std::fs::remove_file(entry.path());
+        } else if name.contains(CHECKED) && !name.ends_with("-journal") {
+            let stem = name.trim_start_matches('.').split(".db").next().unwrap_or("first-folder").to_string();
+            let free = (1..100)
+                .map(|n| if n == 1 { format!("{}-recovered.db", stem) } else { format!("{}-recovered-{}.db", stem, n) })
+                .map(|n| dir.join(n))
+                .find(|p| std::fs::symlink_metadata(p).is_err());
+            if let Some(to) = free {
+                let _ = std::fs::rename(entry.path(), to);
+            }
         }
     }
 }
@@ -844,6 +1010,20 @@ pub(super) fn hold_alone(db: &Path, between: impl FnOnce()) -> Result<Connection
         return Err(in_use());
     }
     Ok(conn)
+}
+
+/// Whether the plain file at the root of `home` is a second name of the noted first
+/// folder's file: a move stopped between the file's new name and the link (see
+/// `swap_in_link`). Until a scan finishes it, nothing in this version opens the root
+/// name: two names would mean two logs for one file. Cheap where there is no note.
+pub(super) fn second_name_at_root(home: &Path) -> bool {
+    let root = home.join(DB_FILE);
+    if !std::fs::symlink_metadata(&root).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(home.join(FIRST_FOLDER_FILE)) else { return false };
+    let id = text.trim().to_uppercase();
+    is_folder_id(&id) && same_file(&root, &home.join(&id).join(DB_FILE))
 }
 
 /// Whether the link at `db` is one [`Registry::link_for_older`] makes: it leads to

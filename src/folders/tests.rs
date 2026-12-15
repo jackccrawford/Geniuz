@@ -3348,7 +3348,7 @@ use super::first::{FirstMove, Running};
 
 /// The move as the command makes it, with no other Geniuz program running.
 fn move_first(reg: &Registry) -> FirstMove {
-    reg.move_first_given(Ok(Vec::new())).outcome
+    reg.move_first_with(&|| Ok(Vec::new())).outcome
 }
 
 /// The folder's ID, from a move that happened; anything else fails the test.
@@ -3697,7 +3697,7 @@ fn a_root_file_an_older_geniuz_makes_again_is_moved_only_by_the_command_and_only
     let first = reg.resolve(None, None, None).unwrap();
     // No link there, as on Windows, nor the move's guards.
     let _ = std::fs::remove_file(&root);
-    reg.clear_guards(std::time::Duration::ZERO);
+    reg.take_guards_down();
     // What a Geniuz before 5.3.1 does on its next start.
     let again = reg.ensure_default().unwrap();
     let again_id = read_identity(&again).unwrap().uuid;
@@ -3741,7 +3741,7 @@ fn a_root_file_made_again_keeps_its_name_when_no_other_folder_has_it() {
     moved(move_first(&reg));
     reg.rename(&first_id, "Original memory").unwrap();
     let _ = std::fs::remove_file(&root);
-    reg.clear_guards(std::time::Duration::ZERO);
+    reg.take_guards_down();
     let again = reg.ensure_default().unwrap();
     add_memory(&again, M2);
     let again_id = read_identity(&again).unwrap().uuid;
@@ -3843,34 +3843,42 @@ fn an_empty_directory_left_by_a_stopped_move_is_used() {
 }
 
 /// With the first folder moved, an empty memory.db at the root is one an older Geniuz's
-/// start left. The command renames it where nothing opens it (never deleted), once it
-/// has stayed empty a while; one made a moment ago is left. A scan leaves it as it is.
+/// start left. Once it has stayed empty a few seconds, a scan renames it where nothing
+/// opens it (never deleted), with no person needed; one made a moment ago is left, and
+/// the command says so. Where the link can stand, it takes the old name in the same step.
 #[test]
-fn an_empty_root_file_left_after_the_move_is_set_aside_by_the_command() {
+fn an_empty_root_file_left_after_the_move_is_set_aside_by_a_scan() {
     let (_tmp, reg, root, _) = root_with_a_memory();
     moved(move_first(&reg));
     let first = reg.resolve(None, None, None).unwrap();
     let _ = std::fs::remove_file(&root);
-    reg.clear_guards(std::time::Duration::ZERO);
+    reg.take_guards_down();
     std::fs::write(&root, b"").unwrap();
+    reg.scan();
+    assert!(std::fs::symlink_metadata(&root).unwrap().is_file(), "a new one is left alone");
+    assert_eq!(reg.at_root(), Some(super::first::AtRoot::Empty(root.clone())));
     let (why, _) = refused(move_first(&reg));
     assert!(why.contains("a moment ago"), "{why}");
-    assert!(std::fs::symlink_metadata(&root).unwrap().is_file(), "a new one is left alone");
     age(&root, std::time::Duration::from_secs(60));
-    reg.scan();
-    assert!(std::fs::symlink_metadata(&root).unwrap().is_file(), "a scan leaves it");
-    let FirstMove::SetAside(aside) = move_first(&reg) else { panic!("not set aside") };
-    assert!(aside.file_name().unwrap().to_string_lossy().starts_with("memory.db.empty-"), "{}", aside.display());
-    assert_eq!(aside.parent(), Some(reg.home.as_path()));
-    assert_eq!(std::fs::metadata(&aside).unwrap().len(), 0, "kept, as it was");
+    let scan = reg.scan();
+    let aside: Vec<_> = std::fs::read_dir(&reg.home).unwrap().flatten().map(|e| e.path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("memory.db.empty-")).collect();
+    let [aside] = aside.as_slice() else { panic!("{aside:?}") };
+    assert_eq!(std::fs::metadata(aside).unwrap().len(), 0, "kept, as it was");
     #[cfg(unix)]
-    assert_eq!(canonical(&root), canonical(&first), "the link is back");
+    {
+        assert_eq!(canonical(&root), canonical(&first), "the link is back");
+        for g in guard_paths(&reg) {
+            assert_guard_or_nothing(&g);
+        }
+    }
     #[cfg(not(unix))]
     assert!(!root.exists());
-    let scan = reg.scan();
     assert!(scan.first_folder_problem.is_none() && scan.unreadable.is_empty(), "{:?} {:?}", scan.first_folder_problem, scan.unreadable);
     assert_eq!(scan.folders.len(), 1);
     assert_eq!(reg.resolve(None, None, None).unwrap(), first);
+    assert_eq!(reg.at_root(), None);
+    assert!(matches!(move_first(&reg), FirstMove::Already { .. }));
 }
 
 /// GENIUZ_DB naming the first folder's old place, once it has moved and where no link
@@ -3922,7 +3930,7 @@ fn a_program_that_opened_the_root_path_before_the_move_fails_and_writes_nothing(
     let (_tmp, reg, root, uuid) = root_with_a_memory();
     let writer = Connection::open_with_flags(&root, rw).unwrap();
     moved(move_first(&reg));
-    reg.clear_guards(std::time::Duration::ZERO);
+    reg.take_guards_down();
     writer.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;").unwrap();
     writer.execute("INSERT INTO memories (memory_uuid, payload) VALUES (?1, '{}')", [M2]).unwrap();
     let stray = std::fs::metadata(reg.home.join(format!("{DB_FILE}-wal"))).unwrap();
@@ -4129,38 +4137,56 @@ fn a_move_stopped_after_the_rename_gets_its_link_and_keeps_its_guards() {
     assert!(matches!(move_first(&reg), FirstMove::Already { .. }));
 }
 
-/// The guards go once they are an hour old, on any scan, and not before. Only an empty
-/// directory is taken away; one holding something, a file and a link by those names are
-/// someone's. A guard dated in the future (a clock put back) stays.
+/// The guards live exactly as long as the link: no clock. Aged far past any hour, they
+/// stand while the link does, and a missing one is put back. When the link goes (the
+/// first folder archived), they go with it, in the same scan; when it comes back, so do
+/// they. Only an empty directory is ever taken away: something else by one of those
+/// names is someone's.
 #[cfg(unix)]
 #[test]
-fn guards_stay_an_hour_and_then_go() {
-    let (_tmp, reg, root, _uuid) = root_with_a_memory();
+fn guards_live_exactly_as_long_as_the_link() {
+    let (_tmp, reg, root, uuid) = root_with_a_memory();
     moved(move_first(&reg));
     let [wal, shm, journal] = <[PathBuf; 3]>::try_from(guard_paths(&reg)).unwrap();
+    for g in [&wal, &shm, &journal] {
+        age(g, std::time::Duration::from_secs(30 * 24 * 3600));
+    }
     reg.scan();
     for g in [&wal, &shm, &journal] {
         assert_guard_or_nothing(g);
     }
-    age(&wal, super::first::GUARD_FOR + std::time::Duration::from_secs(1));
-    age(&shm, super::first::GUARD_FOR - std::time::Duration::from_secs(60));
-    std::fs::File::open(&journal).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(7200)).unwrap();
+    std::fs::remove_dir(&shm).unwrap();
     reg.scan();
-    assert!(std::fs::symlink_metadata(&wal).is_err(), "an hour old: gone");
-    assert!(shm.is_dir() && journal.is_dir(), "younger, or in the future: they stay");
-    assert!(std::fs::symlink_metadata(&root).unwrap().file_type().is_symlink(), "the link stays");
+    assert_guard_or_nothing(&shm);
+    assert!(std::fs::symlink_metadata(&root).unwrap().file_type().is_symlink(), "the link stands");
+
+    reg.archive(&uuid).unwrap();
+    reg.scan();
+    assert!(std::fs::symlink_metadata(&root).is_err(), "the link is gone");
+    for g in [&wal, &shm, &journal] {
+        assert!(std::fs::symlink_metadata(g).is_err(), "{} stays without its link", g.display());
+    }
+    reg.restore(&uuid).unwrap();
+    reg.scan();
+    assert!(std::fs::symlink_metadata(&root).unwrap().file_type().is_symlink(), "the link is back");
+    for g in [&wal, &shm, &journal] {
+        assert_guard_or_nothing(g);
+    }
+
+    // One holding something, and a file by one of the names, are left as they are.
     std::fs::write(shm.join("notes.txt"), "someone's").unwrap();
-    age(&shm, super::first::GUARD_FOR * 2);
+    std::fs::remove_dir(&wal).unwrap();
     std::fs::write(&wal, "someone's").unwrap();
-    age(&wal, super::first::GUARD_FOR * 2);
-    reg.clear_guards(super::first::GUARD_FOR);
+    reg.archive(&uuid).unwrap();
+    reg.scan();
     assert!(shm.join("notes.txt").is_file());
     assert_eq!(std::fs::read_to_string(&wal).unwrap(), "someone's");
 }
 
-/// While the guards stand and the link is gone (the first folder archived, say), an
-/// older Geniuz's start can't make a new root file: it is refused, loudly. The empty file
-/// its attempt leaves is set aside by the command.
+/// While the guards stand and the link is gone (removed by hand, say), an older
+/// Geniuz's start can't make a new root file: it is refused, loudly. The empty file its
+/// attempt leaves is set aside by the next scan once a few seconds old, and the link
+/// takes its place in the same step.
 #[cfg(unix)]
 #[test]
 fn an_older_geniuz_cant_make_a_new_root_file_while_the_guards_stand() {
@@ -4172,9 +4198,10 @@ fn an_older_geniuz_cant_make_a_new_root_file_while_the_guards_stand() {
     assert!(err.contains("disk I/O error") || err.contains("unable to open"), "{err}");
     assert_eq!(std::fs::metadata(&root).unwrap().len(), 0);
     age(&root, std::time::Duration::from_secs(60));
-    let FirstMove::SetAside(aside) = move_first(&reg) else { panic!("not set aside") };
-    assert_eq!(std::fs::metadata(&aside).unwrap().len(), 0);
+    reg.scan();
     assert_eq!(canonical(&root), canonical(&first), "the link is back");
+    let aside = std::fs::read_dir(&reg.home).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("memory.db.empty-")).unwrap();
+    assert_eq!(aside.metadata().unwrap().len(), 0);
 }
 
 /// A move killed while writing the note leaves `.first-folder.<its process ID>`. The next
@@ -4232,7 +4259,7 @@ fn geniuz_programs_are_found_by_name() {
 fn other_geniuz_programs_stop_the_move_only_where_there_is_no_link() {
     let others = || Ok(vec![Running { pid: 4410, program: "geniuz mcp serve".into() }]);
     let (_tmp, reg, root, uuid) = root_with_a_memory();
-    let report = reg.move_first_given(others());
+    let report = reg.move_first_with(&others);
     assert_eq!(report.running, others());
     if cfg!(unix) {
         assert_eq!(moved(report.outcome).0, uuid);
@@ -4242,7 +4269,7 @@ fn other_geniuz_programs_stop_the_move_only_where_there_is_no_link() {
         assert_eq!(backup, None);
         assert!(std::fs::symlink_metadata(&root).unwrap().is_file());
         assert!(!reg.home.join(super::first::BACKUP_DIR).exists());
-        let (why, _) = refused(reg.move_first_given(Err("tasklist couldn't be run".into())).outcome);
+        let (why, _) = refused(reg.move_first_with(&|| Err("tasklist couldn't be run".into())).outcome);
         assert!(why.contains("Couldn't tell"), "{why}");
         assert_eq!(moved(move_first(&reg)).0, uuid);
     }
@@ -4376,5 +4403,210 @@ fn the_root_name_is_never_empty_during_the_move() {
         assert!(std::fs::symlink_metadata(&root).unwrap().file_type().is_symlink());
         let leftovers: Vec<_> = std::fs::read_dir(&reg.home).unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().starts_with(".memory.db")).collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// After a reader's attack on 729eb12: each way it found, turned round.
+// ---------------------------------------------------------------------------------------
+
+/// The reader's first finding: move, archive the first folder (within the hour, then),
+/// a scan, then a start of an older Geniuz. It ended with a 0-byte root file that neither
+/// version could read and `move-first` refused for ever. Now the link and its guards go
+/// together, the older Geniuz makes a whole first folder at the root, and `move-first`
+/// moves that one, rewrites the note to it, and leaves a link that leads to it.
+#[cfg(unix)]
+#[test]
+fn moving_then_archiving_the_first_folder_never_leaves_a_dead_end() {
+    let (_tmp, reg, root, uuid) = root_with_a_memory();
+    moved(move_first(&reg));
+    reg.archive(&uuid).unwrap();
+    reg.scan();
+    assert!(std::fs::symlink_metadata(&root).is_err());
+    for g in guard_paths(&reg) {
+        assert!(std::fs::symlink_metadata(&g).is_err(), "{}", g.display());
+    }
+    // What every start of a Geniuz before 5.3.1 does.
+    let again = reg.ensure_default().unwrap();
+    assert!(std::fs::metadata(&again).unwrap().len() > 0, "a whole file, not an empty one");
+    add_memory(&again, M2);
+    let again_id = read_identity(&again).unwrap().uuid;
+    assert_eq!(reg.at_root(), Some(super::first::AtRoot::FirstFolder(root.clone())));
+    let FirstMove::Moved { uuid: got, linked, to, .. } = move_first(&reg) else { panic!("not moved") };
+    assert_eq!(got, again_id);
+    assert!(linked);
+    assert_eq!(canonical(&root), canonical(&to), "the link leads to the folder it moved");
+    assert_eq!(reg.first_noted().unwrap(), again_id, "the note names the one read when none is named");
+    assert_eq!(reg.resolve(None, None, None).unwrap(), to);
+    assert!(matches!(move_first(&reg), FirstMove::Already { .. }));
+}
+
+/// The same, where the older Geniuz's start was stopped and left an empty root file
+/// anyway: a scan sets it aside, with no person needed, and nothing refuses for ever.
+#[test]
+fn an_empty_root_file_after_an_archived_first_folder_is_set_aside_by_a_scan() {
+    let (_tmp, reg, root, uuid) = root_with_a_memory();
+    moved(move_first(&reg));
+    reg.archive(&uuid).unwrap();
+    reg.scan();
+    std::fs::write(&root, b"").unwrap();
+    age(&root, std::time::Duration::from_secs(60));
+    reg.scan();
+    assert!(std::fs::symlink_metadata(&root).is_err(), "set aside; no link, as the folder is archived");
+    assert!(std::fs::read_dir(&reg.home).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("memory.db.empty-")));
+    assert_eq!(move_first(&reg), FirstMove::Nothing);
+    for g in guard_paths(&reg) {
+        assert!(std::fs::symlink_metadata(&g).is_err(), "{}", g.display());
+    }
+}
+
+/// The reader's second finding: a connection that opened the root path before the move
+/// and is used long after. With guards on a clock its writes landed in a root `-wal`
+/// nothing reads. Now the guards stand while the link does, however old: every write
+/// fails, and nothing is written anywhere.
+#[cfg(unix)]
+#[test]
+fn a_connection_opened_before_the_move_still_fails_long_after() {
+    let (_tmp, reg, root, uuid) = root_with_a_memory();
+    let stale = Connection::open_with_flags(&root, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX).unwrap();
+    moved(move_first(&reg));
+    for g in guard_paths(&reg) {
+        age(&g, std::time::Duration::from_secs(7 * 24 * 3600));
+    }
+    for _ in 0..3 {
+        reg.scan();
+    }
+    assert!(stale.execute("INSERT INTO memories (memory_uuid, payload) VALUES (?1, '{}')", [M2]).is_err());
+    let _ = stale.execute_batch("PRAGMA journal_mode=WAL;");
+    assert!(stale.execute("INSERT INTO memories (memory_uuid, payload) VALUES (?1, '{}')", [M2]).is_err());
+    for g in guard_paths(&reg) {
+        assert_guard_or_nothing(&g);
+    }
+    drop(stale);
+    assert_eq!(memory_ids(&reg.home.join(&uuid).join(DB_FILE)), [M1.to_lowercase()]);
+}
+
+/// The reader's third finding: after the first folder is archived, a second
+/// `move-first` said a link led older versions to the folder when it led nowhere. Now
+/// "linked" is said only of a link that leads to a folder, and with nothing at the root
+/// there is nothing to move and no link is claimed.
+#[cfg(unix)]
+#[test]
+fn move_first_claims_a_link_only_where_one_leads_to_a_folder() {
+    let (_tmp, reg, root, uuid) = root_with_a_memory();
+    moved(move_first(&reg));
+    reg.archive(&uuid).unwrap();
+    assert_eq!(move_first(&reg), FirstMove::Nothing, "the scan it starts with took the dangling link away");
+    assert!(std::fs::symlink_metadata(&root).is_err());
+}
+
+/// The reader's fourth finding: setting an empty root file aside left the root name
+/// missing for a moment where the link should be. Watched from another thread, it never
+/// is now.
+#[cfg(unix)]
+#[test]
+fn setting_an_empty_root_file_aside_never_leaves_the_root_name_missing() {
+    for _ in 0..20 {
+        let (_tmp, reg, root, _) = root_with_a_memory();
+        moved(move_first(&reg));
+        std::fs::remove_file(&root).unwrap();
+        let _ = reg.ensure_default();
+        assert_eq!(std::fs::metadata(&root).unwrap().len(), 0);
+        age(&root, std::time::Duration::from_secs(60));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let missing = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let watcher = {
+            let (stop, missing, root) = (stop.clone(), missing.clone(), root.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if std::fs::symlink_metadata(&root).is_err() {
+                        missing.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            })
+        };
+        reg.scan();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        watcher.join().unwrap();
+        assert_eq!(missing.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(std::fs::symlink_metadata(&root).unwrap().file_type().is_symlink());
+    }
+}
+
+/// The reader's fifth finding: one file under two names, the folders' lock held by
+/// another program, and guards taken down on a clock, opened the way to two logs over
+/// one file. Now, while two names exist, the guards stay, nothing in this version opens
+/// the root name, and the scan that gets the lock finishes it.
+#[cfg(unix)]
+#[test]
+fn two_names_with_the_lock_busy_keep_their_guards_and_the_root_name_is_not_opened() {
+    let (_tmp, reg, root, uuid) = root_with_a_memory();
+    out_of_wal(&root);
+    std::fs::write(reg.home.join(super::first::FIRST_FOLDER_FILE), format!("{uuid}\n")).unwrap();
+    for g in guard_paths(&reg) {
+        std::fs::create_dir(&g).unwrap();
+        age(&g, std::time::Duration::from_secs(7 * 24 * 3600));
+    }
+    std::fs::create_dir(reg.home.join(&uuid)).unwrap();
+    let to = reg.home.join(&uuid).join(DB_FILE);
+    std::fs::hard_link(&root, &to).unwrap();
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(reg.home.join(LOCK_FILE)).unwrap();
+    lock.lock().unwrap();
+    let scan = reg.scan();
+    for g in guard_paths(&reg) {
+        assert_guard_or_nothing(&g);
+    }
+    assert!(scan.blocked.is_empty(), "the root name isn't read as a second copy: {:?}", scan.blocked);
+    assert_eq!(scan.folders.len(), 1);
+    assert_eq!(scan.folders[0].db_path, to);
+    assert!(!reg.home.join(format!("{DB_FILE}-wal")).is_file() && !reg.home.join(format!("{DB_FILE}-shm")).is_file());
+    assert_eq!(reg.resolve(None, None, None).unwrap(), to);
+    assert_eq!(reg.at_root(), None);
+    drop(lock);
+    reg.scan();
+    assert_eq!(std::fs::read_link(&root).unwrap(), Path::new(&uuid).join(DB_FILE));
+}
+
+/// A checked backup is never removed: one a stopped run left under its checked name is
+/// given a name of its own; one still being copied is taken away.
+#[test]
+fn a_checked_copy_a_stopped_run_left_is_kept_and_named() {
+    let (_tmp, reg, _root, uuid) = root_with_a_memory();
+    let dir = reg.home.join(super::first::BACKUP_DIR);
+    std::fs::create_dir(&dir).unwrap();
+    let short = &uuid[..8];
+    std::fs::write(dir.join(format!(".first-folder-{short}-20261214-220000.db.checked-77")), "a whole copy").unwrap();
+    std::fs::write(dir.join(format!(".first-folder-{short}-20261214-220001.db.partial-78")), "half").unwrap();
+    let (_, backup) = moved(move_first(&reg));
+    let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    let mut want = vec![format!("first-folder-{short}-20261214-220000-recovered.db"), backup.file_name().unwrap().to_string_lossy().into_owned()];
+    want.sort();
+    assert_eq!(left, want);
+    assert_eq!(std::fs::read_to_string(dir.join(&want.iter().find(|n| n.contains("recovered")).unwrap())).unwrap(), "a whole copy");
+}
+
+/// Where there is no link for older versions, the other Geniuz programs are listed
+/// again just before the rename: one started during the backup stops the move, and the
+/// backup made is kept and named. Elsewhere they are listed once.
+#[test]
+fn the_other_programs_are_listed_again_just_before_the_rename_where_there_is_no_link() {
+    let (_tmp, reg, root, _uuid) = root_with_a_memory();
+    let calls = std::cell::Cell::new(0);
+    let list = || {
+        calls.set(calls.get() + 1);
+        if calls.get() == 1 { Ok(Vec::new()) } else { Ok(vec![Running { pid: 77, program: "geniuz mcp serve".into() }]) }
+    };
+    let outcome = reg.move_first_with(&list).outcome;
+    if cfg!(unix) {
+        assert_eq!(calls.get(), 1);
+        moved(outcome);
+    } else {
+        assert_eq!(calls.get(), 2);
+        let (why, backup) = refused(outcome);
+        assert!(why.contains("process 77"), "{why}");
+        assert!(backup.unwrap().is_file(), "the backup made is kept");
+        assert!(std::fs::symlink_metadata(&root).unwrap().is_file());
+        assert_eq!(journal_mode(&root), "wal");
     }
 }

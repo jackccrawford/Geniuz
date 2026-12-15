@@ -303,6 +303,10 @@ impl Registry {
     /// first folder where there is none.
     fn root_problem(&self) -> Result<(), String> {
         let db = self.default_db();
+        // A second name of the moved first folder's file is not opened (see first.rs).
+        if first::second_name_at_root(&self.home) {
+            return Ok(());
+        }
         // Anything there at all, a link whose file is gone (a drive not plugged in) too,
         // or a place that can't be looked in, is the first folder: said when it can't be
         // used, as before 5.3.1, never taken for there being none, which would hide its
@@ -1072,7 +1076,8 @@ fn candidates(root: &Path) -> Vec<PathBuf> {
     // counted once, as the first found.
     let at_root = root.join(DB_FILE);
     let root_last = first::is_link_for_older(&at_root);
-    if at_root.is_file() && !root_last {
+    // A second name of the first folder's file, left by a stopped move, is not opened.
+    if at_root.is_file() && !root_last && !first::second_name_at_root(root) {
         out.push(at_root.clone());
     }
     let Ok(entries) = std::fs::read_dir(root) else {
