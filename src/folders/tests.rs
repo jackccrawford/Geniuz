@@ -3384,8 +3384,22 @@ fn guard_paths(reg: &Registry) -> Vec<PathBuf> {
     super::first::GUARDS.iter().map(|g| reg.home.join(g)).collect()
 }
 
+/// Make a file or directory look `by` older. On Windows through a handle opened to
+/// change attributes: a read-only handle is refused ("Access is denied"), and a
+/// directory opens only with backup semantics. Mac and Linux take a read-only handle,
+/// which is also the only way they open a directory.
 fn age(path: &Path, by: std::time::Duration) {
-    std::fs::File::open(path).unwrap().set_modified(std::time::SystemTime::now() - by).unwrap();
+    let then = std::time::SystemTime::now() - by;
+    #[cfg(unix)]
+    let handle = std::fs::File::open(path);
+    #[cfg(windows)]
+    let handle = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        std::fs::OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)
+    };
+    handle.unwrap().set_modified(then).unwrap();
 }
 
 /// Out of WAL mode, as the move leaves a file before it makes its guards: SQLite removes
