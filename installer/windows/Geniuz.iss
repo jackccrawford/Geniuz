@@ -80,6 +80,15 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 FinishedLabel=Setup has finished installing [name] on your computer.%n%nIf Claude Desktop is open, restart it so it can use Geniuz: right-click the Claude icon near the clock, choose Quit, then open Claude again.
 FinishedLabelNoIcons=Setup has finished installing [name] on your computer.%n%nIf Claude Desktop is open, restart it so it can use Geniuz: right-click the Claude icon near the clock, choose Quit, then open Claude again.
 
+[Tasks]
+; Asked only where the chosen memory folder has a first folder to move. Ticked: it is
+; what nearly everyone wants, and what a silent install does. Cleared, it stays cleared
+; at the next upgrade. Silent, it is cleared with /MERGETASKS="!movefirst".
+Name: "movefirst"; \
+  Description: "Give My memory a directory of its own"; \
+  GroupDescription: "Your first folder, My memory, is still where older versions of Geniuz kept it. If another computer uses this memory folder too, clear this box until Geniuz there is 5.3.1 or later."; \
+  Check: FirstFolderAtRoot
+
 [Files]
 Source: "geniuz.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "geniuz-embed.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -243,6 +252,13 @@ end;
 function SetEnvironmentVariable(lpName, lpValue: String): BOOL;
   external 'SetEnvironmentVariableW@kernel32.dll stdcall';
 
+// Whether the chosen memory folder has a memory.db at its root: a first folder not moved
+// yet. (The command looks closer, and says so where there is nothing to do.)
+function FirstFolderAtRoot: Boolean;
+begin
+  Result := FileExists(AddBackslash(GetDataDir('')) + 'memory.db');
+end;
+
 // What the person is told about the first folder, from what `folder move-first --json`
 // answered; '' where there was nothing to move. Read from its data, not its sentences
 // (a test beside the command holds the form looked for here). A quote inside a name or a
@@ -276,7 +292,7 @@ end;
 // GENIUZ_HOME is set for this installer, and so for what it starts from here on, the
 // window at the end included: the value written to the registry reaches only programs
 // started from a session that has read it since.
-function MoveFirstFolder(const Exe, Home: String): String;
+function MoveFirstFolder(const Exe, Home: String; const Asked: Boolean): String;
 var
   Output: TExecOutput;
   ResultCode, I: Integer;
@@ -288,7 +304,14 @@ begin
   begin
     // Without it the command would look in the default folder, which may not be the one.
     Log('First folder: GENIUZ_HOME could not be set, so the move was not tried.');
-    Result := FirstFolderSaid(Answer, FileExists(Root));
+    if Asked then Result := FirstFolderSaid(Answer, FileExists(Root)) else Result := '';
+    exit;
+  end;
+  if not Asked then
+  begin
+    // Nothing to move, or the box was cleared. `geniuz folder list` still says so.
+    Log('First folder: the move was not asked for.');
+    Result := '';
     exit;
   end;
   try
@@ -350,7 +373,7 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep <> ssPostInstall then exit;
   WizardForm.StatusLabel.Caption := 'Giving your first folder a directory of its own...';
-  FirstFolderNote := MoveFirstFolder(ExpandConstant('{app}\{#MyAppExeName}'), GetDataDir(''));
+  FirstFolderNote := MoveFirstFolder(ExpandConstant('{app}\{#MyAppExeName}'), GetDataDir(''), WizardIsTaskSelected('movefirst'));
   CollapsePathEntries;
 end;
 

@@ -33,7 +33,8 @@ file and the script disagree, the script is right; fix this file.
   Desktop MCP config with the path embedded (sandboxed Claude does not inherit
   the user's environment).
 - **The first folder.** Then, before anything starts the dashboard, the
-  installer runs `geniuz folder move-first --json` on the chosen memory folder:
+  installer runs `geniuz folder move-first --json` on the chosen memory folder,
+  if the box for it is ticked:
   a Geniuz before 5.3.1 kept its first folder, My memory, as `memory.db` at the
   root, and this gives it a directory of its own after a backup. On Windows
   that needs every other Geniuz program stopped, which the installer has just
@@ -42,7 +43,11 @@ file and the script disagree, the script is right; fix this file.
   the install: the page says so, with the command to run later. Everything the
   command answered, the reason for a refusal included, is in the install log:
   `Setup Log <date> #<n>.txt` in `%TEMP%`, or the file named with `/LOG=<file>`.
-  A silent install says it only there.
+  A silent install says it only there. The box is shown only where there is a
+  first folder to move, starts ticked, and stays as the person left it at the
+  next upgrade. Clear it where another computer uses the same memory folder with
+  an older Geniuz, which would make a new, empty first folder. In a silent
+  install: `/MERGETASKS="!movefirst"`.
 - **Launch.** Then the dashboard is launched; that step is skipped in a silent
   install. It is given the chosen folder as its `GENIUZ_HOME`, as the move is.
   Before 5.3.1 it was not, and after a first install into a folder other than
