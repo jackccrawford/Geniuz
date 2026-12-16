@@ -882,6 +882,76 @@ fn a_pipe_where_a_stopped_moves_marker_would_be_does_not_stop_a_listing() {
     assert!(planted.is_dir(), "what was planted is left where it is");
 }
 
+/// Run both kinds of listing on another thread and give what they found, or nothing if
+/// they had not come back in ten seconds. `pipes` are opened afterwards whatever
+/// happened, so that anything left waiting on one is let go and the test ends.
+#[cfg(unix)]
+fn listed_within_ten_seconds(home: &Path, pipes: &[&Path]) -> Option<(Vec<String>, Vec<String>, Vec<(PathBuf, String)>)> {
+    let (done, waiting) = std::sync::mpsc::channel();
+    let home = home.to_path_buf();
+    std::thread::spawn(move || {
+        let reg = Registry::new(home);
+        let remembering = reg.scan_remembering(&mut Remembered::default());
+        let plain = reg.scan();
+        let names = |s: &Scan| s.folders.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        let _ = done.send((names(&remembering), names(&plain), plain.unreadable.clone()));
+    });
+    let got = waiting.recv_timeout(std::time::Duration::from_secs(10)).ok();
+    for pipe in pipes {
+        let _ = std::fs::OpenOptions::new().read(true).write(true).open(pipe);
+    }
+    got
+}
+
+#[cfg(unix)]
+fn make_pipe(at: &Path) {
+    let path = std::ffi::CString::new(at.to_string_lossy().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o666) }, 0);
+}
+
+/// SQLite opens a folder's file to read it, and the journal beside it when one is
+/// there, and waits. A pipe planted under the journal's name, in a directory others may
+/// write in, would hold a listing for good. The folder is named as one that can't be
+/// opened, with the reason, and the listing comes back with the others.
+#[cfg(unix)]
+#[test]
+fn a_pipe_where_a_folders_journal_would_be_does_not_stop_a_listing() {
+    let (_tmp, reg) = setup();
+    let work = reg.create("Work", "", None).unwrap();
+    add_memory(&work.db_path, M1);
+    let pipe = PathBuf::from(format!("{}-journal", work.db_path.display()));
+    make_pipe(&pipe);
+    let (remembering, plain, unreadable) = listed_within_ten_seconds(&reg.home, &[&pipe]).expect("the listing came back");
+    assert_eq!(remembering, ["My memory"]);
+    assert_eq!(plain, ["My memory"]);
+    let [(file, why)] = unreadable.as_slice() else { panic!("{:?}", unreadable) };
+    assert_eq!(file, &work.db_path);
+    assert!(why.contains("memory.db-journal beside it is not a file"), "{why}");
+    // Taken away, the folder is listed again, with what it held.
+    std::fs::rename(&pipe, work.db_path.with_file_name("was-a-pipe")).unwrap();
+    assert_eq!(listed(&reg, &mut Remembered::default()), [("My memory".to_string(), 0), ("Work".to_string(), 1)]);
+}
+
+/// A stopped move that says it is final has its copy checked through SQLite. A pipe
+/// planted where the copy would be is not opened: the stopped move waits, and the
+/// listing comes back.
+#[cfg(unix)]
+#[test]
+fn a_pipe_where_a_stopped_moves_copy_would_be_does_not_stop_a_listing() {
+    let (_tmp, reg) = setup();
+    let work = reg.create("Work", "", None).unwrap();
+    add_memory(&work.db_path, M1);
+    let planted = reg.home.join(format!("{}00000000-0000-0000-0000-000000000000", MOVING_PREFIX));
+    std::fs::create_dir_all(&planted).unwrap();
+    std::fs::write(planted.join(MOVE_COMMITTED), "").unwrap();
+    let pipe = planted.join(DB_FILE);
+    make_pipe(&pipe);
+    let (remembering, plain, _) = listed_within_ten_seconds(&reg.home, &[&pipe]).expect("the listing came back");
+    assert_eq!(remembering, ["My memory", "Work"]);
+    assert_eq!(plain, ["My memory", "Work"]);
+    assert!(planted.is_dir(), "what was planted is left where it is");
+}
+
 /// A move's hidden directory on the other drive is made new, in one step. One that is
 /// there already, or a link under its name, stops the move before anything is written.
 #[cfg(unix)]
