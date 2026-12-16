@@ -43,6 +43,8 @@ file and the script disagree, the script is right; fix this file.
   the install: the page says so, with the command to run later. Everything the
   command answered, the reason for a refusal included, is in the install log:
   `Setup Log <date> #<n>.txt` in `%TEMP%`, or the file named with `/LOG=<file>`.
+  The log holds paths, with the Windows user name in them, and the folder's name;
+  no memories.
   A silent install says it only there. The box is shown only where there is a
   first folder to move, starts ticked, and stays as the person left it at the
   next upgrade. Clear it where another computer uses the same memory folder with

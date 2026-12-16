@@ -85,8 +85,8 @@ FinishedLabelNoIcons=Setup has finished installing [name] on your computer.%n%nI
 ; what nearly everyone wants, and what a silent install does. Cleared, it stays cleared
 ; at the next upgrade. Silent, it is cleared with /MERGETASKS="!movefirst".
 Name: "movefirst"; \
-  Description: "Give My memory a directory of its own"; \
-  GroupDescription: "Your first folder, My memory, is still where older versions of Geniuz kept it. If another computer uses this memory folder too, clear this box until Geniuz there is 5.3.1 or later."; \
+  Description: "Give this folder a directory of its own"; \
+  GroupDescription: "A folder made by an older Geniuz, usually My memory, is still where older versions kept it. Setup can give it a directory of its own, like your other folders. A backup is made first, and every memory stays the same. If another computer uses this memory folder too, clear this box until Geniuz there is 5.3.1 or later."; \
   Check: FirstFolderAtRoot
 
 [Files]
@@ -372,7 +372,8 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep <> ssPostInstall then exit;
-  WizardForm.StatusLabel.Caption := 'Giving your first folder a directory of its own...';
+  if WizardIsTaskSelected('movefirst') then
+    WizardForm.StatusLabel.Caption := 'Backing up the folder and giving it a directory of its own. A large one can take a while...';
   FirstFolderNote := MoveFirstFolder(ExpandConstant('{app}\{#MyAppExeName}'), GetDataDir(''), WizardIsTaskSelected('movefirst'));
   CollapsePathEntries;
 end;
