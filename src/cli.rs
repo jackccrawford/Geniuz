@@ -522,7 +522,7 @@ pub enum FolderCommand {
     /// Give My memory, the first folder a Geniuz before 5.3.1 made, a directory of its own like every other folder, after a verified backup; safe to run again
     #[command(
         name = "move-first",
-        after_help = "A Geniuz before 5.3.1 kept its first folder, My memory, as memory.db at the root of the data\ndirectory. This moves it into a directory named by its ID, like every other folder. Its ID, its\nmemories and every address into it stay the same, and reads that name no folder still go to it.\n\nFirst it copies the file with SQLite's own backup into the backups directory of the data\ndirectory, and checks the copy. Nothing moves if the copy fails, or while another program has the\nfile open. The backup is never removed.\n\nRun again, or where there is nothing to move, it says so and changes nothing.\n\n  geniuz folder move-first\n  geniuz folder move-first --json"
+        after_help = "A Geniuz before 5.3.1 kept its first folder, My memory, as memory.db at the root of the data\ndirectory. This moves it into a directory named by its ID, like every other folder. Its ID, its\nmemories and every address into it stay the same, and reads that name no folder still go to it.\n\nFirst it holds the file, so no other program can read or write it, copies it with SQLite's own\nbackup into the backups directory of the data directory, and checks the copy. Nothing moves if the\ncopy fails, or while another program is using the file. The backup is never removed.\n\nRun again, or where there is nothing to move, it says so and changes nothing.\n\n  geniuz folder move-first\n  geniuz folder move-first --json"
     )]
     MoveFirst {
         /// Output as JSON

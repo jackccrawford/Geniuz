@@ -8,7 +8,7 @@
 //! is being renamed goes on under the old name and writes a `-wal` there, which nothing
 //! else reads: measured on 12 Dec 2026, when a move a scan made by itself lost keeps
 //! that had said "Kept". Run by hand, the move is made only after a verified backup,
-//! only while no other program has the file open, and with the root guarded (see
+//! only while no other program is using the file, and with the root guarded (see
 //! [`hold_alone`] and `guard_root`).
 //!
 //! On Mac and Linux, after the move, the root holds a link for older versions and three

@@ -333,6 +333,29 @@ fn a_copy_of_the_first_folder_is_not_told_as_a_clash_of_names() {
     assert!(said.contains("! Blocked: My memory") && !said.contains("More than one folder is called"), "{said}");
 }
 
+/// Two other folders share the name "My memory", and the one that moves has another: the
+/// answer is about the one that moved, and the list tells the clash of the others.
+#[test]
+fn a_clash_between_other_folders_is_not_told_of_the_one_that_moved() {
+    let (_t, home) = fresh();
+    as_530_left_it(&home);
+    let out = geniuz(&home, &["folder", "create", "Second"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let call = |db: &Path, name: &str| {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute("UPDATE _meta SET value = ?1 WHERE key = 'folder_name'", [name]).unwrap();
+    };
+    for dir in std::fs::read_dir(&home).unwrap().flatten().map(|e| e.path()).filter(|p| p.join("memory.db").is_file()) {
+        call(&dir.join("memory.db"), "My memory");
+    }
+    call(&home.join("memory.db"), "Journal");
+    let out = alone(&home, &["folder", "move-first", "--json"]);
+    let done: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((&done["outcome"], &done["name"], &done["shares_its_name"]), (&"moved".into(), &"Journal".into(), &false.into()), "{done}");
+    let (said, _) = text(&geniuz(&home, &["folder", "list"]));
+    assert!(said.contains("More than one folder is called My memory"), "{said}");
+}
+
 /// The first folder still at the root is named as it is called now, not as it was made.
 #[test]
 fn a_renamed_first_folder_at_the_root_is_named_as_it_is() {

@@ -1033,7 +1033,7 @@ fn move_first_text(report: &MoveFirstReport) -> String {
             let says_id = name.ends_with(&format!("(from an older Geniuz, {})", short(uuid)));
             let called = if says_id { name.clone() } else { format!("{} ({})", name, short(uuid)) };
             lines.push(format!("Moved {} from {} to {}.", called, from.display(), to.display()));
-            lines.push(format!("Its ID and its {} are the same, and every address into it still opens.", memories(*n)));
+            lines.push(format!("Its ID and its {} are the same, and so is every address into it.", memories(*n)));
             lines.push(format!("A backup, checked by SQLite and holding the same {}, is at {}. It is never removed.", memories(*n), backup.display()));
             if *linked {
                 lines.push(format!("A link at {} leads older versions of Geniuz to your first folder.", from.display()));
