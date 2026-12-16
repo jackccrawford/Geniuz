@@ -952,7 +952,7 @@ fn at_root_line(reg: &Registry) -> Option<String> {
             geniuz::folders::MOVE_FIRST
         ),
         AtRoot::MadeAgain(p) => format!(
-            "{} was made by an older Geniuz after your first folder moved. `{}` gives it a directory of its own once it holds something.",
+            "{} was made by an older Geniuz that started after your first folder moved. While both are called My memory, a keep or a read that names My memory is refused. `{}` gives this one a directory and a name of its own.",
             p.display(),
             geniuz::folders::MOVE_FIRST
         ),
@@ -980,15 +980,18 @@ fn move_first(reg: &Registry, json: bool) -> Result<String, String> {
 
 /// The other Geniuz programs running, said for what happened. After a move, one from
 /// before 5.3.1 is to be started again. After a refusal nothing is to be done to them
-/// on that account: they are named as what may have the folder open, unless the
-/// refusal named them itself, and then nothing is said twice.
+/// on that account: they are named as what may have the folder open, where that is why
+/// it was refused, unless the refusal named them itself, and then nothing is said twice.
+/// A refusal for any other reason says nothing of them.
 fn running_lines(report: &MoveFirstReport) -> Vec<String> {
     let said = match &report.outcome {
         FirstMove::Moved { .. } => {
             "Other Geniuz programs are running. If one is a version before 5.3.1, quit it and start it again, so that it finds your first folder where it now is:"
         }
         FirstMove::Refused { why, .. } if why.starts_with(geniuz::folders::OTHERS_RUNNING) => return Vec::new(),
-        FirstMove::Refused { .. } => "These Geniuz programs are running, and one of them may be what has it open:",
+        FirstMove::Refused { why, .. } if geniuz::folders::refused_as_in_use(why) => {
+            "These Geniuz programs are running, and one of them may be what has it open:"
+        }
         _ => return Vec::new(),
     };
     match &report.running {
@@ -1006,11 +1009,21 @@ fn move_first_text(report: &MoveFirstReport) -> String {
     let mut lines = Vec::new();
     match &report.outcome {
         FirstMove::Moved { uuid, name, from, to, backup, memories: n, linked } => {
-            lines.push(format!("Moved {} ({}) from {} to {}.", name, short(uuid), from.display(), to.display()));
+            // A folder an older Geniuz made again is named for that, with its ID: the
+            // ID is not said a second time after such a name.
+            let made_again = name.ends_with(&format!("(from an older Geniuz, {})", short(uuid)));
+            let called = if made_again { name.clone() } else { format!("{} ({})", name, short(uuid)) };
+            lines.push(format!("Moved {} from {} to {}.", called, from.display(), to.display()));
             lines.push(format!("Its ID and its {} are the same, and every address into it still opens.", memories(*n)));
             lines.push(format!("A backup, checked by SQLite and holding the same {}, is at {}. It is never removed.", memories(*n), backup.display()));
             if *linked {
                 lines.push(format!("A link at {} leads older versions of Geniuz to your first folder.", from.display()));
+            }
+            if made_again {
+                lines.push(
+                    "An older Geniuz made it when it started after your first folder had moved. One that starts again will make another, until every Geniuz on this computer is 5.3.1 or later."
+                        .to_string(),
+                );
             }
         }
         FirstMove::SetAside(to) => lines.push(format!(
@@ -1122,6 +1135,35 @@ mod move_first_words {
         assert!(text.contains("If one is a version before 5.3.1, quit it and start it again, so that it finds your first folder where it now is:"), "{text}");
         assert!(text.ends_with("  geniuz mcp serve (process 52570)"), "{text}");
         assert!(!text.contains("once this is done"), "{text}");
+    }
+
+    /// A refusal that has nothing to do with another program says nothing of the
+    /// programs running: named beside it, they read as its cause.
+    #[test]
+    fn a_refusal_for_another_reason_says_nothing_of_the_programs_running() {
+        let why = "/home/memory.db has no folder ID, so it is left where it is.".to_string();
+        let text = move_first_text(&report(FirstMove::Refused { why: why.clone(), backup: None }));
+        assert_eq!(text, why);
+    }
+
+    /// A folder an older Geniuz made again is moved under a name that carries its ID,
+    /// which is then not said twice, and the person is told why it was there and that
+    /// another may come.
+    #[test]
+    fn a_folder_an_older_geniuz_made_again_is_named_once_and_explained() {
+        let moved = FirstMove::Moved {
+            uuid: "52d00aef-fc51-4403-b572-30a5966f9029".to_string(),
+            name: "My memory (from an older Geniuz, 52D00AEF)".to_string(),
+            from: "/home/memory.db".into(),
+            to: "/home/52D00AEF-FC51-4403-B572-30A5966F9029/memory.db".into(),
+            backup: "/home/backups/first-folder-52D00AEF.db".into(),
+            memories: 0,
+            linked: false,
+        };
+        let text = move_first_text(&MoveFirstReport { outcome: moved, running: Ok(Vec::new()) });
+        let first = text.lines().next().unwrap();
+        assert_eq!(first, "Moved My memory (from an older Geniuz, 52D00AEF) from /home/memory.db to /home/52D00AEF-FC51-4403-B572-30A5966F9029/memory.db.");
+        assert!(text.contains("One that starts again will make another, until every Geniuz on this computer is 5.3.1 or later."), "{text}");
     }
 
     /// Where nothing needed moving, the programs running are not mentioned.

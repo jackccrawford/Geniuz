@@ -447,17 +447,12 @@ impl Registry {
         // The note names another folder: this one was made by an older Geniuz after the
         // first had moved.
         let made_again = self.first_noted().is_some_and(|first| !first.eq_ignore_ascii_case(&id)) && self.moved_already();
-        if made_again {
-            // While it is empty it stays where it is: moved away, the older Geniuz would
-            // only make another, and another after that.
-            if identity::try_memory_ids(db).is_some_and(|ids| ids.is_empty()) {
-                return refuse(format!(
-                    "{} was made by an older Geniuz after your first folder moved, and holds nothing, so it is left \
-                     where it is. Nothing was moved.",
-                    db.display()
-                ));
-            }
-        }
+        // One made again is moved by the command whether or not it holds anything. Left
+        // at the root while it is empty, as it was at first, it kept the first folder's
+        // name beside the first folder, and a keep or a read that named "My memory" was
+        // refused in every version, with nothing to say how to end that (seen on Windows
+        // with the released 5.3.0). Moved, it has a directory and a name of its own. An
+        // older Geniuz that starts again makes another, and the person is told so.
         let dir = self.home.join(&id);
         // An empty directory by that name is one a move that stopped part way made: it
         // is used. Anything else there is someone's, and the file stays where it is.
@@ -883,6 +878,12 @@ fn back_in_wal(home: &Path, db: &Path) {
     if let Ok(c) = identity::open_read_write(db) {
         let _ = c.execute_batch("PRAGMA journal_mode=WAL;");
     }
+}
+
+/// Whether a refusal is about another program having the folder: only then is a list of
+/// the Geniuz programs running of any use beside it. Kept beside the words it reads.
+pub fn refused_as_in_use(why: &str) -> bool {
+    why.contains("another program") || why.contains("Another program")
 }
 
 /// How a refusal begins when it is the other programs running that stop the move, and

@@ -3701,11 +3701,13 @@ fn the_link_at_the_root_goes_when_the_first_folder_is_archived() {
 
 /// With no link at the root (Windows, or a link that was lost), an older Geniuz finds no
 /// memory.db there and makes a new, empty one with an ID of its own. A scan leaves it as
-/// it is; `folder list` names it. The command leaves it where it is while it holds
-/// nothing (moved away, the older Geniuz would only make another), and once it holds a
-/// memory moves it, named for what it is. The first stays the first throughout.
+/// it is; `folder list` names it. While it is there "My memory" names two folders, and
+/// a keep or a read that names it is refused. The command moves it, empty or not, and
+/// names it for what it is, so that "My memory" names one folder again. An older Geniuz
+/// that starts again makes another, and the command moves that one too. The first stays
+/// the first throughout.
 #[test]
-fn a_root_file_an_older_geniuz_makes_again_is_moved_only_by_the_command_and_only_once_it_holds_something() {
+fn a_root_file_an_older_geniuz_makes_again_is_moved_only_by_the_command_and_named_for_what_it_is() {
     let (_tmp, reg, root, first_id) = root_with_a_memory();
     moved(move_first(&reg));
     let first = reg.resolve(None, None, None).unwrap();
@@ -3721,12 +3723,23 @@ fn a_root_file_an_older_geniuz_makes_again_is_moved_only_by_the_command_and_only
     reg.scan();
     assert_eq!(snapshot(&reg.home).keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>(), "a scan moves nothing");
     assert_eq!(reg.resolve(None, None, None).unwrap(), first, "the first is still the one read when none is named");
-    for _ in 0..2 {
-        let (why, _) = refused(move_first(&reg));
-        assert!(why.contains("holds nothing"), "{why}");
-        assert!(std::fs::symlink_metadata(&root).unwrap().is_file(), "it stays at the root");
-    }
+    assert!(reg.find(DEFAULT_NAME).unwrap_err().contains("More than one folder"), "two folders have the name");
 
+    // Empty as it is, the command moves it.
+    let (got, backup) = moved(move_first(&reg));
+    assert_eq!(got, again_id);
+    assert!(memory_ids(&backup).is_empty(), "it held nothing, and so does its backup");
+    assert_eq!(reg.find(DEFAULT_NAME).unwrap().db_path, first, "\"My memory\" means one folder again");
+    let empty_one = reg.scan().folders.into_iter().find(|f| f.uuid == again_id).unwrap();
+    assert_eq!(empty_one.db_path, reg.home.join(&again_id).join(DB_FILE));
+    assert!(empty_one.name.starts_with("My memory (from an older Geniuz, "), "{}", empty_one.name);
+
+    // The older Geniuz starts again and makes another, which this time is kept in.
+    let _ = std::fs::remove_file(&root);
+    reg.take_guards_down();
+    let again = reg.ensure_default().unwrap();
+    let again_id = read_identity(&again).unwrap().uuid;
+    assert_ne!(again_id, got, "another, with an ID of its own");
     add_memory(&root, M1);
     let (got, backup) = moved(move_first(&reg));
     assert_eq!(got, again_id);
@@ -4312,7 +4325,8 @@ fn on_windows_a_file_open_in_sqlite_cant_be_renamed() {
 /// On Windows the move leaves no link and no guards. An older Geniuz started afterwards
 /// finds no memory.db at the root and makes a new, empty one, with an ID of its own: this
 /// version still reads the moved folder when none is named, names the new one in
-/// `folder list`, and finds "My memory" as two folders until the new one is dealt with.
+/// `folder list`, and finds "My memory" as two folders until the command has moved the
+/// new one, which it does whether or not it holds anything.
 #[cfg(windows)]
 #[test]
 fn on_windows_an_older_geniuz_started_after_the_move_makes_a_new_root_file() {
@@ -4329,8 +4343,12 @@ fn on_windows_an_older_geniuz_started_after_the_move_makes_a_new_root_file() {
     assert_eq!(reg.at_root(), Some(super::first::AtRoot::MadeAgain(root.clone())));
     assert_eq!(reg.resolve(None, None, None).unwrap(), to, "this version still reads the first");
     assert!(reg.find(DEFAULT_NAME).unwrap_err().contains("More than one folder"));
-    let (why, _) = refused(move_first(&reg));
-    assert!(why.contains("holds nothing"), "{why}");
+    // The command moves it, empty as it is, and "My memory" names one folder again.
+    let again_id = read_identity(&root).unwrap().uuid;
+    let (got, _) = moved(move_first(&reg));
+    assert_eq!(got, again_id);
+    assert!(!root.exists());
+    assert_eq!(reg.find(DEFAULT_NAME).unwrap().db_path, to, "\"My memory\" means one folder again");
 }
 
 /// A run stopped while it was copying leaves its copy under a hidden name, never under a
