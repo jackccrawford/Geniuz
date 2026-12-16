@@ -214,7 +214,7 @@ begin
     'Memory location',
     'Where should Geniuz keep your memories?',
     'Geniuz keeps your memories — and the embedding model that searches them — in this folder.' + #13#10 + #13#10 +
-    'The default works for most people. You can change it to any folder you have rights to write, on another drive for example. Choose one on this computer, not one that a cloud service keeps in sync: syncing a folder while Geniuz writes in it can lose memories.' + #13#10 + #13#10 +
+    'The default works for most people. You can change it to any folder you have rights to write, on another drive for example. Choose one on this computer, not one that a cloud service keeps in sync: syncing a folder while Geniuz writes in it can lose memories. Choosing another folder does not move the memories you already have.' + #13#10 + #13#10 +
     'You can change this later by editing the GENIUZ_HOME environment variable.',
     False, ''
   );
@@ -273,7 +273,7 @@ begin
   if Pos('"outcome": "moved"', Answer) > 0 then
   begin
     if Pos('"made_by_an_older_geniuz": true', Answer) > 0 then
-      Result := 'A second My memory, which an older Geniuz had made, is now in with your other folders. A backup was made first.'
+      Result := 'A folder that an older Geniuz had made again is now in with your other folders. A backup was made first.'
     else
       Result := 'Your first folder, My memory unless you renamed it, is now in with your other folders. A backup was made first.';
   end
