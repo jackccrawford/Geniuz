@@ -958,8 +958,9 @@ mod export_tests {
 /// directory, naming the command that gives it a directory of its own.
 fn at_root_line(reg: &Registry, scan: &Scan) -> Option<String> {
     Some(match reg.at_root()? {
-        AtRoot::FirstFolder(_) => format!(
-            "My memory, your first folder, is still at the root of the data directory, as a Geniuz before 5.3.1 left it. `{}` gives it a directory of its own.",
+        AtRoot::FirstFolder(p) => format!(
+            "{} is still at the root of the data directory, as a Geniuz before 5.3.1 left it. `{}` gives it a directory of its own.",
+            scan.name_of(&p).map(|name| format!("{name}, your first folder,")).unwrap_or_else(|| "Your first folder".to_string()),
             geniuz::folders::MOVE_FIRST
         ),
         // What the command will do: it renames only one called My memory while another
@@ -1081,7 +1082,7 @@ fn move_first_json(report: &MoveFirstReport) -> String {
         FirstMove::Moved { uuid, name, from, to, backup, memories, linked, made_again, name_clash } => ("moved", serde_json::json!({
             "uuid": uuid, "id": short(uuid), "name": name, "from": from, "to": to,
             "backup": backup, "memories": memories, "linked_for_older_versions": linked,
-            "made_by_an_older_geniuz": made_again, "name_clash": name_clash,
+            "made_by_an_older_geniuz": made_again, "shares_its_name": name_clash,
         })),
         FirstMove::SetAside(to) => ("set_aside", serde_json::json!({ "to": to })),
         FirstMove::Nothing => ("nothing_to_move", serde_json::json!({})),

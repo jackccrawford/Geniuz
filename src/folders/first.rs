@@ -400,8 +400,14 @@ impl Registry {
         let Some(lock) = lock else {
             return refuse("Another program is changing the folders just now. Nothing was moved; try again in a moment.".into());
         };
-        let done = self.move_first_locked(&db, list);
+        let mut done = self.move_first_locked(&db, list);
         drop(lock);
+        // Read from a scan, as `folder list` reads it, so the two never disagree: a copy of
+        // a folder blocks it, which is no clash of names and which no rename would end.
+        if let FirstMove::Moved { to, name_clash, .. } = &mut done {
+            let scan = self.scan();
+            *name_clash = scan.first_name_clashes() && scan.has_the_first_name(to);
+        }
         done
     }
 
@@ -592,8 +598,8 @@ impl Registry {
                 name = new;
             }
         }
-        let name_clash = name_key(&name) == name_key(DEFAULT_NAME) && self.another_named(DEFAULT_NAME, &to);
-        FirstMove::Moved { uuid: id, name, from: db.to_path_buf(), to, backup, memories, linked, made_again, name_clash }
+        // Whether the name is another folder's too is asked once the lock is let go.
+        FirstMove::Moved { uuid: id, name, from: db.to_path_buf(), to, backup, memories, linked, made_again, name_clash: false }
     }
 
     /// Copy the held file, with SQLite's own backup, into [`BACKUP_DIR`], and check the
@@ -926,7 +932,12 @@ impl Scan {
 
     /// Whether the folder whose file is `db` is called "My memory".
     pub fn has_the_first_name(&self, db: &Path) -> bool {
-        self.folders.iter().any(|f| f.db_path == db && name_key(&f.name) == name_key(DEFAULT_NAME))
+        self.name_of(db).is_some_and(|name| name_key(name) == name_key(DEFAULT_NAME))
+    }
+
+    /// What the folder whose file is `db` is called, where this scan found it.
+    pub fn name_of(&self, db: &Path) -> Option<&str> {
+        self.folders.iter().find(|f| f.db_path == db).map(|f| f.name.as_str())
     }
 }
 
