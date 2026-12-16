@@ -150,7 +150,7 @@ pub fn backup_to(db: &Path, target: &Path) -> Result<u64, String> {
 /// already at that name, such as a link put there by another account, is neither
 /// written through nor removed.
 fn copy_into_new(db: &Path, partial: &Path) -> Result<u64, String> {
-    let mut out = match std::fs::OpenOptions::new().write(true).create_new(true).open(partial) {
+    let mut out = match made_new_and_private(partial) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             return Err(format!(
@@ -171,13 +171,170 @@ fn copy_into_new(db: &Path, partial: &Path) -> Result<u64, String> {
 fn copy_held(db: &Path, out: &mut std::fs::File) -> Result<u64, String> {
     let lock = quiesce(db)?;
     let failed = |e: std::io::Error| format!("Copy failed: {}", e);
-    let mut from = std::fs::File::open(db).map_err(failed)?;
     // As a plain copy does: the backup is as private as the folder.
-    out.set_permissions(from.metadata().map_err(failed)?.permissions()).map_err(failed)?;
-    let bytes = std::io::copy(&mut from, out).map_err(failed)?;
+    out.set_permissions(std::fs::metadata(db).map_err(failed)?.permissions()).map_err(failed)?;
+    let bytes = copy_through(&lock, out).map_err(|e| format!("Copy failed: {}", e))?;
     out.sync_all().map_err(failed)?;
     drop(lock);
     Ok(bytes)
+}
+
+/// Copy a folder's file into `out`, byte for byte, reading it through the handle SQLite
+/// itself has on it. `holding` is a connection to that file which holds writers off
+/// with nothing in the log (see `quiesce`), so the file is the whole folder.
+///
+/// The file is never opened here. On Mac and Linux, closing a file gives up every lock
+/// the program holds on it, SQLite's among them (see `remembered`): `holding` would
+/// lose its own, before the step it holds the folder for, and so would any other
+/// thread of this program that has the folder open. With the lock gone, another
+/// program on an older SQLite that closes the folder removes the log, and what
+/// `holding` commits after that is never seen (measured with SQLite 3.46: a move
+/// closed its original off and the other program went on writing into it). Reading
+/// through SQLite's own handle opens nothing and closes nothing.
+fn copy_through(holding: &Connection, out: &mut std::fs::File) -> Result<u64, String> {
+    use rusqlite::ffi;
+    use std::io::Write;
+    let refused = |what: &str, code: std::ffi::c_int| format!("SQLite couldn't {} the folder's file (code {})", what, code);
+    // SAFETY: `holding` stays open, and nothing else uses it, for as long as this runs.
+    // The handle SQLite gives for "main" lives as long as the connection does, and the
+    // two methods called on it are the ones SQLite calls itself to measure and to read
+    // the file; each is given a buffer at least as long as it is told.
+    unsafe {
+        let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
+        let code = ffi::sqlite3_file_control(
+            holding.handle(),
+            b"main\0".as_ptr().cast(),
+            ffi::SQLITE_FCNTL_FILE_POINTER,
+            (&mut file as *mut *mut ffi::sqlite3_file).cast(),
+        );
+        if code != ffi::SQLITE_OK {
+            return Err(refused("give its handle on", code));
+        }
+        if file.is_null() || (*file).pMethods.is_null() {
+            return Err("SQLite has no handle on the folder's file".into());
+        }
+        let methods = &*(*file).pMethods;
+        let (Some(size_of), Some(read)) = (methods.xFileSize, methods.xRead) else {
+            return Err("SQLite's handle on the folder's file can't be read".into());
+        };
+        let mut size: ffi::sqlite3_int64 = 0;
+        let code = size_of(file, &mut size);
+        if code != ffi::SQLITE_OK {
+            return Err(refused("measure", code));
+        }
+        let mut buf = vec![0u8; 1 << 20];
+        let mut at: ffi::sqlite3_int64 = 0;
+        while at < size {
+            let want = std::cmp::min(buf.len() as ffi::sqlite3_int64, size - at) as usize;
+            // The length was asked a moment ago and writers are held off, so anything
+            // but a whole read is an error, a short one included.
+            let code = read(file, buf.as_mut_ptr().cast(), want as std::ffi::c_int, at);
+            if code != ffi::SQLITE_OK {
+                return Err(refused("read", code));
+            }
+            out.write_all(&buf[..want]).map_err(|e| e.to_string())?;
+            at += want as ffi::sqlite3_int64;
+        }
+        Ok(size as u64)
+    }
+}
+
+/// A folder's file copied into a file made new at `to`, as private as the original and
+/// forced to disk. Read through `holding`, never opened: see [`copy_through`].
+fn copy_folder_file(holding: &Connection, db: &Path, to: &Path) -> Result<(), String> {
+    let io = |e: std::io::Error| e.to_string();
+    let mut out = made_new_and_private(to).map_err(io)?;
+    out.set_permissions(std::fs::metadata(db).map_err(io)?.permissions()).map_err(io)?;
+    copy_through(holding, &mut out)?;
+    out.sync_all().map_err(io)
+}
+
+/// A file made new for a copy of a folder, and private from its first moment. Made
+/// with the usual permissions and closed down afterwards, it could be opened in
+/// between by another account, which would then read whatever is written to it later:
+/// permissions are looked at when a file is opened, not when it is read. The caller
+/// gives it the folder's own permissions before anything is written.
+pub(super) fn made_new_and_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    open.open(path)
+}
+
+/// Whether two names lead to one file.
+#[cfg(unix)]
+fn leads_to_the_same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+/// Whether `path` leads, by any name, to the file of the folder at `db` or to the index
+/// beside it. A program that has that folder open must not open such a path and close
+/// it again: on Mac and Linux that gives up SQLite's locks on the folder (see
+/// `remembered`). Always false on Windows, where a lock belongs to the handle.
+pub fn is_a_folders_own_file(path: &Path, db: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let mut index = db.as_os_str().to_owned();
+        index.push("-shm");
+        leads_to_the_same_file(path, db) || leads_to_the_same_file(path, Path::new(&index))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, db);
+        false
+    }
+}
+
+/// Whether a file may be another name for one that SQLite has open: a symbolic link,
+/// or a file with more than one name. A move copies the other files in a folder's
+/// directory by opening them, and such a file could be the folder's own, the index
+/// beside it, or another folder's: opened and closed, it would give up SQLite's locks
+/// there (see `copy_through`). One that can't be looked at counts. Asked on Mac and
+/// Linux; a lock on Windows belongs to the handle.
+#[cfg(unix)]
+fn may_be_another_name(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink() || m.nlink() > 1).unwrap_or(true)
+}
+#[cfg(not(unix))]
+fn may_be_another_name(_: &Path) -> bool {
+    false
+}
+
+/// The words in one of a move's own small files, in a directory others may write in.
+/// Not read when it may be another name for a file SQLite has open (see
+/// `may_be_another_name`): that is as if it couldn't be read.
+pub(super) fn read_marker(path: &Path) -> Option<String> {
+    if std::fs::symlink_metadata(path).is_ok() && may_be_another_name(path) {
+        return None;
+    }
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    // Nor through a link put there after that look, nor waiting on a pipe, which
+    // would be read for ever: it is opened without waiting, and only a file is read.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut file = open.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut words = String::new();
+    std::io::Read::read_to_string(&mut file, &mut words).ok()?;
+    Some(words)
+}
+
+/// What a move says when it finds such a file.
+fn another_name_refusal(dir: &Path, name: &str) -> String {
+    format!(
+        "{} holds {}, which is a link or has another name somewhere, so the folder wasn't moved. Geniuz copies the other files in a folder by opening them, and doesn't open one that may be the folder's own file under another name. Take it out of the folder, then move the folder.",
+        dir.display(),
+        name
+    )
 }
 
 /// Flush the `-wal` file into the database and hold off writers. The returned
@@ -296,14 +453,24 @@ pub(super) fn copy_then_retire(dir: &Path, dest: &Path, folder: &Folder, lock: C
         if !(name.ends_with("-wal") || name.ends_with("-shm")) && !entry.path().is_file() {
             return Err(format!("{} holds something other than files, so it wasn't moved.", dir.display()));
         }
+        // The other files are copied by opening them: see `may_be_another_name`.
+        if !(name == DB_FILE || name.ends_with("-wal") || name.ends_with("-shm")) && may_be_another_name(&entry.path()) {
+            return Err(another_name_refusal(dir, &name));
+        }
     }
 
     let staging = dest.join(format!("{}{}", MOVING_PREFIX, folder.uuid));
-    if staging.exists() {
-        return Err(format!("An earlier move left {} behind. Check it, then move it aside.", staging.display()));
+    // Made new, in one step that fails if anything is there. Looking first and making
+    // it afterwards would let another account make it in between and own the names in
+    // it, and the first file written there would be written through whatever they put
+    // under its name.
+    match std::fs::create_dir(&staging) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(format!("An earlier move left {} behind. Check it, then move it aside.", staging.display()))
+        }
+        Err(e) => return Err(format!("Couldn't create {}: {}", staging.display(), e)),
     }
-    std::fs::create_dir_all(&staging)
-        .map_err(|e| format!("Couldn't create {}: {}", staging.display(), e))?;
     // Until the original is closed, a failure leaves it as it was, and a copy, whole or
     // part, on the other drive: said, since the next scan sets it aside without a word.
     let left = |e: String| {
@@ -340,6 +507,17 @@ pub(super) fn copy_then_retire(dir: &Path, dest: &Path, folder: &Folder, lock: C
             return Err(left(format!("{} holds something other than files, so it wasn't moved.", dir.display())));
         }
         let copied = staging.join(entry.file_name());
+        if name == DB_FILE {
+            // The folder's own file is read through the connection that holds it, and
+            // never opened: see `copy_through`.
+            copy_folder_file(&lock, &path, &copied).map_err(|e| left(format!("Couldn't copy {}: {}.", path.display(), e)))?;
+            continue;
+        }
+        // Looked at again here, a moment before it is opened: the directory can be one
+        // that others write in, and the first look was before the copy began.
+        if may_be_another_name(&path) {
+            return Err(left(another_name_refusal(dir, &name)));
+        }
         std::fs::copy(&path, &copied).map_err(|e| left(format!("Couldn't copy {}: {}.", path.display(), e)))?;
         // Windows refuses to flush a file opened only to read ("Access is denied"),
         // which stopped every move across drives there, so there it is opened for
@@ -406,14 +584,36 @@ pub(super) fn finish_interrupted_moves(
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(uuid) = name.strip_prefix(MOVING_PREFIX) else { continue };
         let staging = entry.path();
+        // A stopped move is a directory Geniuz made, not a link to one.
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
 
         // A lock that can be taken means the process moving this has stopped.
-        let owner = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(staging.join(MOVE_OWNER));
-        let Ok(owner) = owner else { continue };
+        //
+        // This marker is opened and closed on every listing, the window's every 15
+        // seconds among them, in a directory others may write in. One that is a
+        // symbolic link, or has another name somewhere, may be a folder's own file:
+        // opened and closed, it would give up SQLite's locks on that folder (see
+        // `may_be_another_name`). A move makes its marker a plain file of one name, so
+        // one that is anything else is passed over, and what is beside it waits.
+        let marker = staging.join(MOVE_OWNER);
+        if std::fs::symlink_metadata(&marker).is_ok() && may_be_another_name(&marker) {
+            continue;
+        }
+        let mut open = std::fs::OpenOptions::new();
+        open.create(true).truncate(false).write(true);
+        // Nor through a link put there after that look, nor waiting on a pipe. A pipe
+        // is neither a link nor a second name, and one opened for writing with nobody
+        // reading it is waited on for ever: this listing would never come back, nor
+        // any after it in the same program. Opened without waiting, it is refused.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let Ok(owner) = open.open(&marker) else { continue };
+        // And only a file is a marker, whatever was opened.
+        if !owner.metadata().is_ok_and(|m| m.is_file()) {
+            continue;
+        }
         if owner.try_lock().is_err() {
             continue;
         }
@@ -465,7 +665,7 @@ pub(super) fn finish_interrupted_moves(
                 pending.push(staging);
                 continue;
             };
-            let this_copy = std::fs::read_to_string(staging.join(MOVE_TOKEN)).ok().map(|t| t.trim().to_string());
+            let this_copy = read_marker(&staging.join(MOVE_TOKEN)).map(|t| t.trim().to_string());
             if closed_for.is_some() && closed_for != this_copy {
                 pending.push(staging);
                 continue;

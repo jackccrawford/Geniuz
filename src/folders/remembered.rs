@@ -23,11 +23,37 @@
 //! go on giving a file's old time for as long as another program has the file open,
 //! and the path does not (measured on NTFS). So a stamp is never taken from a
 //! directory entry. A network share that answers with a time it remembered, or a
-//! clock that is wrong, can still hide a write; the first bytes of both files are
-//! compared too, which catches a log begun again and a commit to a file that is not
-//! in write-ahead mode, and after [`AT_MOST`] everything is read again.
+//! clock that is wrong, can still hide a write. So can a drive that keeps no change
+//! time of its own (FAT, exFAT): there a change of the same length whose time is put
+//! back looks like no change (measured). On Windows the first bytes of both files
+//! are compared too, which catches a log begun again and a commit to a file that is
+//! not in write-ahead mode. Everywhere, after [`AT_MOST`] everything is read again:
+//! what a hidden write costs is a list, and what the window does from it, that much
+//! out of date. Nothing is deleted on the strength of it. (The window finishes moves
+//! that were stopped from this list, so the copy of a folder moved to such a drive
+//! could be set aside to wait for a person, instead of being put in place.)
+//!
+//! On Mac and Linux a stamp opens nothing: not the folder's file, not its log, not
+//! the index beside them (`memory.db-shm`). A lock there belongs to the program and
+//! the file, not to the handle it was taken through, and closing any handle on a
+//! file gives up every lock the program holds on it, SQLite's among them
+//! (sqlite.org/howtocorrupt.html, section 2.2). A stamp is taken while another
+//! thread of the same program may have the folder open. With SQLite's lock on the
+//! folder's file gone, another program closing the folder takes itself for the last
+//! one and removes the log still in use, and what is written after that can be lost:
+//! measured with SQLite 3.45 and 3.46 as the other program. SQLite 3.54 is not taken
+//! in, because it also looks for the lock on the index; with that lock gone as well,
+//! it is (measured, 3.54 on both sides). So no part of Geniuz may open and close a
+//! folder's file or its index outside SQLite in a program that can have the folder
+//! open: a copy reads the file through SQLite's own handle (`moving::copy_through`),
+//! and a file someone names is first asked whether it is one of these
+//! ([`is_a_folders_own_file`]). SQLite holds no lock on the log, and reading it
+//! leaves the others (measured),
+//! but anyone who can write in the directory can make the log's name a link to
+//! another folder's file, so the log is not opened either.
 
 use super::*;
+#[cfg(not(unix))]
 use std::io::Read;
 use std::time::{Duration, SystemTime};
 
@@ -50,7 +76,8 @@ struct FileStamp {
     which: Which,
     /// Its first bytes: SQLite's header. In a log, the salts there are new each time
     /// the log is begun again; in a file not in write-ahead mode, the change counter
-    /// there moves with every commit. `None` when they couldn't be read.
+    /// there moves with every commit. `None` when they couldn't be read, and always
+    /// on Mac and Linux, where a stamp opens nothing: see the module.
     head: Option<Vec<u8>>,
 }
 
@@ -75,35 +102,36 @@ fn which(m: &std::fs::Metadata) -> Which {
 fn which(_: &std::fs::Metadata) -> Which {}
 
 impl FileStamp {
-    /// By the file's path, never from a directory entry: see the module.
+    /// By the file's path, never from a directory entry: see the module. `head` is how
+    /// many of its first bytes belong to the stamp where they are read at all.
     fn of(path: &Path, head: usize) -> Option<FileStamp> {
         let m = std::fs::metadata(path).ok()?;
-        // Only a file is read. A folder's directory can be one that others write in,
-        // and a pipe left there under this name, with nobody writing to it, would hold
-        // a reader for ever. One put there after the look above is caught by the open,
-        // which doesn't wait, and by looking again at what was opened.
-        let first = m.is_file().then(|| open_without_waiting(path)).flatten().and_then(|f| {
-            if !f.metadata().ok()?.is_file() {
-                return None;
-            }
-            let mut bytes = Vec::with_capacity(head);
-            f.take(head as u64).read_to_end(&mut bytes).ok()?;
-            Some(bytes)
-        });
-        Some(FileStamp { len: m.len(), written: m.modified().ok()?, which: which(&m), head: first })
+        Some(FileStamp { len: m.len(), written: m.modified().ok()?, which: which(&m), head: first_bytes(path, &m, head) })
     }
 }
 
-/// Open for reading without waiting for a writer, as opening a pipe would. For a file
-/// it is an ordinary open.
+/// A file's first bytes, where reading them is safe. On Mac and Linux it never is:
+/// the file would be opened and closed, and closing it gives up the locks SQLite
+/// holds on it for this program (see the module).
 #[cfg(unix)]
-fn open_without_waiting(path: &Path) -> Option<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).ok()
+fn first_bytes(_: &Path, _: &std::fs::Metadata, _: usize) -> Option<Vec<u8>> {
+    None
 }
+
+/// A file's first bytes. Only a file is read, and what was opened is looked at again
+/// before it is: the directory can be one that others write in.
 #[cfg(not(unix))]
-fn open_without_waiting(path: &Path) -> Option<std::fs::File> {
-    std::fs::File::open(path).ok()
+fn first_bytes(path: &Path, m: &std::fs::Metadata, head: usize) -> Option<Vec<u8>> {
+    if !m.is_file() {
+        return None;
+    }
+    let f = std::fs::File::open(path).ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(head);
+    f.take(head as u64).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 /// A folder's file and its write-ahead log, each as [`FileStamp`] has it, or `None`
@@ -215,6 +243,63 @@ fn keep<T>(kept: &mut HashMap<PathBuf, Kept<T>>, db: &Path, before: Stamp, value
     }
 }
 
+/// Whether another program would find a lock of this program's on these bytes of a
+/// file. Asked from a child process, since a program is never in the way of its own
+/// locks; the child only opens the file, asks and exits.
+#[cfg(all(test, unix))]
+fn lock_held(file: &Path, start: i64, len: i64) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+    // SAFETY: plain data, and nothing but open, fcntl and _exit runs in the child.
+    unsafe {
+        let mut ask: libc::flock = std::mem::zeroed();
+        ask.l_type = libc::F_WRLCK as libc::c_short;
+        ask.l_whence = libc::SEEK_SET as libc::c_short;
+        ask.l_start = start as libc::off_t;
+        ask.l_len = len as libc::off_t;
+        let child = libc::fork();
+        assert!(child >= 0, "couldn't start a child process");
+        if child == 0 {
+            let fd = libc::open(path.as_ptr(), libc::O_RDWR);
+            if fd < 0 {
+                libc::_exit(2);
+            }
+            // Asks only: `ask` comes back describing a lock that is in the way, or unlocked.
+            if libc::fcntl(fd, libc::F_GETLK, &mut ask) != 0 {
+                libc::_exit(3);
+            }
+            libc::_exit(if ask.l_type == libc::F_UNLCK as libc::c_short { 0 } else { 1 });
+        }
+        let mut status = 0;
+        assert_eq!(libc::waitpid(child, &mut status, 0), child);
+        assert!(libc::WIFEXITED(status), "the child asking about the lock was stopped");
+        match libc::WEXITSTATUS(status) {
+            0 => false,
+            1 => true,
+            other => panic!("the child couldn't ask about the lock on {} ({})", file.display(), other),
+        }
+    }
+}
+
+/// Whether another program would find SQLite's lock on a folder's file: on Unix a
+/// read lock on 510 bytes from PENDING_BYTE + 2, held for as long as the folder is
+/// open in write-ahead mode.
+#[cfg(all(test, unix))]
+pub(super) fn locked_by_this_program(db: &Path) -> bool {
+    lock_held(db, 0x4000_0002, 510)
+}
+
+/// Whether another program would find SQLite's lock on a folder's index, beside its
+/// file: on Unix a read lock on byte 128, held for as long as the folder is open in
+/// write-ahead mode. SQLite 3.54 looks for this one before it takes itself for the
+/// last program with the folder open.
+#[cfg(all(test, unix))]
+pub(super) fn index_locked_by_this_program(db: &Path) -> bool {
+    let mut shm = db.as_os_str().to_owned();
+    shm.push("-shm");
+    lock_held(Path::new(&shm), 128, 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,6 +392,9 @@ mod tests {
 
     /// Length and time are what the file system says. The first bytes are what was
     /// written: the same length at the same time with another header is a change.
+    /// Not on Mac and Linux, where a stamp opens nothing (see the module); what tells
+    /// two states of a file apart there is in the next test.
+    #[cfg(not(unix))]
     #[test]
     fn a_stamp_tells_two_files_apart_by_their_first_bytes() {
         let tmp = tempfile::tempdir().unwrap();
@@ -365,5 +453,91 @@ mod tests {
         let before = Stamp::of(&db);
         std::fs::rename(&other, &db).unwrap();
         assert_ne!(before, Stamp::of(&db), "another file at the same path");
+    }
+
+    /// A folder's file open in SQLite, in write-ahead mode, having been read: as a
+    /// window has it while it keeps a memory.
+    #[cfg(unix)]
+    fn open_folder(db: &Path) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES (1);").unwrap();
+        let _: i64 = conn.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+        conn
+    }
+
+    #[cfg(unix)]
+    fn beside(db: &Path, ending: &str) -> PathBuf {
+        let mut name = db.as_os_str().to_owned();
+        name.push(ending);
+        PathBuf::from(name)
+    }
+
+    /// The ground the next tests stand on, measured wherever the tests run. On Mac
+    /// and Linux a lock belongs to the program and the file, and closing any handle
+    /// on the file gives up every lock the program holds on it, SQLite's too: the one
+    /// on the folder's file, and the one on its index. Reading the log gives up
+    /// neither. If this stops being so, a stamp could read first bytes again.
+    #[cfg(unix)]
+    #[test]
+    fn closing_a_file_opened_directly_gives_up_sqlites_lock_on_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("memory.db");
+        let conn = open_folder(&db);
+        assert!(locked_by_this_program(&db) && index_locked_by_this_program(&db), "an open folder is locked");
+        drop(std::fs::File::open(beside(&db, "-wal")).unwrap());
+        assert!(locked_by_this_program(&db) && index_locked_by_this_program(&db), "reading the log was expected to leave both locks");
+        drop(std::fs::File::open(&db).unwrap());
+        assert!(!locked_by_this_program(&db), "the lock on the file was expected to go with the handle that was closed");
+        assert!(index_locked_by_this_program(&db), "and the lock on the index to stay");
+        drop(std::fs::File::open(beside(&db, "-shm")).unwrap());
+        assert!(!index_locked_by_this_program(&db), "the lock on the index was expected to go with the handle that was closed");
+        drop(conn);
+    }
+
+    /// A stamp is taken while another thread of the same program may have the folder
+    /// open, so taking one leaves SQLite's locks where they were: on the folder's
+    /// file, and on its index. It opens nothing.
+    #[cfg(unix)]
+    #[test]
+    fn taking_a_stamp_leaves_sqlites_lock_on_an_open_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("memory.db");
+        let conn = open_folder(&db);
+        assert!(locked_by_this_program(&db) && index_locked_by_this_program(&db), "an open folder is locked");
+        let stamp = Stamp::of(&db);
+        let (file, log) = (stamp.db.as_ref().expect("the file was looked at"), stamp.wal.as_ref().expect("its log was looked at"));
+        assert!(locked_by_this_program(&db), "taking a stamp gave up the lock on the folder's file");
+        assert!(index_locked_by_this_program(&db), "taking a stamp gave up the lock on the folder's index");
+        assert!(file.head.is_none() && log.head.is_none(), "neither file was opened");
+        drop(conn);
+    }
+
+    /// Anyone who can write in a folder's directory can put a link where its log
+    /// would be, leading to another folder's file. A stamp of the first folder then
+    /// leaves the locks on the second, which this program has open: by a symbolic
+    /// link and by a second name for the same file alike.
+    #[cfg(unix)]
+    #[test]
+    fn a_log_that_is_a_link_to_another_folders_file_leaves_sqlites_lock_on_that_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let open = a.join("memory.db");
+        let conn = open_folder(&open);
+        let other = b.join("memory.db");
+        std::fs::write(&other, b"x").unwrap();
+        let log = beside(&other, "-wal");
+
+        std::os::unix::fs::symlink(&open, &log).unwrap();
+        Stamp::of(&other);
+        assert!(locked_by_this_program(&open), "a log that is a symbolic link to an open folder's file took its lock");
+
+        std::fs::rename(&log, b.join("was-a-symbolic-link")).unwrap();
+        std::fs::hard_link(&open, &log).unwrap();
+        Stamp::of(&other);
+        assert!(locked_by_this_program(&open), "a log that is a second name of an open folder's file took its lock");
+        assert!(index_locked_by_this_program(&open));
+        drop(conn);
     }
 }
