@@ -574,6 +574,11 @@ fn in_agents_tree(db_path: &std::path::Path) -> bool {
 
 /// The store for this call: the named folder, else the one a read that names none
 /// goes to (see `Registry::resolve`).
+///
+/// The folder is chosen before anything is opened, and nothing stays open from one
+/// call to the next: this server answers one call at a time and keeps no connection.
+/// Choosing can read a `.geniuz-folder` by opening it, which is only safe while no
+/// folder is open in this program (see `read_dotfile`). Keep it so, or guard that read.
 fn open_for_call(reg: &Registry, params: &Value) -> Result<DatabaseManager, String> {
     let named = params.get("folder").and_then(|f| f.as_str()).map(str::trim).filter(|f| !f.is_empty());
     match named {

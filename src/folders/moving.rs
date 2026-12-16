@@ -313,7 +313,14 @@ pub(super) fn read_marker(path: &Path) -> Option<String> {
     if std::fs::symlink_metadata(path).is_ok() && may_be_another_name(path) {
         return None;
     }
-    std::fs::read_to_string(path).ok()
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    // Nor through a link put there after that look.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NOFOLLOW);
+    let mut words = String::new();
+    std::io::Read::read_to_string(&mut open.open(path).ok()?, &mut words).ok()?;
+    Some(words)
 }
 
 /// What a move says when it finds such a file.
