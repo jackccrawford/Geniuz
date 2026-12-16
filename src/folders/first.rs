@@ -96,6 +96,11 @@ pub enum FirstMove {
         memories: i64,
         /// Whether a link for older versions was left at the root.
         linked: bool,
+        /// Whether an older Geniuz made it after the first folder had moved.
+        made_again: bool,
+        /// Whether it is still called "My memory" while another folder is: its own name
+        /// couldn't be written once it had moved.
+        name_clash: bool,
     },
     /// An empty file at the root, left by an older Geniuz after the move, renamed to this.
     SetAside(PathBuf),
@@ -494,7 +499,7 @@ impl Registry {
         // Let go without moving: back in WAL mode at the root, as every Geniuz sets it.
         let give_up = |conn: Connection, why: String, backup: Option<PathBuf>| {
             drop(conn);
-            back_in_wal(&self.home, db);
+            back_in_wal(&self.home, db, BUSY_WAIT);
             FirstMove::Refused { why, backup }
         };
         let (backup, memories) = match self.back_up(&conn, db, &id) {
@@ -563,7 +568,7 @@ impl Registry {
             #[cfg(windows)]
             {
                 drop(conn);
-                back_in_wal(&self.home, db);
+                back_in_wal(&self.home, db, BUSY_WAIT);
                 return FirstMove::Refused { why, backup: kept };
             }
             #[cfg(not(windows))]
@@ -579,13 +584,15 @@ impl Registry {
             let _ = moved.execute_batch("PRAGMA journal_mode=WAL;");
         }
         // And named for what it is, where that was decided above. If the name can't be
-        // written the folder has still moved, and is reported under the name it has.
+        // written the folder has still moved, and is reported under the name it has, with
+        // the clash that leaves. A run stopped just here says nothing: `folder list` does.
         if let Some(new) = rename_to {
             if identity::replace_meta(&to, KEY_NAME, &new).is_ok() {
                 name = new;
             }
         }
-        FirstMove::Moved { uuid: id, name, from: db.to_path_buf(), to, backup, memories, linked }
+        let name_clash = made_again && name_key(&name) == name_key(DEFAULT_NAME) && self.another_named(DEFAULT_NAME, &to);
+        FirstMove::Moved { uuid: id, name, from: db.to_path_buf(), to, backup, memories, linked, made_again, name_clash }
     }
 
     /// Copy the held file, with SQLite's own backup, into [`BACKUP_DIR`], and check the
@@ -874,16 +881,24 @@ impl Registry {
 
 /// Put a root file a move gave up on back in WAL mode, as it was. Not where something
 /// other than a file stands at a name SQLite gives its log or shared memory: in WAL mode
-/// it couldn't be written at all, and as it is it still can.
-fn back_in_wal(home: &Path, db: &Path) {
+/// it couldn't be written at all, and as it is it still can. Waits up to `wait` for a
+/// program that is using it; every Geniuz that opens it later sets the mode too.
+fn back_in_wal(home: &Path, db: &Path, wait: std::time::Duration) {
     let taken = GUARDS.iter().any(|g| std::fs::symlink_metadata(home.join(g)).is_ok_and(|m| !m.is_file()));
     if taken {
         return;
     }
     if let Ok(c) = identity::open_read_write(db) {
+        let _ = c.busy_timeout(wait);
         let _ = c.execute_batch("PRAGMA journal_mode=WAL;");
     }
 }
+
+/// How long a move that gives up waits to put the file back in WAL mode.
+const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// The same where another program is known to have the file: the person is waiting for
+/// a refusal.
+const BUSY_WAIT_IN_USE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether a refusal may be another program's doing: one that has the folder open or
 /// locked, is changing the folders, or is an older Geniuz just starting. Only then is a
@@ -895,11 +910,14 @@ pub fn refused_as_in_use(why: &str) -> bool {
         .any(|words| why.contains(words))
 }
 
-impl Registry {
+impl Scan {
     /// Whether "My memory" names more than one folder: so it is after an older Geniuz
-    /// has made a first folder again, until one of the two has another name.
+    /// has made a first folder again, until one of the two has another name. The same
+    /// answer [`Registry::find`] gives, which says a blocked folder of that name first.
     pub fn first_name_clashes(&self) -> bool {
-        self.find(DEFAULT_NAME).is_err_and(|e| e.contains("More than one folder"))
+        let first = name_key(DEFAULT_NAME);
+        !self.blocked.iter().any(|b| name_key(&b.name) == first)
+            && self.folders.iter().filter(|f| name_key(&f.name) == first).count() > 1
     }
 }
 
@@ -1043,23 +1061,37 @@ pub(super) fn clear_stopped_notes(home: &Path) {
 ///    can't read), and this connection can then be the source of a backup, which SQLite
 ///    refuses from a connection in the middle of a write transaction.
 ///
+/// Refused after 1, the file is put back in WAL mode, as every Geniuz sets it.
+///
 /// `between` runs between 1 and 2: tests put another program's step there.
 pub(super) fn hold_alone(db: &Path, between: impl FnOnce()) -> Result<Connection, String> {
     let in_use = || format!("{} is open in another program, so it is left where it is.", db.display());
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .map_err(|e| format!("Couldn't open {}: {}", db.display(), e))?;
-    let mode = |conn: &Connection, sql: &str| conn.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap_or_default();
-    if !mode(&conn, "PRAGMA journal_mode=DELETE").eq_ignore_ascii_case("delete") {
+    let left_wal = conn.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get::<_, String>(0)).unwrap_or_default();
+    if !left_wal.eq_ignore_ascii_case("delete") {
         return Err(in_use());
     }
     between();
-    if !mode(&conn, "PRAGMA locking_mode=EXCLUSIVE").eq_ignore_ascii_case("exclusive") {
+    if let Err(why) = hold_out_of_wal(&conn, db) {
+        drop(conn);
+        back_in_wal(db.parent().unwrap_or(Path::new("")), db, BUSY_WAIT_IN_USE);
+        return Err(why);
+    }
+    Ok(conn)
+}
+
+/// Steps 2 to 4 of [`hold_alone`], on a connection that has left WAL mode.
+fn hold_out_of_wal(conn: &Connection, db: &Path) -> Result<(), String> {
+    let in_use = || format!("{} is open in another program, so it is left where it is.", db.display());
+    let mode = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap_or_default();
+    if !mode("PRAGMA locking_mode=EXCLUSIVE").eq_ignore_ascii_case("exclusive") {
         return Err(format!("{} can't be held alone, so it is left where it is.", db.display()));
     }
     if conn.execute_batch("BEGIN EXCLUSIVE").is_err() {
         return Err(in_use());
     }
-    if !mode(&conn, "PRAGMA journal_mode").eq_ignore_ascii_case("delete") {
+    if !mode("PRAGMA journal_mode").eq_ignore_ascii_case("delete") {
         return Err(format!(
             "{} was put back in WAL mode by another program while it was being taken, so it is left where it is.",
             db.display()
@@ -1068,7 +1100,7 @@ pub(super) fn hold_alone(db: &Path, between: impl FnOnce()) -> Result<Connection
     if conn.execute_batch("COMMIT").is_err() {
         return Err(in_use());
     }
-    Ok(conn)
+    Ok(())
 }
 
 /// Whether the plain file at the root of `home` is a second name of the noted first

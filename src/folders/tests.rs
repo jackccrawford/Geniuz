@@ -3496,7 +3496,8 @@ fn move_first_backs_up_then_moves_my_memory_with_its_identity_and_memories() {
     let (_tmp, reg, db, uuid) = root_with_a_memory();
     add_memory(&db, M2);
     let ids = memory_ids(&db);
-    let FirstMove::Moved { uuid: got, name, from, to, backup, memories, linked } = move_first(&reg) else { panic!("not moved") };
+    let FirstMove::Moved { uuid: got, name, from, to, backup, memories, linked, made_again, name_clash } = move_first(&reg) else { panic!("not moved") };
+    assert!(!made_again && !name_clash, "it is the first folder itself");
     assert_eq!(got, uuid.to_uppercase());
     assert_eq!(name, DEFAULT_NAME);
     assert_eq!(from, db);
@@ -3788,6 +3789,35 @@ fn a_refused_move_of_a_folder_made_again_leaves_its_name_as_it_was() {
     assert!(now.name.starts_with("My memory (from an older Geniuz, "), "{}", now.name);
 }
 
+/// Where its own name can't be written once it has moved, a folder made again has moved
+/// all the same: the answer says that two folders have the name, and so does the scan a
+/// list is made from, with nothing left at the root to say it of. Renamed, neither does.
+#[test]
+fn a_folder_made_again_whose_name_cant_be_written_is_moved_and_the_clash_is_told() {
+    let (_tmp, reg, root, _first_id) = root_with_a_memory();
+    moved(move_first(&reg));
+    let _ = std::fs::remove_file(&root);
+    reg.take_guards_down();
+    let again = reg.ensure_default().unwrap();
+    assert!(reg.scan().first_name_clashes());
+    Connection::open(&again)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER no_new_name BEFORE INSERT ON _meta WHEN NEW.value LIKE '%older Geniuz%'
+             BEGIN SELECT RAISE(ABORT, 'not now'); END;",
+        )
+        .unwrap();
+    let FirstMove::Moved { uuid, name, to, made_again, name_clash, .. } = move_first(&reg) else { panic!("not moved") };
+    assert!(to.is_file() && made_again && name_clash, "made again {made_again}, clash {name_clash}");
+    assert_eq!(name, DEFAULT_NAME);
+    assert!(reg.at_root().is_none());
+    assert!(reg.scan().first_name_clashes(), "a list says so too");
+    assert!(reg.find(DEFAULT_NAME).unwrap_err().contains("More than one folder"));
+    reg.rename(&uuid, "Older window").unwrap();
+    assert!(!reg.scan().first_name_clashes());
+    assert!(reg.find(DEFAULT_NAME).is_ok());
+}
+
 /// A root file an older Geniuz made after the move keeps its name when no other folder
 /// is called "My memory": the person may have renamed the first and gone on using it.
 #[test]
@@ -3800,7 +3830,9 @@ fn a_root_file_made_again_keeps_its_name_when_no_other_folder_has_it() {
     let again = reg.ensure_default().unwrap();
     add_memory(&again, M2);
     let again_id = read_identity(&again).unwrap().uuid;
-    assert_eq!(moved(move_first(&reg)).0, again_id);
+    let FirstMove::Moved { uuid: got, made_again, name_clash, .. } = move_first(&reg) else { panic!("not moved") };
+    assert_eq!(got, again_id);
+    assert!(made_again && !name_clash, "made again {made_again}, clash {name_clash}");
     assert_eq!(reg.find(DEFAULT_NAME).unwrap().uuid, again_id, "still called My memory");
     assert_eq!(reg.find("Original memory").unwrap().uuid, first_id);
 }
@@ -4041,6 +4073,32 @@ fn a_file_put_back_in_wal_mode_while_it_was_being_taken_is_not_moved() {
     }
     assert_eq!(memory_ids(&root), [M1.to_lowercase()]);
     assert_eq!(moved(move_first(&reg)).0, uuid);
+}
+
+/// Refused after it has left WAL mode, the file is put back in it. Another connection
+/// opens it in between and reads: the hold is refused after its wait, and the mode is set
+/// again once that connection has let go.
+#[test]
+fn a_file_that_cant_be_held_is_put_back_in_wal_mode() {
+    let (_tmp, _reg, root, _uuid) = root_with_a_memory();
+    let mode = || Connection::open(&root).unwrap().query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(mode(), "wal");
+    let mut letting_go = None;
+    let err = super::first::hold_alone(&root, || {
+        assert_eq!(mode(), "delete", "it has left WAL mode here");
+        let reading = Connection::open(&root).unwrap();
+        reading.execute_batch("BEGIN; SELECT count(*) FROM memories;").unwrap();
+        // Longer than the hold waits (5 s, rusqlite's own), shorter than that and the
+        // wait to put the mode back.
+        letting_go = Some(std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(7));
+            drop(reading);
+        }));
+    })
+    .unwrap_err();
+    assert!(err.contains("open in another program"), "{err}");
+    letting_go.unwrap().join().unwrap();
+    assert_eq!(mode(), "wal");
 }
 
 /// Held alone: the file is out of WAL mode, with no `-wal`, `-shm` or `-journal` beside

@@ -181,8 +181,15 @@ fn list_text(reg: &Registry, scan: &Scan, using: &Option<PathBuf>) -> String {
         lines.push(format!("? Not listed: {}", why));
     }
     // Said only where a folder is still at the root of the data directory.
-    if let Some(line) = at_root_line(reg) {
+    if let Some(line) = at_root_line(reg, scan) {
         lines.push(line);
+    }
+    // Nothing at the root, and the name is two folders' all the same: a move stopped, or
+    // unable to write, before it gave the folder an older Geniuz made a name of its own.
+    else if scan.first_name_clashes() {
+        lines.push(
+            "More than one folder is called My memory, so a keep or a read that names it is refused. `geniuz folder rename <ID> <new name>` gives one of them another name.".to_string(),
+        );
     }
     // Said only when GENIUZ_HOME puts it somewhere else, so the usual list doesn't change.
     if !same_place(reg.home(), &geniuz::default_data_dir()) {
@@ -265,7 +272,7 @@ fn list_json(reg: &Registry, scan: &Scan, using: &Option<PathBuf>) -> Result<Str
         "pending_moves": scan.pending_moves,
     });
     // Present only where a folder is still at the root of the data directory.
-    if let (Some(at), Some(line)) = (reg.at_root(), at_root_line(reg)) {
+    if let (Some(at), Some(line)) = (reg.at_root(), at_root_line(reg, scan)) {
         let (kind, path) = match at {
             AtRoot::FirstFolder(p) => ("first_folder", p),
             AtRoot::MadeAgain(p) => ("made_by_an_older_geniuz", p),
@@ -945,7 +952,7 @@ mod export_tests {
 
 /// The one line `folder list` adds where a folder is still at the root of the data
 /// directory, naming the command that gives it a directory of its own.
-fn at_root_line(reg: &Registry) -> Option<String> {
+fn at_root_line(reg: &Registry, scan: &Scan) -> Option<String> {
     Some(match reg.at_root()? {
         AtRoot::FirstFolder(_) => format!(
             "My memory, your first folder, is still at the root of the data directory, as a Geniuz before 5.3.1 left it. `{}` gives it a directory of its own.",
@@ -953,7 +960,7 @@ fn at_root_line(reg: &Registry) -> Option<String> {
         ),
         // Said only where it is so: once either of the two has another name, a keep
         // or a read that names My memory goes through.
-        AtRoot::MadeAgain(p) if reg.first_name_clashes() => format!(
+        AtRoot::MadeAgain(p) if scan.first_name_clashes() => format!(
             "{} was made by an older Geniuz that started after your first folder moved. While both are called My memory, a keep or a read that names My memory is refused. `{}` gives this one a directory and a name of its own.",
             p.display(),
             geniuz::folders::MOVE_FIRST
@@ -1015,18 +1022,18 @@ fn running_lines(report: &MoveFirstReport) -> Vec<String> {
 fn move_first_text(report: &MoveFirstReport) -> String {
     let mut lines = Vec::new();
     match &report.outcome {
-        FirstMove::Moved { uuid, name, from, to, backup, memories: n, linked } => {
+        FirstMove::Moved { uuid, name, from, to, backup, memories: n, linked, made_again, name_clash } => {
             // A folder an older Geniuz made again is named for that, with its ID: the
             // ID is not said a second time after such a name.
-            let made_again = name.ends_with(&format!("(from an older Geniuz, {})", short(uuid)));
-            let called = if made_again { name.clone() } else { format!("{} ({})", name, short(uuid)) };
+            let says_id = name.ends_with(&format!("(from an older Geniuz, {})", short(uuid)));
+            let called = if says_id { name.clone() } else { format!("{} ({})", name, short(uuid)) };
             lines.push(format!("Moved {} from {} to {}.", called, from.display(), to.display()));
             lines.push(format!("Its ID and its {} are the same, and every address into it still opens.", memories(*n)));
             lines.push(format!("A backup, checked by SQLite and holding the same {}, is at {}. It is never removed.", memories(*n), backup.display()));
             if *linked {
                 lines.push(format!("A link at {} leads older versions of Geniuz to your first folder.", from.display()));
             }
-            if made_again {
+            if *made_again {
                 lines.push("An older Geniuz made it when it started after your first folder had moved.".to_string());
                 // Only where no link stands at the old place: with one, an older Geniuz
                 // that starts again is led to the first folder and makes nothing.
@@ -1035,6 +1042,12 @@ fn move_first_text(report: &MoveFirstReport) -> String {
                         "One that starts again will make another, until every Geniuz on this computer is 5.3.1 or later.".to_string(),
                     );
                 }
+            }
+            if *name_clash {
+                lines.push(format!(
+                    "It couldn't be given a name of its own, so more than one folder is called My memory, and a keep or a read that names My memory is refused. `geniuz folder rename {} <new name>` ends that.",
+                    short(uuid)
+                ));
             }
         }
         FirstMove::SetAside(to) => lines.push(format!(
@@ -1061,9 +1074,10 @@ fn move_first_text(report: &MoveFirstReport) -> String {
 
 fn move_first_json(report: &MoveFirstReport) -> String {
     let (outcome, mut v) = match &report.outcome {
-        FirstMove::Moved { uuid, name, from, to, backup, memories, linked } => ("moved", serde_json::json!({
+        FirstMove::Moved { uuid, name, from, to, backup, memories, linked, made_again, name_clash } => ("moved", serde_json::json!({
             "uuid": uuid, "id": short(uuid), "name": name, "from": from, "to": to,
             "backup": backup, "memories": memories, "linked_for_older_versions": linked,
+            "made_by_an_older_geniuz": made_again, "name_clash": name_clash,
         })),
         FirstMove::SetAside(to) => ("set_aside", serde_json::json!({ "to": to })),
         FirstMove::Nothing => ("nothing_to_move", serde_json::json!({})),
@@ -1141,6 +1155,8 @@ mod move_first_words {
             backup: "/home/backups/first-folder-88477A9D.db".into(),
             memories: 5,
             linked: false,
+            made_again: false,
+            name_clash: false,
         };
         let text = move_first_text(&report(moved));
         assert!(text.contains("If one is a version before 5.3.1, quit it and start it again, so that it finds your first folder where it now is:"), "{text}");
@@ -1170,6 +1186,8 @@ mod move_first_words {
             backup: "/home/backups/first-folder-52D00AEF.db".into(),
             memories: 0,
             linked: false,
+            made_again: true,
+            name_clash: false,
         };
         let again = "One that starts again will make another, until every Geniuz on this computer is 5.3.1 or later.";
         let text = move_first_text(&MoveFirstReport { outcome: moved.clone(), running: Ok(Vec::new()) });
@@ -1180,9 +1198,39 @@ mod move_first_words {
         // Where a link stands at the old place, an older Geniuz that starts again is
         // led to the first folder and makes nothing, so that is not said.
         let FirstMove::Moved { uuid, name, from, to, backup, memories, .. } = moved else { unreachable!() };
-        let with_link = FirstMove::Moved { uuid, name, from, to, backup, memories, linked: true };
+        let with_link = FirstMove::Moved { uuid, name, from, to, backup, memories, linked: true, made_again: true, name_clash: false };
         let text = move_first_text(&MoveFirstReport { outcome: with_link, running: Ok(Vec::new()) });
         assert!(text.contains("leads older versions of Geniuz to your first folder") && !text.contains(again), "{text}");
+    }
+
+    /// A folder made again that keeps the name My memory, because the first has another
+    /// name, is explained just the same; and where the name could not be written and two
+    /// folders have it, that is said, with the command that ends it.
+    #[test]
+    fn a_folder_made_again_is_explained_whatever_it_is_called_and_a_clash_left_is_said() {
+        let moved = |name_clash| {
+            move_first_text(&MoveFirstReport {
+                outcome: FirstMove::Moved {
+                    uuid: "52d00aef-fc51-4403-b572-30a5966f9029".to_string(),
+                    name: "My memory".to_string(),
+                    from: "/home/memory.db".into(),
+                    to: "/home/52D00AEF-FC51-4403-B572-30A5966F9029/memory.db".into(),
+                    backup: "/home/backups/first-folder-52D00AEF.db".into(),
+                    memories: 0,
+                    linked: false,
+                    made_again: true,
+                    name_clash,
+                },
+                running: Ok(Vec::new()),
+            })
+        };
+        for text in [moved(false), moved(true)] {
+            assert!(text.starts_with("Moved My memory (52D00AEF) from "), "{text}");
+            assert!(text.contains("An older Geniuz made it when it started after your first folder had moved."), "{text}");
+            assert!(text.contains("One that starts again will make another"), "{text}");
+        }
+        assert!(!moved(false).contains("folder rename"));
+        assert!(moved(true).contains("`geniuz folder rename 52D00AEF <new name>` ends that."), "{}", moved(true));
     }
 
     /// The words that decide whether the programs running are listed after a refusal
