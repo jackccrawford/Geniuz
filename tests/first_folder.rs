@@ -249,6 +249,73 @@ fn folder_move_first_answers_as_data() {
     assert!(done["other_programs"].is_array() || done["other_programs_unknown"].is_string(), "{done}");
 }
 
+/// While two folders are called "My memory", `folder list` says so, in words and as data,
+/// whatever is at the root: the first folder, one an older Geniuz made again, or nothing.
+/// What it says of a folder made again is what the command will do with that one.
+#[test]
+fn folder_list_tells_a_clash_of_the_first_folders_name_whatever_is_at_the_root() {
+    let (t, home) = fresh();
+    as_530_left_it(&home);
+    let list = || {
+        let out = geniuz(&home, &["folder", "list", "--json"]);
+        (text(&geniuz(&home, &["folder", "list"])).0, serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap())
+    };
+    let clash = "More than one folder is called My memory, so a keep or a read that names it is refused.";
+    let file_of = |name: &str| {
+        let (_, data) = list();
+        let found = data["folders"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap_or_else(|| panic!("{name}: {data}")).clone();
+        home.join(found["uuid"].as_str().unwrap().to_uppercase()).join("memory.db")
+    };
+    // A name is read from the folder's file, where anything may have changed it.
+    let call = |db: &Path, name: &str| {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute("UPDATE _meta SET value = ?1 WHERE key = 'folder_name'", [name]).unwrap();
+    };
+    let work = file_of("Work");
+
+    // The first folder at the root, and no clash; then one.
+    let (said, data) = list();
+    assert!(!said.contains(clash) && data.get("name_clash").is_none(), "{said}{data}");
+    call(&work, "My memory");
+    let (said, data) = list();
+    assert!(said.contains(clash) && said.contains("is still at the root"), "{said}");
+    assert!(data["name_clash"]["message"].as_str().unwrap().starts_with(clash), "{data}");
+    assert!(!geniuz(&home, &["keep", "-f", "My memory", "-c", "x", "-g", "x"]).status.success(), "refused, as it says");
+
+    // Moved, the answer tells it, and so does the list with nothing at the root.
+    let out = alone(&home, &["folder", "move-first", "--json"]);
+    let done: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((&done["outcome"], &done["name_clash"], &done["made_by_an_older_geniuz"]), (&"moved".into(), &true.into(), &false.into()), "{done}");
+    assert!(done["message"].as_str().unwrap().contains(clash), "{done}");
+    let (said, data) = list();
+    assert!(said.contains(clash) && data.get("at_root").is_none() && data.get("name_clash").is_some(), "{said}{data}");
+
+    // A folder an older Geniuz made again: no link at the root, and a file there.
+    for name in ["memory.db", "memory.db-wal", "memory.db-shm", "memory.db-journal"] {
+        if std::fs::symlink_metadata(home.join(name)).is_ok() {
+            std::fs::rename(home.join(name), t.path().join(name)).unwrap();
+        }
+    }
+    assert!(geniuz(&home, &["folder", "create", "Again"]).status.success());
+    let again = file_of("Again");
+    call(&again, "Again");
+    std::fs::rename(&again, home.join("memory.db")).unwrap();
+    // Not called My memory itself: the two that are clash, and it keeps its name.
+    let (said, data) = list();
+    assert_eq!(data["at_root"]["what"], "made_by_an_older_geniuz", "{data}");
+    assert!(said.contains(clash) && said.contains("gives it a directory of its own.") && !said.contains("a name of its own"), "{said}");
+    // Called My memory, it is given a name; and the first having it too is still told.
+    call(&home.join("memory.db"), "My memory");
+    call(&work, "Work");
+    let (said, _) = list();
+    assert!(said.contains(clash) && said.contains("gives it a directory and a name of its own."), "{said}");
+    let out = alone(&home, &["folder", "move-first", "--json"]);
+    let done: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((&done["outcome"], &done["name_clash"], &done["made_by_an_older_geniuz"]), (&"moved".into(), &false.into(), &true.into()), "{done}");
+    let (said, data) = list();
+    assert!(!said.contains(clash) && data.get("name_clash").is_none() && data.get("at_root").is_none(), "{said}{data}");
+}
+
 /// A fresh data directory has no first folder. `recall` and `recent` read every folder,
 /// as --all does, and say so; every other command that reads one folder is refused in
 /// its own terms: --all is offered only where the command takes it, and where there are

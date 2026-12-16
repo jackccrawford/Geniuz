@@ -184,12 +184,8 @@ fn list_text(reg: &Registry, scan: &Scan, using: &Option<PathBuf>) -> String {
     if let Some(line) = at_root_line(reg, scan) {
         lines.push(line);
     }
-    // Nothing at the root, and the name is two folders' all the same: a move stopped, or
-    // unable to write, before it gave the folder an older Geniuz made a name of its own.
-    else if scan.first_name_clashes() {
-        lines.push(
-            "More than one folder is called My memory, so a keep or a read that names it is refused. `geniuz folder rename <ID> <new name>` gives one of them another name.".to_string(),
-        );
+    if scan.first_name_clashes() {
+        lines.push(CLASH.to_string());
     }
     // Said only when GENIUZ_HOME puts it somewhere else, so the usual list doesn't change.
     if !same_place(reg.home(), &geniuz::default_data_dir()) {
@@ -197,6 +193,10 @@ fn list_text(reg: &Registry, scan: &Scan, using: &Option<PathBuf>) -> String {
     }
     as_listed(&lines)
 }
+
+/// Said by `folder list` while "My memory" names more than one folder, whatever is at the
+/// root: an older Geniuz made a first folder again, or a name was changed in its file.
+const CLASH: &str = "More than one folder is called My memory, so a keep or a read that names it is refused. `geniuz folder rename <ID> <new name>` gives one of them another name.";
 
 /// The lines of a list as they are printed. A list names paths and gives reasons, and a
 /// path is whatever a directory or a file was called: every line is shown as a folder's
@@ -281,6 +281,10 @@ fn list_json(reg: &Registry, scan: &Scan, using: &Option<PathBuf>) -> Result<Str
         // The command is named only where it has something to do.
         let command = (kind != "empty_file_left_by_an_older_geniuz").then_some(geniuz::folders::MOVE_FIRST);
         out["at_root"] = serde_json::json!({ "what": kind, "path": path, "command": command, "message": line });
+    }
+    // Present only while it is so.
+    if scan.first_name_clashes() {
+        out["name_clash"] = serde_json::json!({ "name": "My memory", "message": CLASH });
     }
     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
 }
@@ -958,10 +962,10 @@ fn at_root_line(reg: &Registry, scan: &Scan) -> Option<String> {
             "My memory, your first folder, is still at the root of the data directory, as a Geniuz before 5.3.1 left it. `{}` gives it a directory of its own.",
             geniuz::folders::MOVE_FIRST
         ),
-        // Said only where it is so: once either of the two has another name, a keep
-        // or a read that names My memory goes through.
-        AtRoot::MadeAgain(p) if scan.first_name_clashes() => format!(
-            "{} was made by an older Geniuz that started after your first folder moved. While both are called My memory, a keep or a read that names My memory is refused. `{}` gives this one a directory and a name of its own.",
+        // What the command will do: it renames only one called My memory while another
+        // folder is. What the clash costs is said on a line of its own (see `CLASH`).
+        AtRoot::MadeAgain(p) if scan.first_name_clashes() && scan.has_the_first_name(&p) => format!(
+            "{} was made by an older Geniuz that started after your first folder moved. `{}` gives it a directory and a name of its own.",
             p.display(),
             geniuz::folders::MOVE_FIRST
         ),
@@ -1045,7 +1049,7 @@ fn move_first_text(report: &MoveFirstReport) -> String {
             }
             if *name_clash {
                 lines.push(format!(
-                    "It couldn't be given a name of its own, so more than one folder is called My memory, and a keep or a read that names My memory is refused. `geniuz folder rename {} <new name>` ends that.",
+                    "More than one folder is called My memory, so a keep or a read that names it is refused. `geniuz folder rename {} <new name>` gives this one another name.",
                     short(uuid)
                 ));
             }
@@ -1230,7 +1234,7 @@ mod move_first_words {
             assert!(text.contains("One that starts again will make another"), "{text}");
         }
         assert!(!moved(false).contains("folder rename"));
-        assert!(moved(true).contains("`geniuz folder rename 52D00AEF <new name>` ends that."), "{}", moved(true));
+        assert!(moved(true).contains("`geniuz folder rename 52D00AEF <new name>` gives this one another name."), "{}", moved(true));
     }
 
     /// The words that decide whether the programs running are listed after a refusal

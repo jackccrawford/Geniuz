@@ -98,8 +98,9 @@ pub enum FirstMove {
         linked: bool,
         /// Whether an older Geniuz made it after the first folder had moved.
         made_again: bool,
-        /// Whether it is still called "My memory" while another folder is: its own name
-        /// couldn't be written once it had moved.
+        /// Whether it is called "My memory" while another folder is too: one made again
+        /// whose own name couldn't be written once it had moved, or two folders that had
+        /// the name before.
         name_clash: bool,
     },
     /// An empty file at the root, left by an older Geniuz after the move, renamed to this.
@@ -591,7 +592,7 @@ impl Registry {
                 name = new;
             }
         }
-        let name_clash = made_again && name_key(&name) == name_key(DEFAULT_NAME) && self.another_named(DEFAULT_NAME, &to);
+        let name_clash = name_key(&name) == name_key(DEFAULT_NAME) && self.another_named(DEFAULT_NAME, &to);
         FirstMove::Moved { uuid: id, name, from: db.to_path_buf(), to, backup, memories, linked, made_again, name_clash }
     }
 
@@ -882,7 +883,8 @@ impl Registry {
 /// Put a root file a move gave up on back in WAL mode, as it was. Not where something
 /// other than a file stands at a name SQLite gives its log or shared memory: in WAL mode
 /// it couldn't be written at all, and as it is it still can. Waits up to `wait` for a
-/// program that is using it; every Geniuz that opens it later sets the mode too.
+/// program that is using it, and then leaves it: the next keep or recall sets the mode,
+/// and nothing is at risk meanwhile.
 fn back_in_wal(home: &Path, db: &Path, wait: std::time::Duration) {
     let taken = GUARDS.iter().any(|g| std::fs::symlink_metadata(home.join(g)).is_ok_and(|m| !m.is_file()));
     if taken {
@@ -896,9 +898,11 @@ fn back_in_wal(home: &Path, db: &Path, wait: std::time::Duration) {
 
 /// How long a move that gives up waits to put the file back in WAL mode.
 const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
-/// The same where another program is known to have the file: the person is waiting for
-/// a refusal.
-const BUSY_WAIT_IN_USE: std::time::Duration = std::time::Duration::from_secs(5);
+/// The same where another program is known to have the file. Short: the person is waiting
+/// for a refusal, and SQLite keeps new readers out while it waits.
+const BUSY_WAIT_IN_USE: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long the hold waits for the file once it is out of WAL mode.
+const HOLD_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether a refusal may be another program's doing: one that has the folder open or
 /// locked, is changing the folders, or is an older Geniuz just starting. Only then is a
@@ -918,6 +922,11 @@ impl Scan {
         let first = name_key(DEFAULT_NAME);
         !self.blocked.iter().any(|b| name_key(&b.name) == first)
             && self.folders.iter().filter(|f| name_key(&f.name) == first).count() > 1
+    }
+
+    /// Whether the folder whose file is `db` is called "My memory".
+    pub fn has_the_first_name(&self, db: &Path) -> bool {
+        self.folders.iter().any(|f| f.db_path == db && name_key(&f.name) == name_key(DEFAULT_NAME))
     }
 }
 
@@ -1061,13 +1070,25 @@ pub(super) fn clear_stopped_notes(home: &Path) {
 ///    can't read), and this connection can then be the source of a backup, which SQLite
 ///    refuses from a connection in the middle of a write transaction.
 ///
-/// Refused after 1, the file is put back in WAL mode, as every Geniuz sets it.
+/// Refused after 1, the file is put back in WAL mode, as every Geniuz sets it, if the
+/// other program lets go of it within a moment.
 ///
 /// `between` runs between 1 and 2: tests put another program's step there.
 pub(super) fn hold_alone(db: &Path, between: impl FnOnce()) -> Result<Connection, String> {
+    hold_alone_waiting(db, between, HOLD_WAIT, BUSY_WAIT_IN_USE)
+}
+
+/// [`hold_alone`], with its two waits given: for the file, and to put WAL mode back.
+pub(super) fn hold_alone_waiting(
+    db: &Path,
+    between: impl FnOnce(),
+    for_the_file: std::time::Duration,
+    to_put_back: std::time::Duration,
+) -> Result<Connection, String> {
     let in_use = || format!("{} is open in another program, so it is left where it is.", db.display());
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .map_err(|e| format!("Couldn't open {}: {}", db.display(), e))?;
+    conn.busy_timeout(for_the_file).map_err(|e| format!("Couldn't open {}: {}", db.display(), e))?;
     let left_wal = conn.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get::<_, String>(0)).unwrap_or_default();
     if !left_wal.eq_ignore_ascii_case("delete") {
         return Err(in_use());
@@ -1075,7 +1096,7 @@ pub(super) fn hold_alone(db: &Path, between: impl FnOnce()) -> Result<Connection
     between();
     if let Err(why) = hold_out_of_wal(&conn, db) {
         drop(conn);
-        back_in_wal(db.parent().unwrap_or(Path::new("")), db, BUSY_WAIT_IN_USE);
+        back_in_wal(db.parent().unwrap_or(Path::new("")), db, to_put_back);
         return Err(why);
     }
     Ok(conn)

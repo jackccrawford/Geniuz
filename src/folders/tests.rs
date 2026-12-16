@@ -3818,6 +3818,26 @@ fn a_folder_made_again_whose_name_cant_be_written_is_moved_and_the_clash_is_told
     assert!(reg.find(DEFAULT_NAME).is_ok());
 }
 
+/// The scan tells a clash of the name as a lookup by that name does: a blocked folder
+/// called "My memory" is said first there, as blocked, and is no clash here.
+#[test]
+fn a_blocked_folder_called_my_memory_is_not_told_as_a_clash() {
+    let (_tmp, reg, _root, _) = root_with_a_memory();
+    let mut scan = reg.scan();
+    let mut other = scan.folders[0].clone();
+    other.db_path = reg.home.join("elsewhere").join(DB_FILE);
+    scan.folders.push(other.clone());
+    assert!(scan.first_name_clashes());
+    scan.blocked.push(Blocked {
+        uuid: other.uuid.clone(),
+        name: DEFAULT_NAME.to_string(),
+        db_path: other.db_path.clone(),
+        other: other.db_path,
+        reason: "has a copy".to_string(),
+    });
+    assert!(!scan.first_name_clashes());
+}
+
 /// A root file an older Geniuz made after the move keeps its name when no other folder
 /// is called "My memory": the person may have renamed the first and gone on using it.
 #[test]
@@ -4084,18 +4104,18 @@ fn a_file_that_cant_be_held_is_put_back_in_wal_mode() {
     let mode = || Connection::open(&root).unwrap().query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0)).unwrap();
     assert_eq!(mode(), "wal");
     let mut letting_go = None;
-    let err = super::first::hold_alone(&root, || {
+    let waits = [std::time::Duration::from_millis(300), std::time::Duration::from_secs(30)];
+    let between = || {
         assert_eq!(mode(), "delete", "it has left WAL mode here");
         let reading = Connection::open(&root).unwrap();
         reading.execute_batch("BEGIN; SELECT count(*) FROM memories;").unwrap();
-        // Longer than the hold waits (5 s, rusqlite's own), shorter than that and the
-        // wait to put the mode back.
+        // Far longer than the hold waits here, far shorter than the wait to put it back.
         letting_go = Some(std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(7));
+            std::thread::sleep(std::time::Duration::from_secs(3));
             drop(reading);
         }));
-    })
-    .unwrap_err();
+    };
+    let err = super::first::hold_alone_waiting(&root, between, waits[0], waits[1]).unwrap_err();
     assert!(err.contains("open in another program"), "{err}");
     letting_go.unwrap().join().unwrap();
     assert_eq!(mode(), "wal");
