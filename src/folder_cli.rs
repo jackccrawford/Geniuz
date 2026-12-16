@@ -1,7 +1,7 @@
 //! `geniuz folder`: the command-line face of the folder registry.
 
 use crate::cli::FolderCommand;
-use geniuz::folders::{Checked, Folder, Registry, Scan};
+use geniuz::folders::{AtRoot, Checked, FirstMove, Folder, MoveFirstReport, Registry, Scan};
 use std::path::PathBuf;
 
 const CLIPPED: usize = 200;
@@ -98,6 +98,7 @@ pub fn run(cmd: FolderCommand) -> Result<String, String> {
             let f = reg.set_pinned(&name, false)?;
             Ok(format!("Unpinned {}.", f.name))
         }
+        FolderCommand::MoveFirst { json } => move_first(&reg, json),
         FolderCommand::Restore { name } => {
             let f = reg.restore(&name)?;
             Ok(format!("Restored {}.", f.name))
@@ -179,12 +180,23 @@ fn list_text(reg: &Registry, scan: &Scan, using: &Option<PathBuf>) -> String {
     for (_, why) in &scan.unreadable {
         lines.push(format!("? Not listed: {}", why));
     }
+    // Said only where a folder is still at the root of the data directory.
+    if let Some(line) = at_root_line(reg, scan) {
+        lines.push(line);
+    }
+    if scan.first_name_clashes() {
+        lines.push(CLASH.to_string());
+    }
     // Said only when GENIUZ_HOME puts it somewhere else, so the usual list doesn't change.
     if !same_place(reg.home(), &geniuz::default_data_dir()) {
         lines.push(format!("Data directory: {} (from GENIUZ_HOME)", data_dir(reg).display()));
     }
     as_listed(&lines)
 }
+
+/// Said by `folder list` while "My memory" names more than one folder, whatever is at the
+/// root: an older Geniuz made a first folder again, or a name was changed in its file.
+const CLASH: &str = "More than one folder is called My memory, so a keep or a read that names it is refused. `geniuz folder rename <ID> <new name>` gives one of them another name.";
 
 /// The lines of a list as they are printed. A list names paths and gives reasons, and a
 /// path is whatever a directory or a file was called: every line is shown as a folder's
@@ -249,7 +261,7 @@ fn list_json(reg: &Registry, scan: &Scan, using: &Option<PathBuf>) -> Result<Str
         .iter()
         .map(|(path, why)| serde_json::json!({ "path": path, "reason": why }))
         .collect();
-    serde_json::to_string_pretty(&serde_json::json!({
+    let mut out = serde_json::json!({
         "folders": folders,
         "blocked": blocked,
         "unavailable": scan.unavailable,
@@ -258,8 +270,23 @@ fn list_json(reg: &Registry, scan: &Scan, using: &Option<PathBuf>) -> Result<Str
         "unreadable": unreadable,
         "data_dir": data_dir(reg),
         "pending_moves": scan.pending_moves,
-    }))
-    .map_err(|e| e.to_string())
+    });
+    // Present only where a folder is still at the root of the data directory.
+    if let (Some(at), Some(line)) = (reg.at_root(), at_root_line(reg, scan)) {
+        let (kind, path) = match at {
+            AtRoot::FirstFolder(p) => ("first_folder", p),
+            AtRoot::MadeAgain(p) => ("made_by_an_older_geniuz", p),
+            AtRoot::Empty(p) => ("empty_file_left_by_an_older_geniuz", p),
+        };
+        // The command is named only where it has something to do.
+        let command = (kind != "empty_file_left_by_an_older_geniuz").then_some(geniuz::folders::MOVE_FIRST);
+        out["at_root"] = serde_json::json!({ "what": kind, "path": path, "command": command, "message": line });
+    }
+    // Present only while it is so.
+    if scan.first_name_clashes() {
+        out["name_clash"] = serde_json::json!({ "name": "My memory", "message": CLASH });
+    }
+    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
 }
 
 fn folder_json(f: &Folder, using: bool) -> serde_json::Value {
@@ -924,5 +951,346 @@ mod export_tests {
         assert!(text.contains("dri\u{FFFD}[2Jve\u{FFFD}? Not listed: made up\u{FFFD}? Not listed: and another") && text.contains("ho\u{FFFD}]0;title\u{FFFD}me (from GENIUZ_HOME)"), "{text:?}");
         assert!(!text.contains('\u{2028}'), "{text:?}");
         assert_eq!(text.lines().count(), 4, "one line each, as before: {text:?}");
+    }
+}
+
+/// The one line `folder list` adds where a folder is still at the root of the data
+/// directory, naming the command that gives it a directory of its own.
+fn at_root_line(reg: &Registry, scan: &Scan) -> Option<String> {
+    Some(match reg.at_root()? {
+        AtRoot::FirstFolder(p) => format!(
+            "{} is still at the root of the data directory, as a Geniuz before 5.3.1 left it. `{}` gives it a directory of its own.",
+            scan.name_of(&p).map(|name| format!("{name}, your first folder,")).unwrap_or_else(|| "Your first folder".to_string()),
+            geniuz::folders::MOVE_FIRST
+        ),
+        // What the command will do: it renames only one called My memory while another
+        // folder is. What the clash costs is said on a line of its own (see `CLASH`).
+        AtRoot::MadeAgain(p) if scan.first_name_clashes() && scan.has_the_first_name(&p) => format!(
+            "{} was made by an older Geniuz that started after your first folder moved. `{}` gives it a directory and a name of its own.",
+            p.display(),
+            geniuz::folders::MOVE_FIRST
+        ),
+        AtRoot::MadeAgain(p) => format!(
+            "{} was made by an older Geniuz that started after your first folder moved. `{}` gives it a directory of its own.",
+            p.display(),
+            geniuz::folders::MOVE_FIRST
+        ),
+        AtRoot::Empty(p) => format!(
+            "{} is an empty file an older Geniuz left after your first folder moved. It holds nothing, and is set aside within a few seconds.",
+            p.display()
+        ),
+    })
+}
+
+/// `folder move-first`: what was done, in words or as data. Refused, it exits 1.
+fn move_first(reg: &Registry, json: bool) -> Result<String, String> {
+    let report = reg.move_first();
+    let refused = matches!(report.outcome, FirstMove::Refused { .. });
+    let text = if json { move_first_json(&report) } else { move_first_text(&report) };
+    if refused {
+        if json {
+            println!("{}", text);
+            return Err("Nothing was moved.".to_string());
+        }
+        return Err(text);
+    }
+    Ok(text)
+}
+
+/// The other Geniuz programs running, said for what happened. After a move, one from
+/// before 5.3.1 is to be started again. After a refusal nothing is to be done to them
+/// on that account: they are named as what may have the folder open, where that is why
+/// it was refused, unless the refusal named them itself, and then nothing is said twice.
+/// A refusal for any other reason says nothing of them.
+fn running_lines(report: &MoveFirstReport) -> Vec<String> {
+    let said = match &report.outcome {
+        FirstMove::Moved { .. } => {
+            "Other Geniuz programs are running. If one is a version before 5.3.1, quit it and start it again, so that it finds your first folder where it now is:"
+        }
+        FirstMove::Refused { why, .. } if why.starts_with(geniuz::folders::OTHERS_RUNNING) => return Vec::new(),
+        FirstMove::Refused { why, .. } if geniuz::folders::refused_as_in_use(why) => {
+            "These Geniuz programs are running, in case one of them is why:"
+        }
+        _ => return Vec::new(),
+    };
+    match &report.running {
+        Ok(list) if list.is_empty() => Vec::new(),
+        Ok(list) => {
+            let mut lines = vec![said.to_string()];
+            lines.extend(list.iter().map(|r| format!("  {} (process {})", r.program, r.pid)));
+            lines
+        }
+        Err(why) => vec![format!("Couldn't list the other programs running: {}", why)],
+    }
+}
+
+fn move_first_text(report: &MoveFirstReport) -> String {
+    let mut lines = Vec::new();
+    match &report.outcome {
+        FirstMove::Moved { uuid, name, from, to, backup, memories: n, linked, made_again, name_clash } => {
+            // A folder an older Geniuz made again is named for that, with its ID: the
+            // ID is not said a second time after such a name.
+            let says_id = name.ends_with(&format!("(from an older Geniuz, {})", short(uuid)));
+            let called = if says_id { name.clone() } else { format!("{} ({})", name, short(uuid)) };
+            lines.push(format!("Moved {} from {} to {}.", called, from.display(), to.display()));
+            lines.push(format!("Its ID and its {} are the same, and so is every address into it.", memories(*n)));
+            lines.push(format!("A backup, checked by SQLite and holding the same {}, is at {}. It is never removed.", memories(*n), backup.display()));
+            if *linked {
+                lines.push(format!("A link at {} leads older versions of Geniuz to your first folder.", from.display()));
+            }
+            if *made_again {
+                lines.push("An older Geniuz made it when it started after your first folder had moved.".to_string());
+                // Only where no link stands at the old place: with one, an older Geniuz
+                // that starts again is led to the first folder and makes nothing.
+                if !*linked {
+                    lines.push(
+                        "One that starts again will make another, until every Geniuz on this computer is 5.3.1 or later.".to_string(),
+                    );
+                }
+            }
+            if *name_clash {
+                lines.push(format!(
+                    "More than one folder is called My memory, so a keep or a read that names it is refused. `geniuz folder rename {} <new name>` gives this one another name.",
+                    short(uuid)
+                ));
+            }
+        }
+        FirstMove::SetAside(to) => lines.push(format!(
+            "An empty memory.db an older Geniuz left at the root was renamed {}. Nothing was in it.",
+            to.display()
+        )),
+        FirstMove::Nothing => lines.push("There is no first folder at the root of the data directory, so there is nothing to move.".to_string()),
+        FirstMove::Already { uuid, at } => lines.push(format!(
+            "Your first folder ({}) already has a directory of its own, at {}. Nothing was changed.",
+            short(uuid),
+            at.display()
+        )),
+        FirstMove::Refused { why, backup } => {
+            lines.push(why.clone());
+            if let Some(b) = backup {
+                lines.push(format!("A backup was made first, and is kept at {}.", b.display()));
+            }
+        }
+    }
+    // Said where something was moved or tried: where nothing needed moving it is noise.
+    lines.extend(running_lines(report));
+    as_listed(&lines)
+}
+
+fn move_first_json(report: &MoveFirstReport) -> String {
+    let (outcome, mut v) = match &report.outcome {
+        FirstMove::Moved { uuid, name, from, to, backup, memories, linked, made_again, name_clash } => ("moved", serde_json::json!({
+            "uuid": uuid, "id": short(uuid), "name": name, "from": from, "to": to,
+            "backup": backup, "memories": memories, "linked_for_older_versions": linked,
+            "made_by_an_older_geniuz": made_again, "shares_its_name": name_clash,
+        })),
+        FirstMove::SetAside(to) => ("set_aside", serde_json::json!({ "to": to })),
+        FirstMove::Nothing => ("nothing_to_move", serde_json::json!({})),
+        FirstMove::Already { uuid, at } => ("already_moved", serde_json::json!({ "uuid": uuid, "id": short(uuid), "path": at })),
+        FirstMove::Refused { why, backup } => ("refused", serde_json::json!({ "reason": why, "backup": backup })),
+    };
+    v["ok"] = serde_json::json!(outcome != "refused");
+    v["action"] = serde_json::json!("move-first");
+    v["outcome"] = serde_json::json!(outcome);
+    v["message"] = serde_json::json!(move_first_text(report));
+    match &report.running {
+        Ok(list) => {
+            v["other_programs"] = serde_json::json!(list.iter().map(|r| serde_json::json!({ "pid": r.pid, "program": r.program })).collect::<Vec<_>>());
+        }
+        Err(why) => {
+            v["other_programs"] = serde_json::Value::Null;
+            v["other_programs_unknown"] = serde_json::json!(why);
+        }
+    }
+    serde_json::to_string_pretty(&v).unwrap_or_default()
+}
+
+fn short(uuid: &str) -> String {
+    uuid.chars().take(8).collect::<String>().to_uppercase()
+}
+
+#[cfg(test)]
+mod move_first_words {
+    use super::*;
+    use geniuz::folders::Running;
+
+    fn report(outcome: FirstMove) -> MoveFirstReport {
+        let running = vec![
+            Running { pid: 8408, program: "geniuz-dashboard.exe".to_string() },
+            Running { pid: 52570, program: "geniuz mcp serve".to_string() },
+        ];
+        MoveFirstReport { outcome, running: Ok(running) }
+    }
+
+    /// A refusal that names the programs in the way says it once. It did say it twice,
+    /// and the second time told the person to start an older program again "once this
+    /// is done", as if the move were going ahead (seen on Windows with the window open).
+    #[test]
+    fn a_refusal_that_names_the_programs_running_says_it_once() {
+        let why = format!(
+            "{}: geniuz-dashboard.exe (process 8408), geniuz mcp serve (process 52570). Quit them, then run this again. Nothing was moved.",
+            geniuz::folders::OTHERS_RUNNING
+        );
+        let text = move_first_text(&report(FirstMove::Refused { why: why.clone(), backup: None }));
+        assert_eq!(text, why);
+    }
+
+    /// Refused for any other reason, the programs running are named as what may have
+    /// the folder open, and nobody is told to start anything again.
+    #[test]
+    fn another_refusal_names_the_programs_as_what_may_have_it_open() {
+        let why = "/home/memory.db is open in another program, so it is left where it is. Nothing was moved.".to_string();
+        let text = move_first_text(&report(FirstMove::Refused { why: why.clone(), backup: None }));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], why);
+        assert_eq!(lines[1], "These Geniuz programs are running, in case one of them is why:");
+        assert_eq!(lines[2..], ["  geniuz-dashboard.exe (process 8408)", "  geniuz mcp serve (process 52570)"]);
+        assert!(!text.contains("start it again"), "{text}");
+    }
+
+    /// After a move, an older program still running is to be started again, and that is
+    /// said as something to do now.
+    #[test]
+    fn after_a_move_an_older_program_is_to_be_started_again() {
+        let moved = FirstMove::Moved {
+            uuid: "88477a9d-5bce-4740-8c21-bfca93543aed".to_string(),
+            name: "My memory".to_string(),
+            from: "/home/memory.db".into(),
+            to: "/home/88477A9D-5BCE-4740-8C21-BFCA93543AED/memory.db".into(),
+            backup: "/home/backups/first-folder-88477A9D.db".into(),
+            memories: 5,
+            linked: false,
+            made_again: false,
+            name_clash: false,
+        };
+        let text = move_first_text(&report(moved));
+        assert!(text.contains("If one is a version before 5.3.1, quit it and start it again, so that it finds your first folder where it now is:"), "{text}");
+        assert!(text.ends_with("  geniuz mcp serve (process 52570)"), "{text}");
+        assert!(!text.contains("once this is done"), "{text}");
+    }
+
+    /// The message in the JSON is the whole of what a person is told: what to do about a
+    /// Geniuz still running too, which the list of programs alone doesn't say. And a line
+    /// separator in a path starts no line of its own.
+    #[test]
+    fn the_json_message_says_all_a_person_is_told_and_a_path_starts_no_line() {
+        let moved = report(FirstMove::Moved {
+            uuid: "88477a9d-5bce-4740-8c21-bfca93543aed".to_string(),
+            name: "My memory".to_string(),
+            from: "/ho\u{2028}me\u{2029}/memory.db".into(),
+            to: "/home/88477A9D-5BCE-4740-8C21-BFCA93543AED/memory.db".into(),
+            backup: "/home/backups/first-folder-88477A9D.db".into(),
+            memories: 5,
+            linked: true,
+            made_again: false,
+            name_clash: false,
+        });
+        let text = move_first_text(&moved);
+        assert!(text.contains("/ho\u{FFFD}me\u{FFFD}/memory.db") && !text.contains(['\u{2028}', '\u{2029}']), "{text}");
+        let json: serde_json::Value = serde_json::from_str(&move_first_json(&moved)).unwrap();
+        assert_eq!(json["message"], text.as_str());
+        assert!(text.contains("quit it and start it again"), "{text}");
+    }
+
+    /// A refusal that has nothing to do with another program says nothing of the
+    /// programs running: named beside it, they read as its cause.
+    #[test]
+    fn a_refusal_for_another_reason_says_nothing_of_the_programs_running() {
+        let why = "/home/memory.db has no folder ID, so it is left where it is.".to_string();
+        let text = move_first_text(&report(FirstMove::Refused { why: why.clone(), backup: None }));
+        assert_eq!(text, why);
+    }
+
+    /// A folder an older Geniuz made again is moved under a name that carries its ID,
+    /// which is then not said twice, and the person is told why it was there and that
+    /// another may come.
+    #[test]
+    fn a_folder_an_older_geniuz_made_again_is_named_once_and_explained() {
+        let moved = FirstMove::Moved {
+            uuid: "52d00aef-fc51-4403-b572-30a5966f9029".to_string(),
+            name: "My memory (from an older Geniuz, 52D00AEF)".to_string(),
+            from: "/home/memory.db".into(),
+            to: "/home/52D00AEF-FC51-4403-B572-30A5966F9029/memory.db".into(),
+            backup: "/home/backups/first-folder-52D00AEF.db".into(),
+            memories: 0,
+            linked: false,
+            made_again: true,
+            name_clash: false,
+        };
+        let again = "One that starts again will make another, until every Geniuz on this computer is 5.3.1 or later.";
+        let text = move_first_text(&MoveFirstReport { outcome: moved.clone(), running: Ok(Vec::new()) });
+        let first = text.lines().next().unwrap();
+        assert_eq!(first, "Moved My memory (from an older Geniuz, 52D00AEF) from /home/memory.db to /home/52D00AEF-FC51-4403-B572-30A5966F9029/memory.db.");
+        assert!(text.contains("An older Geniuz made it when it started after your first folder had moved."), "{text}");
+        assert!(text.contains(again), "{text}");
+        // Where a link stands at the old place, an older Geniuz that starts again is
+        // led to the first folder and makes nothing, so that is not said.
+        let FirstMove::Moved { uuid, name, from, to, backup, memories, .. } = moved else { unreachable!() };
+        let with_link = FirstMove::Moved { uuid, name, from, to, backup, memories, linked: true, made_again: true, name_clash: false };
+        let text = move_first_text(&MoveFirstReport { outcome: with_link, running: Ok(Vec::new()) });
+        assert!(text.contains("leads older versions of Geniuz to your first folder") && !text.contains(again), "{text}");
+    }
+
+    /// A folder made again that keeps the name My memory, because the first has another
+    /// name, is explained just the same; and where the name could not be written and two
+    /// folders have it, that is said, with the command that ends it.
+    #[test]
+    fn a_folder_made_again_is_explained_whatever_it_is_called_and_a_clash_left_is_said() {
+        let moved = |name_clash| {
+            move_first_text(&MoveFirstReport {
+                outcome: FirstMove::Moved {
+                    uuid: "52d00aef-fc51-4403-b572-30a5966f9029".to_string(),
+                    name: "My memory".to_string(),
+                    from: "/home/memory.db".into(),
+                    to: "/home/52D00AEF-FC51-4403-B572-30A5966F9029/memory.db".into(),
+                    backup: "/home/backups/first-folder-52D00AEF.db".into(),
+                    memories: 0,
+                    linked: false,
+                    made_again: true,
+                    name_clash,
+                },
+                running: Ok(Vec::new()),
+            })
+        };
+        for text in [moved(false), moved(true)] {
+            assert!(text.starts_with("Moved My memory (52D00AEF) from "), "{text}");
+            assert!(text.contains("An older Geniuz made it when it started after your first folder had moved."), "{text}");
+            assert!(text.contains("One that starts again will make another"), "{text}");
+        }
+        assert!(!moved(false).contains("folder rename"));
+        assert!(moved(true).contains("`geniuz folder rename 52D00AEF <new name>` gives this one another name."), "{}", moved(true));
+    }
+
+    /// The words that decide whether the programs running are listed after a refusal
+    /// are read from the refusals themselves: each kind that may be another program's
+    /// doing is caught, and one about something else is not.
+    #[test]
+    fn the_refusals_that_may_be_another_programs_doing_are_told_from_the_rest() {
+        for why in [
+            "/home/memory.db is open in another program, so it is left where it is. Nothing was moved.",
+            "/home/memory.db was put back in WAL mode by another program while it was being taken, so it is left where it is.",
+            "Another program is changing the folders just now. Nothing was moved; try again in a moment.",
+            "Couldn't save name: database is locked Nothing was moved.",
+            "/home/memory.db can't be held alone, so it is left where it is. Nothing was moved.",
+            "/home/memory.db is an empty file made a moment ago, perhaps by an older Geniuz starting now. Nothing was moved; run this again in a few seconds.",
+        ] {
+            assert!(geniuz::folders::refused_as_in_use(why), "{why}");
+        }
+        for why in [
+            "/home/memory.db has no folder ID, so it is left where it is.",
+            "/home/X is already there, so the folder at /home/memory.db stays where it is. Nothing was moved.",
+            "The backup couldn't be made: disk full Nothing was moved.",
+        ] {
+            assert!(!geniuz::folders::refused_as_in_use(why), "{why}");
+        }
+    }
+
+    /// Where nothing needed moving, the programs running are not mentioned.
+    #[test]
+    fn where_nothing_was_moved_or_tried_the_programs_running_are_not_named() {
+        for outcome in [FirstMove::Nothing, FirstMove::Already { uuid: "88477a9d".to_string(), at: "/home/x/memory.db".into() }] {
+            let text = move_first_text(&report(outcome));
+            assert!(!text.contains("process 8408"), "{text}");
+        }
     }
 }

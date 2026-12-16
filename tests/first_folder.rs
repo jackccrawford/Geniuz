@@ -28,6 +28,16 @@ fn geniuz(home: &Path, args: &[&str]) -> Output {
     command(home, args).output().unwrap()
 }
 
+/// `folder move-first` as if no other Geniuz program were running. The tests in this
+/// file run the program several at a time, and the computer that runs them may have
+/// Geniuz running too: on Windows, where the command refuses while any other runs, that
+/// would decide these tests. The variable is read only by a build made for testing
+/// (`debug_assertions`), never by a release. The refusal itself is tested in the
+/// library, with the list given (`other_geniuz_programs_stop_the_move_only_where_there_is_no_link`).
+fn alone(home: &Path, args: &[&str]) -> Output {
+    command(home, args).env("GENIUZ_TEST_NO_OTHER_PROGRAMS", "1").output().unwrap()
+}
+
 fn text(out: &Output) -> (String, String) {
     (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
@@ -138,6 +148,222 @@ fn a_data_directory_from_5_3_0_keeps_its_first_folder_where_it_is() {
     after.retain(|n| !before.contains(n) && !["memory.db-wal", "memory.db-shm", "registry.lock", "run"].contains(&n.as_str()));
     assert!(after.is_empty(), "made beside it: {after:?}");
     assert!(!home.join("first-folder").exists());
+}
+
+/// `folder list` says, only where the first folder is still at the root, that it is, and
+/// names the command; `folder move-first` backs it up and moves it, says so in words or
+/// as data, and run again says there is nothing more to do. Reads that name no folder,
+/// addresses and keeps by name all reach it where it went.
+#[test]
+fn folder_move_first_moves_my_memory_when_a_person_asks() {
+    let (_t, home) = fresh();
+    let address = as_530_left_it(&home);
+    let id_short = address.split(':').next().unwrap().to_string();
+    let root = home.join("memory.db");
+
+    let (list, _) = text(&geniuz(&home, &["folder", "list"]));
+    assert!(list.contains("My memory, your first folder, is still at the root") && list.contains("`geniuz folder move-first`"), "{list}");
+    let out = geniuz(&home, &["folder", "list", "--json"]);
+    let listed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(listed["at_root"]["what"], "first_folder", "{listed}");
+    assert_eq!(listed["at_root"]["command"], "geniuz folder move-first");
+    assert!(std::fs::symlink_metadata(&root).unwrap().is_file(), "a list moved nothing");
+
+    let out = alone(&home, &["folder", "move-first"]);
+    let (said, err) = text(&out);
+    assert!(out.status.success(), "{said}{err}");
+    assert!(said.starts_with(&format!("Moved My memory ({id_short}) from ")), "{said}");
+    assert!(said.contains("A backup, checked by SQLite and holding the same 1 memory, is at ") && said.contains("never removed"), "{said}");
+    let id = std::fs::read_to_string(home.join("first-folder")).unwrap().trim().to_string();
+    let moved = home.join(&id).join("memory.db");
+    assert!(moved.is_file());
+    let backups: Vec<_> = std::fs::read_dir(home.join("backups")).unwrap().flatten().map(|e| e.path()).collect();
+    assert_eq!(backups.len(), 1);
+    assert!(said.contains(&*backups[0].display().to_string()), "{said}");
+    #[cfg(unix)]
+    assert_eq!(std::fs::read_link(&root).unwrap(), Path::new(&id).join("memory.db"), "a link for older versions");
+    #[cfg(not(unix))]
+    assert!(!root.exists());
+
+    // No line in the list now, and none in its data.
+    let (list, _) = text(&geniuz(&home, &["folder", "list"]));
+    assert!(!list.contains("move-first") && list.contains(&format!("{id_short} | My memory | 1 memory")), "{list}");
+    let out = geniuz(&home, &["folder", "list", "--json"]);
+    let listed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(listed.get("at_root").is_none(), "{listed}");
+
+    // As before the move: a read that names no folder, an address, a keep by name.
+    let (recall, _) = text(&geniuz(&home, &["recall"]));
+    assert!(recall.contains("plan: harbor survey") && !recall.contains("folders"), "{recall}");
+    let (opened, _) = text(&geniuz(&home, &["recall", &address]));
+    assert!(opened.contains("The harbor survey is due in March."), "{opened}");
+    let out = geniuz(&home, &["keep", "-f", "My memory", "-c", "Survey moved to April.", "-g", "plan: survey date"]);
+    assert!(out.status.success() && text(&out).0.contains(&id_short), "{:?}", text(&out));
+
+    // Run again: nothing to do, said, exit 0, nothing changed.
+    let out = alone(&home, &["folder", "move-first", "--json"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let again: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(again["ok"], true);
+    assert_eq!(again["outcome"], "already_moved");
+    assert_eq!(again["uuid"], id.as_str());
+    assert_eq!(std::fs::read_dir(home.join("backups")).unwrap().count(), 1, "no second backup");
+    let (said, _) = text(&alone(&home, &["folder", "move-first"]));
+    assert!(said.starts_with("Your first folder") && said.contains("already has a directory of its own"), "{said}");
+}
+
+/// `folder move-first --json` on a data directory with the first folder at the root: the
+/// same as data. With none, it says there is nothing to move. Refused, it exits 1, with
+/// the reason in the data and a line on stderr.
+#[test]
+fn folder_move_first_answers_as_data() {
+    let (_t, home) = fresh();
+    let out = alone(&home, &["folder", "move-first", "--json"]);
+    assert!(out.status.success());
+    let none: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(none["outcome"], "nothing_to_move");
+    assert!(!home.join("backups").exists());
+
+    as_530_left_it(&home);
+    // Where the backups go is taken: refused, and nothing moves.
+    std::fs::write(home.join("backups"), "someone's").unwrap();
+    let out = alone(&home, &["folder", "move-first", "--json"]);
+    assert!(!out.status.success());
+    let refused: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(refused["ok"], false);
+    assert_eq!(refused["outcome"], "refused");
+    assert!(refused["reason"].as_str().unwrap().contains("backup couldn't be made"), "{refused}");
+    assert!(text(&out).1.contains("Nothing was moved"), "{:?}", text(&out));
+    assert!(std::fs::symlink_metadata(home.join("memory.db")).unwrap().is_file());
+    std::fs::remove_file(home.join("backups")).unwrap();
+
+    let out = alone(&home, &["folder", "move-first", "--json"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let done: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(done["ok"], true);
+    assert_eq!(done["outcome"], "moved");
+    assert_eq!(done["memories"], 1);
+    assert_eq!(done["name"], "My memory");
+    assert!(std::path::Path::new(done["backup"].as_str().unwrap()).is_file());
+    assert!(std::path::Path::new(done["to"].as_str().unwrap()).is_file());
+    assert!(done["other_programs"].is_array() || done["other_programs_unknown"].is_string(), "{done}");
+}
+
+/// While two folders are called "My memory", `folder list` says so, in words and as data,
+/// whatever is at the root: the first folder, one an older Geniuz made again, or nothing.
+/// What it says of a folder made again is what the command will do with that one.
+#[test]
+fn folder_list_tells_a_clash_of_the_first_folders_name_whatever_is_at_the_root() {
+    let (t, home) = fresh();
+    as_530_left_it(&home);
+    let list = || {
+        let out = geniuz(&home, &["folder", "list", "--json"]);
+        (text(&geniuz(&home, &["folder", "list"])).0, serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap())
+    };
+    let clash = "More than one folder is called My memory, so a keep or a read that names it is refused.";
+    let file_of = |name: &str| {
+        let (_, data) = list();
+        let found = data["folders"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap_or_else(|| panic!("{name}: {data}")).clone();
+        home.join(found["uuid"].as_str().unwrap().to_uppercase()).join("memory.db")
+    };
+    // A name is read from the folder's file, where anything may have changed it.
+    let call = |db: &Path, name: &str| {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute("UPDATE _meta SET value = ?1 WHERE key = 'folder_name'", [name]).unwrap();
+    };
+    let work = file_of("Work");
+
+    // The first folder at the root, and no clash; then one.
+    let (said, data) = list();
+    assert!(!said.contains(clash) && data.get("name_clash").is_none(), "{said}{data}");
+    call(&work, "My memory");
+    let (said, data) = list();
+    assert!(said.contains(clash) && said.contains("is still at the root"), "{said}");
+    assert!(data["name_clash"]["message"].as_str().unwrap().starts_with(clash), "{data}");
+    assert!(!geniuz(&home, &["keep", "-f", "My memory", "-c", "x", "-g", "x"]).status.success(), "refused, as it says");
+
+    // Moved, the answer tells it, and so does the list with nothing at the root.
+    let out = alone(&home, &["folder", "move-first", "--json"]);
+    let done: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((&done["outcome"], &done["shares_its_name"], &done["made_by_an_older_geniuz"]), (&"moved".into(), &true.into(), &false.into()), "{done}");
+    assert!(done["message"].as_str().unwrap().contains(clash), "{done}");
+    let (said, data) = list();
+    assert!(said.contains(clash) && data.get("at_root").is_none() && data.get("name_clash").is_some(), "{said}{data}");
+
+    // A folder an older Geniuz made again: no link at the root, and a file there.
+    for name in ["memory.db", "memory.db-wal", "memory.db-shm", "memory.db-journal"] {
+        if std::fs::symlink_metadata(home.join(name)).is_ok() {
+            std::fs::rename(home.join(name), t.path().join(name)).unwrap();
+        }
+    }
+    assert!(geniuz(&home, &["folder", "create", "Again"]).status.success());
+    let again = file_of("Again");
+    call(&again, "Again");
+    std::fs::rename(&again, home.join("memory.db")).unwrap();
+    // Not called My memory itself: the two that are clash, and it keeps its name.
+    let (said, data) = list();
+    assert_eq!(data["at_root"]["what"], "made_by_an_older_geniuz", "{data}");
+    assert!(said.contains(clash) && said.contains("gives it a directory of its own.") && !said.contains("a name of its own"), "{said}");
+    // Called My memory, it is given a name; and the first having it too is still told.
+    call(&home.join("memory.db"), "My memory");
+    call(&work, "Work");
+    let (said, _) = list();
+    assert!(said.contains(clash) && said.contains("gives it a directory and a name of its own."), "{said}");
+    let out = alone(&home, &["folder", "move-first", "--json"]);
+    let done: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((&done["outcome"], &done["shares_its_name"], &done["made_by_an_older_geniuz"]), (&"moved".into(), &false.into(), &true.into()), "{done}");
+    let (said, data) = list();
+    assert!(!said.contains(clash) && data.get("name_clash").is_none() && data.get("at_root").is_none(), "{said}{data}");
+}
+
+/// A copy of the first folder's file put in the data directory by hand blocks the folder,
+/// for being in two places. That is no clash of names: neither the move nor the list says
+/// it is, and no rename, which would be refused, is offered.
+#[test]
+fn a_copy_of_the_first_folder_is_not_told_as_a_clash_of_names() {
+    let (_t, home) = fresh();
+    as_530_left_it(&home);
+    std::fs::create_dir(home.join("my-copy")).unwrap();
+    std::fs::copy(home.join("memory.db"), home.join("my-copy").join("memory.db")).unwrap();
+    let out = alone(&home, &["folder", "move-first", "--json"]);
+    let done: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((&done["outcome"], &done["shares_its_name"]), (&"moved".into(), &false.into()), "{done}");
+    assert!(!done["message"].as_str().unwrap().contains("folder rename"), "{done}");
+    let (said, _) = text(&geniuz(&home, &["folder", "list"]));
+    assert!(said.contains("! Blocked: My memory") && !said.contains("More than one folder is called"), "{said}");
+}
+
+/// Two other folders share the name "My memory", and the one that moves has another: the
+/// answer is about the one that moved, and the list tells the clash of the others.
+#[test]
+fn a_clash_between_other_folders_is_not_told_of_the_one_that_moved() {
+    let (_t, home) = fresh();
+    as_530_left_it(&home);
+    let out = geniuz(&home, &["folder", "create", "Second"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let call = |db: &Path, name: &str| {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute("UPDATE _meta SET value = ?1 WHERE key = 'folder_name'", [name]).unwrap();
+    };
+    for dir in std::fs::read_dir(&home).unwrap().flatten().map(|e| e.path()).filter(|p| p.join("memory.db").is_file()) {
+        call(&dir.join("memory.db"), "My memory");
+    }
+    call(&home.join("memory.db"), "Journal");
+    let out = alone(&home, &["folder", "move-first", "--json"]);
+    let done: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((&done["outcome"], &done["name"], &done["shares_its_name"]), (&"moved".into(), &"Journal".into(), &false.into()), "{done}");
+    let (said, _) = text(&geniuz(&home, &["folder", "list"]));
+    assert!(said.contains("More than one folder is called My memory"), "{said}");
+}
+
+/// The first folder still at the root is named as it is called now, not as it was made.
+#[test]
+fn a_renamed_first_folder_at_the_root_is_named_as_it_is() {
+    let (_t, home) = fresh();
+    as_530_left_it(&home);
+    assert!(geniuz(&home, &["folder", "rename", "My memory", "Journal"]).status.success());
+    let (said, _) = text(&geniuz(&home, &["folder", "list"]));
+    assert!(said.contains("Journal, your first folder, is still at the root") && !said.contains("My memory"), "{said}");
 }
 
 /// A fresh data directory has no first folder. `recall` and `recent` read every folder,
