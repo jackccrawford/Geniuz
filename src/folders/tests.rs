@@ -3760,6 +3760,34 @@ fn a_root_file_an_older_geniuz_makes_again_is_moved_only_by_the_command_and_name
     }
 }
 
+/// A move that is refused changes nothing, the folder's name included. The name a
+/// folder made again is given was once written before the file was held, so a move
+/// refused because another program had the file open left it renamed, with "Nothing
+/// was moved" beside it.
+#[cfg(unix)]
+#[test]
+fn a_refused_move_of_a_folder_made_again_leaves_its_name_as_it_was() {
+    let (_tmp, reg, root, _first_id) = root_with_a_memory();
+    moved(move_first(&reg));
+    let _ = std::fs::remove_file(&root);
+    reg.take_guards_down();
+    let again = reg.ensure_default().unwrap();
+    assert_eq!(read_identity(&again).unwrap().name, DEFAULT_NAME);
+
+    let held = Connection::open(&root).unwrap();
+    held.execute_batch("BEGIN; SELECT COUNT(*) FROM memories;").unwrap();
+    let (why, _) = refused(move_first(&reg));
+    assert!(why.contains("is open in another program"), "{why}");
+    drop(held);
+    assert_eq!(read_identity(&root).unwrap().name, DEFAULT_NAME, "refused, and renamed all the same");
+    assert!(std::fs::symlink_metadata(&root).unwrap().is_file(), "it is where it was");
+
+    // Let go, it moves, and has its name once it has moved.
+    let (got, _) = moved(move_first(&reg));
+    let now = reg.scan().folders.into_iter().find(|f| f.uuid == got).unwrap();
+    assert!(now.name.starts_with("My memory (from an older Geniuz, "), "{}", now.name);
+}
+
 /// A root file an older Geniuz made after the move keeps its name when no other folder
 /// is called "My memory": the person may have renamed the first and gone on using it.
 #[test]

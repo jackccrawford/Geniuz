@@ -466,15 +466,13 @@ impl Registry {
             ));
         }
         // While another folder is called "My memory", one an older Geniuz made again is
-        // named for what it is, so the name still means one folder. Before the file is
-        // held: written through the held connection, SQLite would keep a -journal at the
-        // root, where the guards go.
-        if made_again && name_key(&name) == name_key(DEFAULT_NAME) && self.another_named(DEFAULT_NAME, db) {
-            name = format!("{} (from an older Geniuz, {})", DEFAULT_NAME, folder.short_id());
-            if let Err(e) = identity::replace_meta(db, KEY_NAME, &name) {
-                return refuse(format!("{} Nothing was moved.", e));
-            }
-        }
+        // named for what it is, so the name still means one folder. Decided here and
+        // written once the file has moved: written before it was held, a move that was
+        // then refused left the folder renamed with "Nothing was moved" beside it; and
+        // written through the held connection, SQLite would keep a -journal at the root,
+        // where the guards go.
+        let rename_to = (made_again && name_key(&name) == name_key(DEFAULT_NAME) && self.another_named(DEFAULT_NAME, db))
+            .then(|| format!("{} (from an older Geniuz, {})", DEFAULT_NAME, folder.short_id()));
         // On Mac and Linux the move needs a second name for the file (see
         // `swap_in_link`). Asked before anything is written: on a drive without them
         // (exFAT, FAT, some network shares) nothing is copied or moved.
@@ -579,6 +577,13 @@ impl Registry {
         // Back in WAL mode, under its new name.
         if let Ok(moved) = identity::open_read_write(&to) {
             let _ = moved.execute_batch("PRAGMA journal_mode=WAL;");
+        }
+        // And named for what it is, where that was decided above. If the name can't be
+        // written the folder has still moved, and is reported under the name it has.
+        if let Some(new) = rename_to {
+            if identity::replace_meta(&to, KEY_NAME, &new).is_ok() {
+                name = new;
+            }
         }
         FirstMove::Moved { uuid: id, name, from: db.to_path_buf(), to, backup, memories, linked }
     }
@@ -880,10 +885,22 @@ fn back_in_wal(home: &Path, db: &Path) {
     }
 }
 
-/// Whether a refusal is about another program having the folder: only then is a list of
-/// the Geniuz programs running of any use beside it. Kept beside the words it reads.
+/// Whether a refusal may be another program's doing: one that has the folder open or
+/// locked, is changing the folders, or is an older Geniuz just starting. Only then is a
+/// list of the Geniuz programs running of any use beside it. It reads the refusals'
+/// own words, and is kept beside them: a refusal it misses only goes without the list.
 pub fn refused_as_in_use(why: &str) -> bool {
-    why.contains("another program") || why.contains("Another program")
+    ["another program", "Another program", "database is locked", "can't be held alone", "by an older Geniuz starting"]
+        .iter()
+        .any(|words| why.contains(words))
+}
+
+impl Registry {
+    /// Whether "My memory" names more than one folder: so it is after an older Geniuz
+    /// has made a first folder again, until one of the two has another name.
+    pub fn first_name_clashes(&self) -> bool {
+        self.find(DEFAULT_NAME).is_err_and(|e| e.contains("More than one folder"))
+    }
 }
 
 /// How a refusal begins when it is the other programs running that stop the move, and

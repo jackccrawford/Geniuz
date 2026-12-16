@@ -951,8 +951,15 @@ fn at_root_line(reg: &Registry) -> Option<String> {
             "My memory, your first folder, is still at the root of the data directory, as a Geniuz before 5.3.1 left it. `{}` gives it a directory of its own.",
             geniuz::folders::MOVE_FIRST
         ),
-        AtRoot::MadeAgain(p) => format!(
+        // Said only where it is so: once either of the two has another name, a keep
+        // or a read that names My memory goes through.
+        AtRoot::MadeAgain(p) if reg.first_name_clashes() => format!(
             "{} was made by an older Geniuz that started after your first folder moved. While both are called My memory, a keep or a read that names My memory is refused. `{}` gives this one a directory and a name of its own.",
+            p.display(),
+            geniuz::folders::MOVE_FIRST
+        ),
+        AtRoot::MadeAgain(p) => format!(
+            "{} was made by an older Geniuz that started after your first folder moved. `{}` gives it a directory of its own.",
             p.display(),
             geniuz::folders::MOVE_FIRST
         ),
@@ -990,7 +997,7 @@ fn running_lines(report: &MoveFirstReport) -> Vec<String> {
         }
         FirstMove::Refused { why, .. } if why.starts_with(geniuz::folders::OTHERS_RUNNING) => return Vec::new(),
         FirstMove::Refused { why, .. } if geniuz::folders::refused_as_in_use(why) => {
-            "These Geniuz programs are running, and one of them may be what has it open:"
+            "These Geniuz programs are running, in case one of them is why:"
         }
         _ => return Vec::new(),
     };
@@ -1020,10 +1027,14 @@ fn move_first_text(report: &MoveFirstReport) -> String {
                 lines.push(format!("A link at {} leads older versions of Geniuz to your first folder.", from.display()));
             }
             if made_again {
-                lines.push(
-                    "An older Geniuz made it when it started after your first folder had moved. One that starts again will make another, until every Geniuz on this computer is 5.3.1 or later."
-                        .to_string(),
-                );
+                lines.push("An older Geniuz made it when it started after your first folder had moved.".to_string());
+                // Only where no link stands at the old place: with one, an older Geniuz
+                // that starts again is led to the first folder and makes nothing.
+                if !*linked {
+                    lines.push(
+                        "One that starts again will make another, until every Geniuz on this computer is 5.3.1 or later.".to_string(),
+                    );
+                }
             }
         }
         FirstMove::SetAside(to) => lines.push(format!(
@@ -1113,7 +1124,7 @@ mod move_first_words {
         let text = move_first_text(&report(FirstMove::Refused { why: why.clone(), backup: None }));
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], why);
-        assert_eq!(lines[1], "These Geniuz programs are running, and one of them may be what has it open:");
+        assert_eq!(lines[1], "These Geniuz programs are running, in case one of them is why:");
         assert_eq!(lines[2..], ["  geniuz-dashboard.exe (process 8408)", "  geniuz mcp serve (process 52570)"]);
         assert!(!text.contains("start it again"), "{text}");
     }
@@ -1160,10 +1171,42 @@ mod move_first_words {
             memories: 0,
             linked: false,
         };
-        let text = move_first_text(&MoveFirstReport { outcome: moved, running: Ok(Vec::new()) });
+        let again = "One that starts again will make another, until every Geniuz on this computer is 5.3.1 or later.";
+        let text = move_first_text(&MoveFirstReport { outcome: moved.clone(), running: Ok(Vec::new()) });
         let first = text.lines().next().unwrap();
         assert_eq!(first, "Moved My memory (from an older Geniuz, 52D00AEF) from /home/memory.db to /home/52D00AEF-FC51-4403-B572-30A5966F9029/memory.db.");
-        assert!(text.contains("One that starts again will make another, until every Geniuz on this computer is 5.3.1 or later."), "{text}");
+        assert!(text.contains("An older Geniuz made it when it started after your first folder had moved."), "{text}");
+        assert!(text.contains(again), "{text}");
+        // Where a link stands at the old place, an older Geniuz that starts again is
+        // led to the first folder and makes nothing, so that is not said.
+        let FirstMove::Moved { uuid, name, from, to, backup, memories, .. } = moved else { unreachable!() };
+        let with_link = FirstMove::Moved { uuid, name, from, to, backup, memories, linked: true };
+        let text = move_first_text(&MoveFirstReport { outcome: with_link, running: Ok(Vec::new()) });
+        assert!(text.contains("leads older versions of Geniuz to your first folder") && !text.contains(again), "{text}");
+    }
+
+    /// The words that decide whether the programs running are listed after a refusal
+    /// are read from the refusals themselves: each kind that may be another program's
+    /// doing is caught, and one about something else is not.
+    #[test]
+    fn the_refusals_that_may_be_another_programs_doing_are_told_from_the_rest() {
+        for why in [
+            "/home/memory.db is open in another program, so it is left where it is. Nothing was moved.",
+            "/home/memory.db was put back in WAL mode by another program while it was being taken, so it is left where it is.",
+            "Another program is changing the folders just now. Nothing was moved; try again in a moment.",
+            "Couldn't save name: database is locked Nothing was moved.",
+            "/home/memory.db can't be held alone, so it is left where it is. Nothing was moved.",
+            "/home/memory.db is an empty file made a moment ago, perhaps by an older Geniuz starting now. Nothing was moved; run this again in a few seconds.",
+        ] {
+            assert!(geniuz::folders::refused_as_in_use(why), "{why}");
+        }
+        for why in [
+            "/home/memory.db has no folder ID, so it is left where it is.",
+            "/home/X is already there, so the folder at /home/memory.db stays where it is. Nothing was moved.",
+            "The backup couldn't be made: disk full Nothing was moved.",
+        ] {
+            assert!(!geniuz::folders::refused_as_in_use(why), "{why}");
+        }
     }
 
     /// Where nothing needed moving, the programs running are not mentioned.
