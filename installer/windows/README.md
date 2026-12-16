@@ -45,8 +45,8 @@ file and the script disagree, the script is right; fix this file.
   `Setup Log <date> #<n>.txt` in `%TEMP%`, or the file named with `/LOG=<file>`.
   The log holds paths, with the Windows user name in them, and the folder's name;
   no memories.
-  A silent install says it only there. The box is shown only where there is a
-  first folder to move, starts ticked, and stays as the person left it at the
+  A silent install says it only there. The box is shown only where the chosen
+  memory folder has a `memory.db` at its root (the command itself looks closer), starts ticked, and stays as the person left it at the
   next upgrade. Clear it where another computer uses the same memory folder with
   an older Geniuz, which would make a new, empty first folder. In a silent
   install: `/MERGETASKS="!movefirst"`.
