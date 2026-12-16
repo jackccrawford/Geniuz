@@ -2883,6 +2883,27 @@ fn listed(reg: &Registry, seen: &mut Remembered) -> Vec<(String, i64)> {
     scan.folders.iter().map(|f| (f.name.clone(), seen.stats(f).unwrap().0)).collect()
 }
 
+/// A window lists its folders while another of its threads may have one open: keeping a
+/// memory, or filling in what search needs. On Mac and Linux, closing a file gives up
+/// every lock the program holds on it, SQLite's among them, so a listing that remembers
+/// opens a folder's file only through SQLite. With the lock gone, another program closing
+/// the folder would take itself for the last and remove the log still in use.
+#[cfg(unix)]
+#[test]
+fn a_listing_that_remembers_leaves_sqlites_lock_on_a_folder_this_program_has_open() {
+    let (_tmp, reg) = setup();
+    let work = reg.create("Work", "", None).unwrap();
+    let open = rusqlite::Connection::open(&work.db_path).unwrap();
+    let _: i64 = open.query_row("SELECT count(*) FROM memories", [], |r| r.get(0)).unwrap();
+    assert!(remembered::locked_by_this_program(&work.db_path), "an open folder is locked");
+    let mut seen = Remembered::default();
+    for pass in 1..=3 {
+        listed(&reg, &mut seen);
+        assert!(remembered::locked_by_this_program(&work.db_path), "listing {} gave up the lock on an open folder", pass);
+    }
+    drop(open);
+}
+
 /// A folder's directory can be one that others write in (an added directory on a shared
 /// drive). Something there under the log's name that is not a file, such as a pipe
 /// nobody writes to, is not read: reading it would wait for ever, and the window's

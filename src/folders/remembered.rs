@@ -23,9 +23,22 @@
 //! go on giving a file's old time for as long as another program has the file open,
 //! and the path does not (measured on NTFS). So a stamp is never taken from a
 //! directory entry. A network share that answers with a time it remembered, or a
-//! clock that is wrong, can still hide a write; the first bytes of both files are
-//! compared too, which catches a log begun again and a commit to a file that is not
-//! in write-ahead mode, and after [`AT_MOST`] everything is read again.
+//! clock that is wrong, can still hide a write. The first bytes of the log are
+//! compared too, which catches a log begun again; on Windows so are the first bytes
+//! of the file, which catch a commit to a file that is not in write-ahead mode; and
+//! after [`AT_MOST`] everything is read again.
+//!
+//! On Mac and Linux the folder's file itself is never opened for a stamp. A lock
+//! there belongs to the program and the file, not to the handle it was taken through,
+//! and closing any handle on a file gives up every lock the program holds on it,
+//! SQLite's among them (sqlite.org/howtocorrupt.html, section 2.2). A stamp is taken
+//! while another thread of the same program may have the folder open. With its lock
+//! gone, another program closing the folder takes itself for the last one and removes
+//! the log still in use, and what is written after that can be lost: measured with
+//! SQLite 3.45 and 3.46 as the other program, and not seen with 3.54. Which file it
+//! is and when anything about it last changed are in the stamp already, kept by the
+//! system itself. SQLite holds no lock on the log, so the log is read as before
+//! (measured: reading it leaves the lock on the file).
 
 use super::*;
 use std::io::Read;
@@ -50,7 +63,8 @@ struct FileStamp {
     which: Which,
     /// Its first bytes: SQLite's header. In a log, the salts there are new each time
     /// the log is begun again; in a file not in write-ahead mode, the change counter
-    /// there moves with every commit. `None` when they couldn't be read.
+    /// there moves with every commit. `None` when they couldn't be read, and for a
+    /// file that is not opened for its stamp: see [`DB_HEAD`].
     head: Option<Vec<u8>>,
 }
 
@@ -75,14 +89,15 @@ fn which(m: &std::fs::Metadata) -> Which {
 fn which(_: &std::fs::Metadata) -> Which {}
 
 impl FileStamp {
-    /// By the file's path, never from a directory entry: see the module.
+    /// By the file's path, never from a directory entry: see the module. `head` is how
+    /// many of its first bytes are read, and with none the file is not opened at all.
     fn of(path: &Path, head: usize) -> Option<FileStamp> {
         let m = std::fs::metadata(path).ok()?;
         // Only a file is read. A folder's directory can be one that others write in,
         // and a pipe left there under this name, with nobody writing to it, would hold
         // a reader for ever. One put there after the look above is caught by the open,
         // which doesn't wait, and by looking again at what was opened.
-        let first = m.is_file().then(|| open_without_waiting(path)).flatten().and_then(|f| {
+        let first = (head > 0 && m.is_file()).then(|| open_without_waiting(path)).flatten().and_then(|f| {
             if !f.metadata().ok()?.is_file() {
                 return None;
             }
@@ -106,6 +121,19 @@ fn open_without_waiting(path: &Path) -> Option<std::fs::File> {
     std::fs::File::open(path).ok()
 }
 
+/// How much of a folder's file is read for its stamp. On Mac and Linux, none: the
+/// file would have to be opened and closed, and closing it gives up the locks SQLite
+/// holds on it for this program (see the module). Elsewhere, SQLite's header, the
+/// first 100 bytes of a database.
+#[cfg(unix)]
+const DB_HEAD: usize = 0;
+#[cfg(not(unix))]
+const DB_HEAD: usize = 100;
+
+/// SQLite's header in a log, its first 32 bytes. No lock is held on a log, so it is
+/// read everywhere.
+const WAL_HEAD: usize = 32;
+
 /// A folder's file and its write-ahead log, each as [`FileStamp`] has it, or `None`
 /// for one that isn't there. Every change to what a folder holds writes one of the
 /// two. A folder moved or archived is at another path, and is read there as new.
@@ -119,8 +147,7 @@ impl Stamp {
     pub(super) fn of(db: &Path) -> Stamp {
         let mut wal = db.as_os_str().to_owned();
         wal.push("-wal");
-        // SQLite's header is the first 100 bytes of a database and the first 32 of a log.
-        Stamp { db: FileStamp::of(db, 100), wal: FileStamp::of(Path::new(&wal), 32) }
+        Stamp { db: FileStamp::of(db, DB_HEAD), wal: FileStamp::of(Path::new(&wal), WAL_HEAD) }
     }
 
     /// Whether a later write will change this stamp, on a file system that gives a
@@ -211,6 +238,45 @@ fn keep<T>(kept: &mut HashMap<PathBuf, Kept<T>>, db: &Path, before: Stamp, value
         }
         _ => {
             kept.remove(db);
+        }
+    }
+}
+
+/// Whether another program would find SQLite's lock on this file. Asked from a child
+/// process, since a program is never in the way of its own locks; the child only
+/// opens the file, asks and exits.
+#[cfg(all(test, unix))]
+pub(super) fn locked_by_this_program(db: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(db.as_os_str().as_bytes()).unwrap();
+    // SQLite's shared lock on Unix is a read lock on 510 bytes from PENDING_BYTE + 2.
+    // SAFETY: plain data, and nothing but open, fcntl and _exit runs in the child.
+    unsafe {
+        let mut ask: libc::flock = std::mem::zeroed();
+        ask.l_type = libc::F_WRLCK as libc::c_short;
+        ask.l_whence = libc::SEEK_SET as libc::c_short;
+        ask.l_start = 0x4000_0002;
+        ask.l_len = 510;
+        let child = libc::fork();
+        assert!(child >= 0, "couldn't start a child process");
+        if child == 0 {
+            let fd = libc::open(path.as_ptr(), libc::O_RDWR);
+            if fd < 0 {
+                libc::_exit(2);
+            }
+            // Asks only: `ask` comes back describing a lock that is in the way, or unlocked.
+            if libc::fcntl(fd, libc::F_GETLK, &mut ask) != 0 {
+                libc::_exit(3);
+            }
+            libc::_exit(if ask.l_type == libc::F_UNLCK as libc::c_short { 0 } else { 1 });
+        }
+        let mut status = 0;
+        assert_eq!(libc::waitpid(child, &mut status, 0), child);
+        assert!(libc::WIFEXITED(status), "the child asking about the lock was stopped");
+        match libc::WEXITSTATUS(status) {
+            0 => false,
+            1 => true,
+            other => panic!("the child couldn't ask about the lock ({})", other),
         }
     }
 }
@@ -307,6 +373,9 @@ mod tests {
 
     /// Length and time are what the file system says. The first bytes are what was
     /// written: the same length at the same time with another header is a change.
+    /// That holds for a log everywhere, and for the file itself on Windows. On Mac and
+    /// Linux the file is not opened for its stamp (see the module); what tells two of
+    /// its states apart there is in the next test.
     #[test]
     fn a_stamp_tells_two_files_apart_by_their_first_bytes() {
         let tmp = tempfile::tempdir().unwrap();
@@ -323,9 +392,14 @@ mod tests {
         let two = Stamp::of(&db);
         let (a, b) = (one.db.as_ref().unwrap(), two.db.as_ref().unwrap());
         assert_eq!((a.len, a.written), (b.len, b.written), "the test means the same length and time");
-        assert_eq!(a.head.as_ref().unwrap().len(), 100, "the database's header");
-        assert_ne!(a.head, b.head);
-        assert_ne!(one, two);
+        #[cfg(not(unix))]
+        {
+            assert_eq!(a.head.as_ref().unwrap().len(), 100, "the database's header");
+            assert_ne!(a.head, b.head);
+            assert_ne!(one, two);
+        }
+        #[cfg(unix)]
+        assert!(a.head.is_none() && b.head.is_none(), "on Mac and Linux the file itself is not opened");
         // Beyond the header nothing is read: the log's is its first 32 bytes.
         let mut bytes = vec![7u8; 64];
         write("memory.db-wal", &bytes);
@@ -365,5 +439,50 @@ mod tests {
         let before = Stamp::of(&db);
         std::fs::rename(&other, &db).unwrap();
         assert_ne!(before, Stamp::of(&db), "another file at the same path");
+    }
+
+    /// A folder's file open in SQLite, in write-ahead mode, having been read: as a
+    /// window has it while it keeps a memory.
+    #[cfg(unix)]
+    fn open_folder(db: &Path) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES (1);").unwrap();
+        let _: i64 = conn.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+        conn
+    }
+
+    /// The ground the next test stands on, measured wherever the tests run. On Mac
+    /// and Linux a lock belongs to the program and the file, and closing any handle
+    /// on the file gives up every lock the program holds on it, SQLite's too. If this
+    /// stops being so, a stamp could read the file's first bytes again.
+    #[cfg(unix)]
+    #[test]
+    fn closing_a_file_opened_directly_gives_up_sqlites_lock_on_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("memory.db");
+        let conn = open_folder(&db);
+        assert!(locked_by_this_program(&db), "an open folder is locked");
+        drop(std::fs::File::open(&db).unwrap());
+        assert!(!locked_by_this_program(&db), "the lock was expected to go with the handle that was closed");
+        drop(conn);
+    }
+
+    /// A stamp is taken while another thread of the same program may have the folder
+    /// open, so taking one leaves SQLite's lock where it was. Without the lock,
+    /// another program closing the folder takes itself for the last and removes the
+    /// log still in use.
+    #[cfg(unix)]
+    #[test]
+    fn taking_a_stamp_leaves_sqlites_lock_on_an_open_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("memory.db");
+        let conn = open_folder(&db);
+        assert!(locked_by_this_program(&db), "an open folder is locked");
+        let stamp = Stamp::of(&db);
+        assert!(stamp.db.is_some() && stamp.wal.is_some(), "both the file and its log were looked at");
+        assert!(locked_by_this_program(&db), "taking a stamp gave up the lock on the folder");
+        // The log is still read: SQLite holds no lock on it.
+        assert_eq!(stamp.wal.as_ref().unwrap().head.as_ref().map(Vec::len), Some(32));
+        drop(conn);
     }
 }
