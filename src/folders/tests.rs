@@ -2886,8 +2886,9 @@ fn listed(reg: &Registry, seen: &mut Remembered) -> Vec<(String, i64)> {
 /// A window lists its folders while another of its threads may have one open: keeping a
 /// memory, or filling in what search needs. On Mac and Linux, closing a file gives up
 /// every lock the program holds on it, SQLite's among them, so a listing that remembers
-/// opens a folder's file only through SQLite. With the lock gone, another program closing
-/// the folder would take itself for the last and remove the log still in use.
+/// opens a folder's file, its log and its index only through SQLite. With the locks
+/// gone, another program closing the folder would take itself for the last and remove
+/// the log still in use.
 #[cfg(unix)]
 #[test]
 fn a_listing_that_remembers_leaves_sqlites_lock_on_a_folder_this_program_has_open() {
@@ -2895,13 +2896,27 @@ fn a_listing_that_remembers_leaves_sqlites_lock_on_a_folder_this_program_has_ope
     let work = reg.create("Work", "", None).unwrap();
     let open = rusqlite::Connection::open(&work.db_path).unwrap();
     let _: i64 = open.query_row("SELECT count(*) FROM memories", [], |r| r.get(0)).unwrap();
-    assert!(remembered::locked_by_this_program(&work.db_path), "an open folder is locked");
+    let locked = |db: &Path| remembered::locked_by_this_program(db) && remembered::index_locked_by_this_program(db);
+    assert!(locked(&work.db_path), "an open folder is locked");
     let mut seen = Remembered::default();
     for pass in 1..=3 {
         listed(&reg, &mut seen);
-        assert!(remembered::locked_by_this_program(&work.db_path), "listing {} gave up the lock on an open folder", pass);
+        assert!(remembered::locked_by_this_program(&work.db_path), "listing {} gave up the lock on an open folder's file", pass);
+        assert!(remembered::index_locked_by_this_program(&work.db_path), "listing {} gave up the lock on an open folder's index", pass);
     }
     drop(open);
+
+    // The list of archived folders goes the same way.
+    reg.create("Old", "", None).unwrap();
+    reg.archive("Old").unwrap();
+    let [old] = reg.archived_remembering(&mut seen).try_into().unwrap_or_else(|v: Vec<Folder>| panic!("{} archived folders", v.len()));
+    let open = rusqlite::Connection::open(&old.db_path).unwrap();
+    let _: i64 = open.query_row("SELECT count(*) FROM memories", [], |r| r.get(0)).unwrap();
+    assert!(locked(&old.db_path), "an open archived folder is locked");
+    for pass in 1..=3 {
+        reg.archived_remembering(&mut seen);
+        assert!(locked(&old.db_path), "archived listing {} gave up a lock on an open archived folder", pass);
+    }
 }
 
 /// A folder's directory can be one that others write in (an added directory on a shared
