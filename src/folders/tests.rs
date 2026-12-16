@@ -796,6 +796,81 @@ fn a_move_to_another_drive_refuses_a_file_that_may_be_another_name() {
     }
 }
 
+/// Every listing finishes moves that were stopped, the window's every 15 seconds among
+/// them, and opens each one's marker to see whether its move is still running. In a
+/// directory others may write in, a stopped move can be planted with a marker that is a
+/// link to an open folder's file, or a second name for it. It is passed over unopened:
+/// the folder keeps its locks, and nothing is written through the link.
+#[cfg(unix)]
+#[test]
+fn a_listing_passes_over_a_stopped_move_whose_marker_may_be_another_name() {
+    for kind in ["a symbolic link", "a second name"] {
+        let (_tmp, reg) = setup();
+        let work = reg.create("Work", "", None).unwrap();
+        add_memory(&work.db_path, M1);
+        let held = Connection::open(&work.db_path).unwrap();
+        let _: i64 = held.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0)).unwrap();
+        let index = PathBuf::from(format!("{}-shm", work.db_path.display()));
+        let before = std::fs::metadata(&work.db_path).unwrap().len();
+
+        let planted = reg.home.join(format!("{}00000000-0000-0000-0000-000000000000", MOVING_PREFIX));
+        std::fs::create_dir_all(&planted).unwrap();
+        if kind == "a symbolic link" {
+            std::os::unix::fs::symlink(&work.db_path, planted.join(MOVE_OWNER)).unwrap();
+            std::os::unix::fs::symlink(&index, planted.join(MOVE_TOKEN)).unwrap();
+        } else {
+            std::fs::hard_link(&work.db_path, planted.join(MOVE_OWNER)).unwrap();
+            std::fs::hard_link(&index, planted.join(MOVE_TOKEN)).unwrap();
+        }
+
+        let mut seen = Remembered::default();
+        for pass in 1..=2 {
+            listed(&reg, &mut seen);
+            assert!(sqlite_locks_held(&work.db_path), "{kind}: listing {pass} gave up a lock on the folder");
+        }
+        reg.scan();
+        assert!(sqlite_locks_held(&work.db_path), "{kind}: a plain listing gave up a lock on the folder");
+        assert_eq!(super::moving::read_marker(&planted.join(MOVE_TOKEN)), None, "{kind}: the token was read");
+        assert!(sqlite_locks_held(&work.db_path), "{kind}: asking for the token gave up a lock");
+        assert!(planted.is_dir(), "{kind}: what was planted is left where it is");
+        assert_eq!(std::fs::metadata(&work.db_path).unwrap().len(), before, "{kind}: nothing was written through");
+        drop(held);
+    }
+    // A marker a move made itself is a plain file of one name, and is read.
+    let (tmp, _reg) = setup();
+    let plain = tmp.path().join(MOVE_TOKEN);
+    std::fs::write(&plain, "abc\n").unwrap();
+    assert_eq!(super::moving::read_marker(&plain).as_deref(), Some("abc\n"));
+}
+
+/// A move's hidden directory on the other drive is made new, in one step. One that is
+/// there already, or a link under its name, stops the move before anything is written.
+#[cfg(unix)]
+#[test]
+fn a_move_to_another_drive_makes_its_hidden_directory_new() {
+    for kind in ["a directory", "a link to a directory"] {
+        let (tmp, reg) = setup();
+        let f = reg.create("Work", "", None).unwrap();
+        add_memory(&f.db_path, M1);
+        let dir = f.db_path.parent().unwrap().to_path_buf();
+        let dest = tmp.path().join("drive");
+        std::fs::create_dir_all(&dest).unwrap();
+        let theirs = tmp.path().join("theirs");
+        std::fs::create_dir_all(&theirs).unwrap();
+        let staging = dest.join(format!("{}{}", MOVING_PREFIX, f.uuid));
+        if kind == "a directory" {
+            std::fs::create_dir(&staging).unwrap();
+        } else {
+            std::os::unix::fs::symlink(&theirs, &staging).unwrap();
+        }
+        let err = copy_then_retire(&dir, &dest, &f, quiesce(&f.db_path).unwrap()).unwrap_err();
+        assert!(err.contains("An earlier move left"), "{kind}: {err}");
+        assert_eq!(std::fs::read_dir(&theirs).unwrap().count(), 0, "{kind}: something was written through the link");
+        assert_eq!(std::fs::read_dir(&staging).map(|d| d.count()).unwrap_or(0), 0, "{kind}: something was written in what was there");
+        assert!(f.db_path.is_file(), "{kind}: the folder is where it was");
+    }
+}
+
 /// A path someone names (a file to capture, an image to attach) is asked first whether
 /// it leads to the folder's own file or to the index beside it, by any name.
 #[cfg(unix)]

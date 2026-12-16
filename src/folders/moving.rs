@@ -306,6 +306,16 @@ fn may_be_another_name(_: &Path) -> bool {
     false
 }
 
+/// The words in one of a move's own small files, in a directory others may write in.
+/// Not read when it may be another name for a file SQLite has open (see
+/// `may_be_another_name`): that is as if it couldn't be read.
+pub(super) fn read_marker(path: &Path) -> Option<String> {
+    if std::fs::symlink_metadata(path).is_ok() && may_be_another_name(path) {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
 /// What a move says when it finds such a file.
 fn another_name_refusal(dir: &Path, name: &str) -> String {
     format!(
@@ -438,11 +448,17 @@ pub(super) fn copy_then_retire(dir: &Path, dest: &Path, folder: &Folder, lock: C
     }
 
     let staging = dest.join(format!("{}{}", MOVING_PREFIX, folder.uuid));
-    if staging.exists() {
-        return Err(format!("An earlier move left {} behind. Check it, then move it aside.", staging.display()));
+    // Made new, in one step that fails if anything is there. Looking first and making
+    // it afterwards would let another account make it in between and own the names in
+    // it, and the first file written there would be written through whatever they put
+    // under its name.
+    match std::fs::create_dir(&staging) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(format!("An earlier move left {} behind. Check it, then move it aside.", staging.display()))
+        }
+        Err(e) => return Err(format!("Couldn't create {}: {}", staging.display(), e)),
     }
-    std::fs::create_dir_all(&staging)
-        .map_err(|e| format!("Couldn't create {}: {}", staging.display(), e))?;
     // Until the original is closed, a failure leaves it as it was, and a copy, whole or
     // part, on the other drive: said, since the next scan sets it aside without a word.
     let left = |e: String| {
@@ -556,14 +572,29 @@ pub(super) fn finish_interrupted_moves(
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(uuid) = name.strip_prefix(MOVING_PREFIX) else { continue };
         let staging = entry.path();
+        // A stopped move is a directory Geniuz made, not a link to one.
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
 
         // A lock that can be taken means the process moving this has stopped.
-        let owner = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(staging.join(MOVE_OWNER));
-        let Ok(owner) = owner else { continue };
+        //
+        // This marker is opened and closed on every listing, the window's every 15
+        // seconds among them, in a directory others may write in. One that is a
+        // symbolic link, or has another name somewhere, may be a folder's own file:
+        // opened and closed, it would give up SQLite's locks on that folder (see
+        // `may_be_another_name`). A move makes its marker a plain file of one name, so
+        // one that is anything else is passed over, and what is beside it waits.
+        let marker = staging.join(MOVE_OWNER);
+        if std::fs::symlink_metadata(&marker).is_ok() && may_be_another_name(&marker) {
+            continue;
+        }
+        let mut open = std::fs::OpenOptions::new();
+        open.create(true).truncate(false).write(true);
+        // Nor through a link put there after that look.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NOFOLLOW);
+        let Ok(owner) = open.open(&marker) else { continue };
         if owner.try_lock().is_err() {
             continue;
         }
@@ -615,7 +646,7 @@ pub(super) fn finish_interrupted_moves(
                 pending.push(staging);
                 continue;
             };
-            let this_copy = std::fs::read_to_string(staging.join(MOVE_TOKEN)).ok().map(|t| t.trim().to_string());
+            let this_copy = read_marker(&staging.join(MOVE_TOKEN)).map(|t| t.trim().to_string());
             if closed_for.is_some() && closed_for != this_copy {
                 pending.push(staging);
                 continue;
