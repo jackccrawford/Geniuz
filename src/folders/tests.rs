@@ -707,6 +707,99 @@ fn crossing_drives_carries_writes_still_in_the_wal_and_retires_the_original() {
     assert!(retired.join(DB_FILE).is_file(), "the original is retired, never deleted");
 }
 
+/// Both of SQLite's locks on a folder, as another program would find them: the one on
+/// its file and the one on its index.
+#[cfg(unix)]
+fn sqlite_locks_held(db: &Path) -> bool {
+    remembered::locked_by_this_program(db) && remembered::index_locked_by_this_program(db)
+}
+
+/// A move to another drive copies the folder while its own connection holds writers
+/// off, and then closes the original off through that same connection. On Mac and
+/// Linux, opening the folder's file to copy it and closing it again would give up that
+/// connection's locks, and those of any other thread with the folder open: another
+/// program on an older SQLite could then remove the log, and the closing-off would be
+/// written and never seen. So the file is read through SQLite's own handle, and a
+/// connection that had the folder open still has its locks when the move is done.
+#[cfg(unix)]
+#[test]
+fn a_move_to_another_drive_leaves_sqlites_locks_on_the_folder() {
+    let (tmp, reg) = setup();
+    let f = reg.create("Work", "", None).unwrap();
+    add_memory(&f.db_path, M1);
+    let held = Connection::open(&f.db_path).unwrap();
+    let _: i64 = held.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0)).unwrap();
+    assert!(sqlite_locks_held(&f.db_path), "an open folder is locked");
+
+    let dest = tmp.path().join("drive");
+    std::fs::create_dir_all(&dest).unwrap();
+    let dir = f.db_path.parent().unwrap().to_path_buf();
+    let retired = copy_then_retire(&dir, &dest, &f, quiesce(&f.db_path).unwrap()).unwrap();
+
+    assert!(sqlite_locks_held(&retired.join(DB_FILE)), "the move gave up a lock on the folder it moved");
+    drop(held);
+    let moved = read_identity(&dest.join(&f.uuid).join(DB_FILE)).unwrap();
+    assert_eq!(moved.uuid, f.uuid);
+    assert_eq!(moved.stats().unwrap().0, 1);
+}
+
+/// The other files in a folder's directory are copied by opening them. A second name
+/// for the folder's own file among them, or a link to it, would be that file opened and
+/// closed, so the move is refused before anything is copied, and the locks stay.
+#[cfg(unix)]
+#[test]
+fn a_move_to_another_drive_refuses_a_second_name_for_the_folders_own_file() {
+    for kind in ["a second name", "a symbolic link"] {
+        let (tmp, reg) = setup();
+        let f = reg.create("Work", "", None).unwrap();
+        add_memory(&f.db_path, M1);
+        let dir = f.db_path.parent().unwrap().to_path_buf();
+        if kind == "a second name" {
+            std::fs::hard_link(&f.db_path, dir.join("notes.txt")).unwrap();
+        } else {
+            std::os::unix::fs::symlink(&f.db_path, dir.join("notes.txt")).unwrap();
+        }
+        let held = Connection::open(&f.db_path).unwrap();
+        let _: i64 = held.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0)).unwrap();
+        let dest = tmp.path().join("drive");
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let err = copy_then_retire(&dir, &dest, &f, quiesce(&f.db_path).unwrap()).unwrap_err();
+        assert!(err.contains("another name for the folder's own file"), "{kind}: {err}");
+        assert!(sqlite_locks_held(&f.db_path), "{kind}: the refusal gave up a lock");
+        assert!(f.db_path.is_file() && !dest.join(&f.uuid).exists(), "{kind}: nothing moved");
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0, "{kind}: nothing was left on the other drive");
+        drop(held);
+    }
+}
+
+/// An export copies a folder that another thread of the same program may have open,
+/// and the same holds: the file is read through SQLite's own handle, so that
+/// connection keeps its locks. And the copy is the file, byte for byte.
+#[cfg(unix)]
+#[test]
+fn an_export_leaves_sqlites_locks_on_the_folder_and_is_the_file_byte_for_byte() {
+    let (tmp, reg) = setup();
+    let f = reg.create("Work", "", None).unwrap();
+    for id in [M1, M2] {
+        add_memory(&f.db_path, id);
+    }
+    let held = Connection::open(&f.db_path).unwrap();
+    let _: i64 = held.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0)).unwrap();
+    assert!(sqlite_locks_held(&f.db_path), "an open folder is locked");
+
+    let to = tmp.path().join("export.db");
+    let bytes = backup_to(&f.db_path, &to).unwrap();
+    assert!(sqlite_locks_held(&f.db_path), "the export gave up a lock on the folder");
+    drop(held);
+
+    // Read here only now that nothing has the folder open.
+    let (original, copy) = (std::fs::read(&f.db_path).unwrap(), std::fs::read(&to).unwrap());
+    assert_eq!(bytes, original.len() as u64);
+    assert!(original == copy, "the export differs from the folder's file");
+    assert_eq!(rows(&to).len(), 2);
+}
+
 #[test]
 fn a_folder_being_moved_is_not_visible_at_its_destination() {
     let (tmp, reg) = setup();
