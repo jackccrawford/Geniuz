@@ -932,6 +932,35 @@ fn a_pipe_where_a_folders_journal_would_be_does_not_stop_a_listing() {
     assert_eq!(listed(&reg, &mut Remembered::default()), [("My memory".to_string(), 0), ("Work".to_string(), 1)]);
 }
 
+/// SQLite follows a link to a folder's file before it looks for a journal, so what it
+/// would open is beside the file, not beside the link. Something that is not a file
+/// under the journal's name beside a link is no reason not to open the folder through
+/// it; a pipe beside the file is, by whichever name the folder is opened.
+#[cfg(unix)]
+#[test]
+fn what_is_beside_a_link_to_a_folders_file_is_not_taken_for_its_journal() {
+    let (tmp, reg) = setup();
+    let work = reg.create("Work", "", None).unwrap();
+    add_memory(&work.db_path, M1);
+    let elsewhere = tmp.path().join("elsewhere");
+    std::fs::create_dir_all(elsewhere.join(format!("{DB_FILE}-journal"))).unwrap();
+    let link = elsewhere.join(DB_FILE);
+    std::os::unix::fs::symlink(&work.db_path, &link).unwrap();
+    assert_eq!(read_identity(&link).map(|f| f.uuid), Some(work.uuid.clone()), "opened through the link");
+
+    let pipe = PathBuf::from(format!("{}-journal", work.db_path.display()));
+    make_pipe(&pipe);
+    let (done, waiting) = std::sync::mpsc::channel();
+    let through = link.clone();
+    std::thread::spawn(move || {
+        let _ = done.send(open_read_only(&through).err());
+    });
+    let got = waiting.recv_timeout(std::time::Duration::from_secs(10));
+    let _ = std::fs::OpenOptions::new().read(true).write(true).open(&pipe);
+    let why = got.expect("the open came back").expect("a pipe beside the file is a reason not to open it");
+    assert!(why.contains("memory.db-journal beside it is not a file"), "{why}");
+}
+
 /// A stopped move that says it is final has its copy checked through SQLite. A pipe
 /// planted where the copy would be is not opened: the stopped move waits, and the
 /// listing comes back.

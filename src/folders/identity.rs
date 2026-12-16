@@ -20,12 +20,17 @@ thread_local! {
 /// without waiting. The log and the index are not looked at: SQLite opens those in a
 /// way that does not wait (measured: a pipe under either name leaves a listing
 /// running).
+///
+/// SQLite follows a link to the file before it looks for a journal, so the journal it
+/// would open is beside the file and not beside the link, and that is where this
+/// looks. What is beside a link is not SQLite's to open, and is no reason.
 fn not_a_file_to_open(db: &Path) -> Option<String> {
     let odd = |p: &Path| std::fs::metadata(p).is_ok_and(|m| !m.is_file());
     if odd(db) {
         return Some(format!("Couldn't open {}: it is not a file", db.display()));
     }
-    let mut journal = db.as_os_str().to_owned();
+    let real = std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
+    let mut journal = real.into_os_string();
     journal.push("-journal");
     let journal = PathBuf::from(journal);
     if odd(&journal) {
