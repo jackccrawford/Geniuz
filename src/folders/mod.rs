@@ -1203,6 +1203,15 @@ pub const NO_FOLDER_NAMED: &str = "No folder was named. Name one with -f <folder
 pub const NO_DEFAULT_FOLDER: &str = "Geniuz 5.0.8 has no default folder: every keep names its folder, with \
      -f <folder>. `geniuz folder list` lists them.";
 
+/// The folder a `.geniuz-folder` names, walking up from `start`.
+///
+/// The file is opened here and closed again, and one of this user's own with a second
+/// name is followed like any other. That is safe only because of when this runs: a
+/// program chooses its folder before it opens one, so no folder is open in it yet, and
+/// closing a file gives up nothing (see `remembered` for what it would give up on Mac
+/// and Linux otherwise). A program that kept a folder open between two choices, or
+/// chose on one thread while another had a folder open, would need to ask
+/// [`is_a_folders_own_file`] of this file first.
 fn read_dotfile(start: &Path) -> Option<(PathBuf, String)> {
     for dir in start.ancestors() {
         let file = dir.join(DOTFILE);
@@ -1330,7 +1339,7 @@ pub use across::*;
 pub use check::{check_file, guards, not_checked, Checked, MOST_PROBLEMS};
 pub use identity::identity_at;
 pub use import::Imported;
-pub use moving::backup_to;
+pub use moving::{backup_to, is_a_folders_own_file};
 pub use remembered::Remembered;
 use identity::*;
 use moving::*;

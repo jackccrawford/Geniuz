@@ -707,6 +707,385 @@ fn crossing_drives_carries_writes_still_in_the_wal_and_retires_the_original() {
     assert!(retired.join(DB_FILE).is_file(), "the original is retired, never deleted");
 }
 
+/// Both of SQLite's locks on a folder, as another program would find them: the one on
+/// its file and the one on its index.
+#[cfg(unix)]
+fn sqlite_locks_held(db: &Path) -> bool {
+    remembered::locked_by_this_program(db) && remembered::index_locked_by_this_program(db)
+}
+
+/// A move to another drive copies the folder while its own connection holds writers
+/// off, and then closes the original off through that same connection. On Mac and
+/// Linux, opening the folder's file to copy it and closing it again would give up that
+/// connection's locks, and those of any other thread with the folder open: another
+/// program on an older SQLite could then remove the log, and the closing-off would be
+/// written and never seen. So the file is read through SQLite's own handle, and a
+/// connection that had the folder open still has its locks when the move is done.
+#[cfg(unix)]
+#[test]
+fn a_move_to_another_drive_leaves_sqlites_locks_on_the_folder() {
+    let (tmp, reg) = setup();
+    let f = reg.create("Work", "", None).unwrap();
+    add_memory(&f.db_path, M1);
+    let held = Connection::open(&f.db_path).unwrap();
+    let _: i64 = held.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0)).unwrap();
+    assert!(sqlite_locks_held(&f.db_path), "an open folder is locked");
+
+    let dest = tmp.path().join("drive");
+    std::fs::create_dir_all(&dest).unwrap();
+    let dir = f.db_path.parent().unwrap().to_path_buf();
+    let retired = copy_then_retire(&dir, &dest, &f, quiesce(&f.db_path).unwrap()).unwrap();
+
+    assert!(sqlite_locks_held(&retired.join(DB_FILE)), "the move gave up a lock on the folder it moved");
+    drop(held);
+    let moved = read_identity(&dest.join(&f.uuid).join(DB_FILE)).unwrap();
+    assert_eq!(moved.uuid, f.uuid);
+    assert_eq!(moved.stats().unwrap().0, 1);
+}
+
+/// The other files in a folder's directory are copied by opening them. One that is a
+/// symbolic link, or has more than one name, may be the folder's own file, the index
+/// beside it, or another folder's file: opened and closed, it would give up SQLite's
+/// locks there. So the move is refused before anything is copied, and the locks stay.
+/// A file of the person's own with two names is refused with them: which file a second
+/// name belongs to can't be told without looking everywhere.
+#[cfg(unix)]
+#[test]
+fn a_move_to_another_drive_refuses_a_file_that_may_be_another_name() {
+    for kind in [
+        "a second name for the folder's file",
+        "a symbolic link to the folder's file",
+        "a second name for the folder's index",
+        "a symbolic link to the folder's index",
+        "a symbolic link to another folder's file",
+        "a file of the person's with two names",
+    ] {
+        let (tmp, reg) = setup();
+        let f = reg.create("Work", "", None).unwrap();
+        add_memory(&f.db_path, M1);
+        let other = reg.create("Other", "", None).unwrap();
+        let dir = f.db_path.parent().unwrap().to_path_buf();
+        let held = Connection::open(&f.db_path).unwrap();
+        let _: i64 = held.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0)).unwrap();
+        let held_other = Connection::open(&other.db_path).unwrap();
+        let _: i64 = held_other.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0)).unwrap();
+        let index = PathBuf::from(format!("{}-shm", f.db_path.display()));
+        assert!(index.is_file(), "{kind}: an open folder has its index beside it");
+        let odd = dir.join("notes.txt");
+        match kind {
+            "a second name for the folder's file" => std::fs::hard_link(&f.db_path, &odd).unwrap(),
+            "a symbolic link to the folder's file" => std::os::unix::fs::symlink(&f.db_path, &odd).unwrap(),
+            "a second name for the folder's index" => std::fs::hard_link(&index, &odd).unwrap(),
+            "a symbolic link to the folder's index" => std::os::unix::fs::symlink(&index, &odd).unwrap(),
+            "a symbolic link to another folder's file" => std::os::unix::fs::symlink(&other.db_path, &odd).unwrap(),
+            _ => {
+                std::fs::write(&odd, "someone's").unwrap();
+                std::fs::hard_link(&odd, tmp.path().join("the-same-notes.txt")).unwrap();
+            }
+        }
+        let dest = tmp.path().join("drive");
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let err = copy_then_retire(&dir, &dest, &f, quiesce(&f.db_path).unwrap()).unwrap_err();
+        assert!(err.contains("notes.txt") && err.contains("is a link or has another name"), "{kind}: {err}");
+        assert!(sqlite_locks_held(&f.db_path), "{kind}: the refusal gave up a lock on the folder");
+        assert!(sqlite_locks_held(&other.db_path), "{kind}: the refusal gave up a lock on another folder");
+        assert!(f.db_path.is_file() && !dest.join(&f.uuid).exists(), "{kind}: nothing moved");
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0, "{kind}: nothing was left on the other drive");
+        drop((held, held_other));
+    }
+}
+
+/// Every listing finishes moves that were stopped, the window's every 15 seconds among
+/// them, and opens each one's marker to see whether its move is still running. In a
+/// directory others may write in, a stopped move can be planted with a marker that is a
+/// link to an open folder's file, or a second name for it. It is passed over unopened:
+/// the folder keeps its locks, and nothing is written through the link.
+#[cfg(unix)]
+#[test]
+fn a_listing_passes_over_a_stopped_move_whose_marker_may_be_another_name() {
+    for kind in ["a symbolic link", "a second name"] {
+        let (_tmp, reg) = setup();
+        let work = reg.create("Work", "", None).unwrap();
+        add_memory(&work.db_path, M1);
+        let held = Connection::open(&work.db_path).unwrap();
+        let _: i64 = held.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0)).unwrap();
+        let index = PathBuf::from(format!("{}-shm", work.db_path.display()));
+        let before = std::fs::metadata(&work.db_path).unwrap().len();
+
+        let planted = reg.home.join(format!("{}00000000-0000-0000-0000-000000000000", MOVING_PREFIX));
+        std::fs::create_dir_all(&planted).unwrap();
+        if kind == "a symbolic link" {
+            std::os::unix::fs::symlink(&work.db_path, planted.join(MOVE_OWNER)).unwrap();
+            std::os::unix::fs::symlink(&index, planted.join(MOVE_TOKEN)).unwrap();
+        } else {
+            std::fs::hard_link(&work.db_path, planted.join(MOVE_OWNER)).unwrap();
+            std::fs::hard_link(&index, planted.join(MOVE_TOKEN)).unwrap();
+        }
+
+        let mut seen = Remembered::default();
+        for pass in 1..=2 {
+            listed(&reg, &mut seen);
+            assert!(sqlite_locks_held(&work.db_path), "{kind}: listing {pass} gave up a lock on the folder");
+        }
+        reg.scan();
+        assert!(sqlite_locks_held(&work.db_path), "{kind}: a plain listing gave up a lock on the folder");
+        assert_eq!(super::moving::read_marker(&planted.join(MOVE_TOKEN)), None, "{kind}: the token was read");
+        assert!(sqlite_locks_held(&work.db_path), "{kind}: asking for the token gave up a lock");
+        assert!(planted.is_dir(), "{kind}: what was planted is left where it is");
+        assert_eq!(std::fs::metadata(&work.db_path).unwrap().len(), before, "{kind}: nothing was written through");
+        drop(held);
+    }
+    // A marker a move made itself is a plain file of one name, and is read.
+    let (tmp, _reg) = setup();
+    let plain = tmp.path().join(MOVE_TOKEN);
+    std::fs::write(&plain, "abc\n").unwrap();
+    assert_eq!(super::moving::read_marker(&plain).as_deref(), Some("abc\n"));
+}
+
+/// A pipe is neither a link nor a second name. One planted as a stopped move's marker
+/// would be opened for writing with nobody reading it, and waited on for ever: the
+/// listing would never come back, nor any after it in the same program. It is opened
+/// without waiting and passed over, and so is one planted as the move's token.
+#[cfg(unix)]
+#[test]
+fn a_pipe_where_a_stopped_moves_marker_would_be_does_not_stop_a_listing() {
+    let (_tmp, reg) = setup();
+    let work = reg.create("Work", "", None).unwrap();
+    add_memory(&work.db_path, M1);
+    let planted = reg.home.join(format!("{}00000000-0000-0000-0000-000000000000", MOVING_PREFIX));
+    std::fs::create_dir_all(&planted).unwrap();
+    let (marker, token) = (planted.join(MOVE_OWNER), planted.join(MOVE_TOKEN));
+    for pipe in [&marker, &token] {
+        let path = std::ffi::CString::new(pipe.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o666) }, 0);
+    }
+    let (done, waiting) = std::sync::mpsc::channel();
+    let (home, asked) = (reg.home.clone(), token.clone());
+    std::thread::spawn(move || {
+        let reg = Registry::new(home);
+        let listed = reg.scan_remembering(&mut Remembered::default());
+        let plain = reg.scan();
+        let words = super::moving::read_marker(&asked);
+        let names = |s: &Scan| s.folders.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        let _ = done.send((names(&listed), names(&plain), words));
+    });
+    let got = waiting.recv_timeout(std::time::Duration::from_secs(10));
+    // Whatever happened, anything left waiting on a pipe is let go, so the test ends.
+    for pipe in [&marker, &token] {
+        let _ = std::fs::OpenOptions::new().read(true).write(true).open(pipe);
+    }
+    let (listed, plain, words) = got.expect("the listing came back");
+    assert_eq!(listed, ["My memory", "Work"]);
+    assert_eq!(plain, ["My memory", "Work"]);
+    assert_eq!(words, None, "a pipe is not a token");
+    assert!(planted.is_dir(), "what was planted is left where it is");
+}
+
+/// Run both kinds of listing on another thread and give what they found, or nothing if
+/// they had not come back in ten seconds. `pipes` are opened afterwards whatever
+/// happened, so that anything left waiting on one is let go and the test ends.
+#[cfg(unix)]
+fn listed_within_ten_seconds(home: &Path, pipes: &[&Path]) -> Option<(Vec<String>, Vec<String>, Vec<(PathBuf, String)>)> {
+    let (done, waiting) = std::sync::mpsc::channel();
+    let home = home.to_path_buf();
+    std::thread::spawn(move || {
+        let reg = Registry::new(home);
+        let remembering = reg.scan_remembering(&mut Remembered::default());
+        let plain = reg.scan();
+        let names = |s: &Scan| s.folders.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        let _ = done.send((names(&remembering), names(&plain), plain.unreadable.clone()));
+    });
+    let got = waiting.recv_timeout(std::time::Duration::from_secs(10)).ok();
+    for pipe in pipes {
+        let _ = std::fs::OpenOptions::new().read(true).write(true).open(pipe);
+    }
+    got
+}
+
+#[cfg(unix)]
+fn make_pipe(at: &Path) {
+    let path = std::ffi::CString::new(at.to_string_lossy().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o666) }, 0);
+}
+
+/// SQLite opens a folder's file to read it, and the journal beside it when one is
+/// there, and waits. A pipe planted under the journal's name, in a directory others may
+/// write in, would hold a listing for good. The folder is named as one that can't be
+/// opened, with the reason, and the listing comes back with the others.
+#[cfg(unix)]
+#[test]
+fn a_pipe_where_a_folders_journal_would_be_does_not_stop_a_listing() {
+    let (_tmp, reg) = setup();
+    let work = reg.create("Work", "", None).unwrap();
+    add_memory(&work.db_path, M1);
+    let pipe = PathBuf::from(format!("{}-journal", work.db_path.display()));
+    make_pipe(&pipe);
+    let (remembering, plain, unreadable) = listed_within_ten_seconds(&reg.home, &[&pipe]).expect("the listing came back");
+    assert_eq!(remembering, ["My memory"]);
+    assert_eq!(plain, ["My memory"]);
+    let [(file, why)] = unreadable.as_slice() else { panic!("{:?}", unreadable) };
+    assert_eq!(file, &work.db_path);
+    assert!(why.contains("memory.db-journal beside it is not a file"), "{why}");
+    // Taken away, the folder is listed again, with what it held.
+    std::fs::rename(&pipe, work.db_path.with_file_name("was-a-pipe")).unwrap();
+    assert_eq!(listed(&reg, &mut Remembered::default()), [("My memory".to_string(), 0), ("Work".to_string(), 1)]);
+}
+
+/// SQLite follows a link to a folder's file before it looks for a journal, so what it
+/// would open is beside the file, not beside the link. Something that is not a file
+/// under the journal's name beside a link is no reason not to open the folder through
+/// it; a pipe beside the file is, by whichever name the folder is opened.
+#[cfg(unix)]
+#[test]
+fn what_is_beside_a_link_to_a_folders_file_is_not_taken_for_its_journal() {
+    let (tmp, reg) = setup();
+    let work = reg.create("Work", "", None).unwrap();
+    add_memory(&work.db_path, M1);
+    let elsewhere = tmp.path().join("elsewhere");
+    std::fs::create_dir_all(elsewhere.join(format!("{DB_FILE}-journal"))).unwrap();
+    let link = elsewhere.join(DB_FILE);
+    std::os::unix::fs::symlink(&work.db_path, &link).unwrap();
+    assert_eq!(read_identity(&link).map(|f| f.uuid), Some(work.uuid.clone()), "opened through the link");
+
+    let pipe = PathBuf::from(format!("{}-journal", work.db_path.display()));
+    make_pipe(&pipe);
+    let (done, waiting) = std::sync::mpsc::channel();
+    let through = link.clone();
+    std::thread::spawn(move || {
+        let _ = done.send(open_read_only(&through).err());
+    });
+    let got = waiting.recv_timeout(std::time::Duration::from_secs(10));
+    let _ = std::fs::OpenOptions::new().read(true).write(true).open(&pipe);
+    let why = got.expect("the open came back").expect("a pipe beside the file is a reason not to open it");
+    assert!(why.contains("memory.db-journal beside it is not a file"), "{why}");
+}
+
+/// A stopped move that says it is final has its copy checked through SQLite. A pipe
+/// planted where the copy would be is not opened: the stopped move waits, and the
+/// listing comes back.
+#[cfg(unix)]
+#[test]
+fn a_pipe_where_a_stopped_moves_copy_would_be_does_not_stop_a_listing() {
+    let (_tmp, reg) = setup();
+    let work = reg.create("Work", "", None).unwrap();
+    add_memory(&work.db_path, M1);
+    let planted = reg.home.join(format!("{}00000000-0000-0000-0000-000000000000", MOVING_PREFIX));
+    std::fs::create_dir_all(&planted).unwrap();
+    std::fs::write(planted.join(MOVE_COMMITTED), "").unwrap();
+    let pipe = planted.join(DB_FILE);
+    make_pipe(&pipe);
+    let (remembering, plain, _) = listed_within_ten_seconds(&reg.home, &[&pipe]).expect("the listing came back");
+    assert_eq!(remembering, ["My memory", "Work"]);
+    assert_eq!(plain, ["My memory", "Work"]);
+    assert!(planted.is_dir(), "what was planted is left where it is");
+}
+
+/// A move's hidden directory on the other drive is made new, in one step. One that is
+/// there already, or a link under its name, stops the move before anything is written.
+#[cfg(unix)]
+#[test]
+fn a_move_to_another_drive_makes_its_hidden_directory_new() {
+    for kind in ["a directory", "a link to a directory"] {
+        let (tmp, reg) = setup();
+        let f = reg.create("Work", "", None).unwrap();
+        add_memory(&f.db_path, M1);
+        let dir = f.db_path.parent().unwrap().to_path_buf();
+        let dest = tmp.path().join("drive");
+        std::fs::create_dir_all(&dest).unwrap();
+        let theirs = tmp.path().join("theirs");
+        std::fs::create_dir_all(&theirs).unwrap();
+        let staging = dest.join(format!("{}{}", MOVING_PREFIX, f.uuid));
+        if kind == "a directory" {
+            std::fs::create_dir(&staging).unwrap();
+        } else {
+            std::os::unix::fs::symlink(&theirs, &staging).unwrap();
+        }
+        let err = copy_then_retire(&dir, &dest, &f, quiesce(&f.db_path).unwrap()).unwrap_err();
+        assert!(err.contains("An earlier move left"), "{kind}: {err}");
+        assert_eq!(std::fs::read_dir(&theirs).unwrap().count(), 0, "{kind}: something was written through the link");
+        assert_eq!(std::fs::read_dir(&staging).map(|d| d.count()).unwrap_or(0), 0, "{kind}: something was written in what was there");
+        assert!(f.db_path.is_file(), "{kind}: the folder is where it was");
+    }
+}
+
+/// A path someone names (a file to capture, an image to attach) is asked first whether
+/// it leads to the folder's own file or to the index beside it, by any name.
+#[cfg(unix)]
+#[test]
+fn a_path_that_leads_to_a_folders_file_or_its_index_is_told_from_any_other() {
+    let (tmp, reg) = setup();
+    let f = reg.create("Work", "", None).unwrap();
+    let held = Connection::open(&f.db_path).unwrap();
+    let _: i64 = held.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0)).unwrap();
+    let index = PathBuf::from(format!("{}-shm", f.db_path.display()));
+    let second = tmp.path().join("second-name");
+    std::fs::hard_link(&f.db_path, &second).unwrap();
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&f.db_path, &link).unwrap();
+    let to_index = tmp.path().join("to-the-index");
+    std::os::unix::fs::symlink(&index, &to_index).unwrap();
+    for own in [&f.db_path, &second, &link, &index, &to_index] {
+        assert!(is_a_folders_own_file(own, &f.db_path), "{}", own.display());
+    }
+    let plain = tmp.path().join("notes.txt");
+    std::fs::write(&plain, "someone's").unwrap();
+    for not in [&plain, &tmp.path().join("not-there"), &PathBuf::from(format!("{}-wal", f.db_path.display()))] {
+        assert!(!is_a_folders_own_file(not, &f.db_path), "{}", not.display());
+    }
+    // Asking opened nothing.
+    assert!(sqlite_locks_held(&f.db_path));
+}
+
+/// The file a copy of a folder is written into is private from the moment it is made,
+/// and is never made over something that is there.
+#[cfg(unix)]
+#[test]
+fn a_copy_of_a_folder_is_written_into_a_file_private_from_its_first_moment() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, reg) = setup();
+    let f = reg.create("Work", "", None).unwrap();
+    add_memory(&f.db_path, M1);
+    // The folder's file is given wider permissions, so that anything narrower in the
+    // copy on the way can only have come from how the copy was made.
+    std::fs::set_permissions(&f.db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let made = tmp.path().join("made");
+    let file = super::moving::made_new_and_private(&made).unwrap();
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(super::moving::made_new_and_private(&made).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+    // And the finished export is as open as the folder, no more.
+    let to = tmp.path().join("export.db");
+    backup_to(&f.db_path, &to).unwrap();
+    assert_eq!(std::fs::metadata(&to).unwrap().permissions().mode() & 0o777, 0o644);
+}
+
+/// An export copies a folder that another thread of the same program may have open,
+/// and the same holds: the file is read through SQLite's own handle, so that
+/// connection keeps its locks. And the copy is the file, byte for byte.
+#[cfg(unix)]
+#[test]
+fn an_export_leaves_sqlites_locks_on_the_folder_and_is_the_file_byte_for_byte() {
+    let (tmp, reg) = setup();
+    let f = reg.create("Work", "", None).unwrap();
+    for id in [M1, M2] {
+        add_memory(&f.db_path, id);
+    }
+    let held = Connection::open(&f.db_path).unwrap();
+    let _: i64 = held.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0)).unwrap();
+    assert!(sqlite_locks_held(&f.db_path), "an open folder is locked");
+
+    let to = tmp.path().join("export.db");
+    let bytes = backup_to(&f.db_path, &to).unwrap();
+    assert!(sqlite_locks_held(&f.db_path), "the export gave up a lock on the folder");
+    drop(held);
+
+    // Read here only now that nothing has the folder open.
+    let (original, copy) = (std::fs::read(&f.db_path).unwrap(), std::fs::read(&to).unwrap());
+    assert_eq!(bytes, original.len() as u64);
+    assert!(original == copy, "the export differs from the folder's file");
+    assert_eq!(rows(&to).len(), 2);
+}
+
 #[test]
 fn a_folder_being_moved_is_not_visible_at_its_destination() {
     let (tmp, reg) = setup();
@@ -2881,6 +3260,42 @@ fn let_a_minute_pass(reg: &Registry) {
 fn listed(reg: &Registry, seen: &mut Remembered) -> Vec<(String, i64)> {
     let scan = reg.scan_remembering(seen);
     scan.folders.iter().map(|f| (f.name.clone(), seen.stats(f).unwrap().0)).collect()
+}
+
+/// A window lists its folders while another of its threads may have one open: keeping a
+/// memory, or filling in what search needs. On Mac and Linux, closing a file gives up
+/// every lock the program holds on it, SQLite's among them, so a listing that remembers
+/// opens a folder's file, its log and its index only through SQLite. With the locks
+/// gone, another program closing the folder would take itself for the last and remove
+/// the log still in use.
+#[cfg(unix)]
+#[test]
+fn a_listing_that_remembers_leaves_sqlites_lock_on_a_folder_this_program_has_open() {
+    let (_tmp, reg) = setup();
+    let work = reg.create("Work", "", None).unwrap();
+    let open = rusqlite::Connection::open(&work.db_path).unwrap();
+    let _: i64 = open.query_row("SELECT count(*) FROM memories", [], |r| r.get(0)).unwrap();
+    let locked = |db: &Path| remembered::locked_by_this_program(db) && remembered::index_locked_by_this_program(db);
+    assert!(locked(&work.db_path), "an open folder is locked");
+    let mut seen = Remembered::default();
+    for pass in 1..=3 {
+        listed(&reg, &mut seen);
+        assert!(remembered::locked_by_this_program(&work.db_path), "listing {} gave up the lock on an open folder's file", pass);
+        assert!(remembered::index_locked_by_this_program(&work.db_path), "listing {} gave up the lock on an open folder's index", pass);
+    }
+    drop(open);
+
+    // The list of archived folders goes the same way.
+    reg.create("Old", "", None).unwrap();
+    reg.archive("Old").unwrap();
+    let [old] = reg.archived_remembering(&mut seen).try_into().unwrap_or_else(|v: Vec<Folder>| panic!("{} archived folders", v.len()));
+    let open = rusqlite::Connection::open(&old.db_path).unwrap();
+    let _: i64 = open.query_row("SELECT count(*) FROM memories", [], |r| r.get(0)).unwrap();
+    assert!(locked(&old.db_path), "an open archived folder is locked");
+    for pass in 1..=3 {
+        reg.archived_remembering(&mut seen);
+        assert!(locked(&old.db_path), "archived listing {} gave up a lock on an open archived folder", pass);
+    }
 }
 
 /// A folder's directory can be one that others write in (an added directory on a shared

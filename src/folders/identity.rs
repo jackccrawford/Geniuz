@@ -10,7 +10,43 @@ thread_local! {
     pub(super) static OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Why SQLite must not be let open the file at `db`, if it must not. To read a file
+/// SQLite opens it, and the journal beside it when one is there, and waits. A pipe
+/// under either name with nobody writing to it would hold this program for good: a
+/// listing would never come back, nor any after it in a window. A folder's directory
+/// can be one that others write in, so both are looked at first, and anything there
+/// that is not a file (a pipe, a directory) is a reason not to open. One put there
+/// after the look still gets through; closing that would take SQLite itself opening
+/// without waiting. The log and the index are not looked at: SQLite opens those in a
+/// way that does not wait (measured: a pipe under either name leaves a listing
+/// running).
+///
+/// SQLite follows a link to the file before it looks for a journal, so the journal it
+/// would open is beside the file and not beside the link, and that is where this
+/// looks. What is beside a link is not SQLite's to open, and is no reason.
+fn not_a_file_to_open(db: &Path) -> Option<String> {
+    let odd = |p: &Path| std::fs::metadata(p).is_ok_and(|m| !m.is_file());
+    if odd(db) {
+        return Some(format!("Couldn't open {}: it is not a file", db.display()));
+    }
+    let real = std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
+    let mut journal = real.into_os_string();
+    journal.push("-journal");
+    let journal = PathBuf::from(journal);
+    if odd(&journal) {
+        return Some(format!(
+            "Couldn't open {}: {} beside it is not a file",
+            db.display(),
+            journal.file_name().unwrap_or_default().to_string_lossy()
+        ));
+    }
+    None
+}
+
 pub(super) fn open_read_only(db: &Path) -> Result<Connection, String> {
+    if let Some(why) = not_a_file_to_open(db) {
+        return Err(why);
+    }
     #[cfg(test)]
     OPENED.with(|n| n.set(n.get() + 1));
     Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
