@@ -78,15 +78,19 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 ; Claude Desktop reads its MCP servers only when it starts, and closing its
 ; window leaves it running in the tray, so say how to restart it for real.
 FinishedLabel=Setup has finished installing [name] on your computer.%n%nIf Claude Desktop is open, restart it so it can use Geniuz: right-click the Claude icon near the clock, choose Quit, then open Claude again.
+; The page with the one box (see [Tasks]).
+WizardSelectTasks=My memory
+SelectTasksDesc=Move it in with your other folders?
+SelectTasksLabel2=An older Geniuz kept its first folder, My memory, apart from your other folders. Setup can move it in with them. A backup is made first, and every memory stays the same.%n%nDo you use this same memory folder on another computer? Then clear the box until Geniuz there is 5.3.1 or later.
 FinishedLabelNoIcons=Setup has finished installing [name] on your computer.%n%nIf Claude Desktop is open, restart it so it can use Geniuz: right-click the Claude icon near the clock, choose Quit, then open Claude again.
 
 [Tasks]
 ; Asked only where the chosen memory folder has a first folder to move. Ticked: it is
 ; what nearly everyone wants, and what a silent install does. Cleared, it stays cleared
 ; at the next upgrade. Silent, it is cleared with /MERGETASKS="!movefirst".
+; It is the only task, so the page's own words (see [Messages]) explain it.
 Name: "movefirst"; \
-  Description: "Give this folder a directory of its own"; \
-  GroupDescription: "A folder made by an older Geniuz, usually My memory, is still where older versions kept it. Setup can give it a directory of its own, like your other folders. A backup is made first, and every memory stays the same. If another computer uses this memory folder too, clear this box until Geniuz there is 5.3.1 or later."; \
+  Description: "Move My memory in with your other folders (recommended)"; \
   Check: FirstFolderAtRoot
 
 [Files]
@@ -269,9 +273,9 @@ begin
   if Pos('"outcome": "moved"', Answer) > 0 then
   begin
     if Pos('"made_by_an_older_geniuz": true', Answer) > 0 then
-      Result := 'A folder that an older Geniuz had made beside your others now has a directory of its own, like them. A backup was made first.'
+      Result := 'A second My memory, which an older Geniuz had made, is now in with your other folders. A backup was made first.'
     else
-      Result := 'Your first folder, My memory unless you renamed it, now has a directory of its own, like your other folders. A backup was made first.';
+      Result := 'Your first folder, My memory unless you renamed it, is now in with your other folders. A backup was made first.';
   end
   else if (Pos('"outcome": "nothing_to_move"', Answer) > 0) or
     (Pos('"outcome": "already_moved"', Answer) > 0) or
@@ -280,7 +284,7 @@ begin
   else if (Pos('"outcome": "refused"', Answer) = 0) and not AtRoot then
     Result := ''
   else
-    Result := 'Your first folder was not moved to a directory of its own. Nothing is lost. To move it later, quit Claude Desktop and Geniuz, then run this in a new terminal window: geniuz folder move-first';
+    Result := 'My memory was not moved in with your other folders. Nothing is lost, and it works as before. To move it later, quit Claude Desktop and Geniuz, then run this in a new terminal window: geniuz folder move-first';
 end;
 
 // Give the first folder of a Geniuz before 5.3.1 a directory of its own. On Windows an
@@ -336,16 +340,21 @@ begin
     Log('First folder, said: ' + Result);
 end;
 
-// What was done with the first folder, said on the last page above the box that starts
-// Geniuz, which makes room for it. A silent install has no pages: it is in its log
+// What was done with the first folder, said on the last page before "Click Finish", after
+// which nobody reads on. The box that starts Geniuz makes room for it. A silent install has no pages: it is in its log
 // (/LOG) all the same.
 procedure ShowOnLastPage(const Note: String);
 var
   Before: Integer;
+  Words, Last: String;
 begin
   if Note = '' then exit;
   Before := WizardForm.FinishedLabel.Height;
-  WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 + Note;
+  Words := WizardForm.FinishedLabel.Caption;
+  Last := SetupMessage(msgClickFinish);
+  if StringChangeEx(Words, Last, Note + #13#10#13#10 + Last, True) = 0 then
+    Words := Words + #13#10#13#10 + Note;
+  WizardForm.FinishedLabel.Caption := Words;
   WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
   Before := WizardForm.FinishedLabel.Height - Before;
   WizardForm.RunList.Top := WizardForm.RunList.Top + Before;
@@ -373,7 +382,7 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep <> ssPostInstall then exit;
   if WizardIsTaskSelected('movefirst') then
-    WizardForm.StatusLabel.Caption := 'Backing up the folder and giving it a directory of its own. A large one can take a while...';
+    WizardForm.StatusLabel.Caption := 'Backing up My memory and moving it in with your other folders. A large one can take a while...';
   FirstFolderNote := MoveFirstFolder(ExpandConstant('{app}\{#MyAppExeName}'), GetDataDir(''), WizardIsTaskSelected('movefirst'));
   CollapsePathEntries;
 end;
