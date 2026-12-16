@@ -1379,7 +1379,7 @@ mod remembered;
 pub use across::*;
 pub use check::{check_file, guards, not_checked, Checked, MOST_PROBLEMS};
 pub use identity::identity_at;
-pub use first::{other_geniuz_programs, AtRoot, FirstMove, MoveFirstReport, Running, BACKUP_DIR, MOVE_FIRST};
+pub use first::{other_geniuz_programs, AtRoot, FirstMove, MoveFirstReport, Running, BACKUP_DIR, MOVE_FIRST, OTHERS_RUNNING};
 pub use import::Imported;
 pub use moving::backup_to;
 pub use remembered::Remembered;

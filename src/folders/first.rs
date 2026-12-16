@@ -885,14 +885,19 @@ fn back_in_wal(home: &Path, db: &Path) {
     }
 }
 
+/// How a refusal begins when it is the other programs running that stop the move, and
+/// names them itself. Whoever prints the refusal then has no need to list them again.
+pub const OTHERS_RUNNING: &str = "Other Geniuz programs are running";
+
 /// Why the move can't go on with these other Geniuz programs running, where there is no
 /// link for older versions; `None` when there are none and that is known.
 fn others_in_the_way(running: &Result<Vec<Running>, String>) -> Option<String> {
     match running {
         Ok(list) if list.is_empty() => None,
         Ok(list) => Some(format!(
-            "Other Geniuz programs are running: {}. Quit them (Claude Desktop runs Geniuz for its tools, \
+            "{}: {}. Quit them (Claude Desktop runs Geniuz for its tools, \
              and the Geniuz window and menu app are others), then run this again. Nothing was moved.",
+            OTHERS_RUNNING,
             list.iter().map(|r| format!("{} (process {})", r.program, r.pid)).collect::<Vec<_>>().join(", ")
         )),
         Err(why) => Some(format!("Couldn't tell whether other Geniuz programs are running ({}), so nothing was moved.", why)),

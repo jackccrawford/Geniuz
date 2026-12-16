@@ -978,13 +978,23 @@ fn move_first(reg: &Registry, json: bool) -> Result<String, String> {
     Ok(text)
 }
 
+/// The other Geniuz programs running, said for what happened. After a move, one from
+/// before 5.3.1 is to be started again. After a refusal nothing is to be done to them
+/// on that account: they are named as what may have the folder open, unless the
+/// refusal named them itself, and then nothing is said twice.
 fn running_lines(report: &MoveFirstReport) -> Vec<String> {
+    let said = match &report.outcome {
+        FirstMove::Moved { .. } => {
+            "Other Geniuz programs are running. If one is a version before 5.3.1, quit it and start it again, so that it finds your first folder where it now is:"
+        }
+        FirstMove::Refused { why, .. } if why.starts_with(geniuz::folders::OTHERS_RUNNING) => return Vec::new(),
+        FirstMove::Refused { .. } => "These Geniuz programs are running, and one of them may be what has it open:",
+        _ => return Vec::new(),
+    };
     match &report.running {
         Ok(list) if list.is_empty() => Vec::new(),
         Ok(list) => {
-            let mut lines = vec![
-                "Other Geniuz programs are running. If one is a version before 5.3.1, quit it and start it again once this is done:".to_string(),
-            ];
+            let mut lines = vec![said.to_string()];
             lines.extend(list.iter().map(|r| format!("  {} (process {})", r.program, r.pid)));
             lines
         }
@@ -1021,9 +1031,7 @@ fn move_first_text(report: &MoveFirstReport) -> String {
         }
     }
     // Said where something was moved or tried: where nothing needed moving it is noise.
-    if matches!(report.outcome, FirstMove::Moved { .. } | FirstMove::Refused { .. }) {
-        lines.extend(running_lines(report));
-    }
+    lines.extend(running_lines(report));
     lines.iter().map(|l| crate::on_screen(l)).collect::<Vec<_>>().join("\n")
 }
 
@@ -1056,4 +1064,72 @@ fn move_first_json(report: &MoveFirstReport) -> String {
 
 fn short(uuid: &str) -> String {
     uuid.chars().take(8).collect::<String>().to_uppercase()
+}
+
+#[cfg(test)]
+mod move_first_words {
+    use super::*;
+    use geniuz::folders::Running;
+
+    fn report(outcome: FirstMove) -> MoveFirstReport {
+        let running = vec![
+            Running { pid: 8408, program: "geniuz-dashboard.exe".to_string() },
+            Running { pid: 52570, program: "geniuz mcp serve".to_string() },
+        ];
+        MoveFirstReport { outcome, running: Ok(running) }
+    }
+
+    /// A refusal that names the programs in the way says it once. It did say it twice,
+    /// and the second time told the person to start an older program again "once this
+    /// is done", as if the move were going ahead (seen on Windows with the window open).
+    #[test]
+    fn a_refusal_that_names_the_programs_running_says_it_once() {
+        let why = format!(
+            "{}: geniuz-dashboard.exe (process 8408), geniuz mcp serve (process 52570). Quit them, then run this again. Nothing was moved.",
+            geniuz::folders::OTHERS_RUNNING
+        );
+        let text = move_first_text(&report(FirstMove::Refused { why: why.clone(), backup: None }));
+        assert_eq!(text, why);
+    }
+
+    /// Refused for any other reason, the programs running are named as what may have
+    /// the folder open, and nobody is told to start anything again.
+    #[test]
+    fn another_refusal_names_the_programs_as_what_may_have_it_open() {
+        let why = "/home/memory.db is open in another program, so it is left where it is. Nothing was moved.".to_string();
+        let text = move_first_text(&report(FirstMove::Refused { why: why.clone(), backup: None }));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], why);
+        assert_eq!(lines[1], "These Geniuz programs are running, and one of them may be what has it open:");
+        assert_eq!(lines[2..], ["  geniuz-dashboard.exe (process 8408)", "  geniuz mcp serve (process 52570)"]);
+        assert!(!text.contains("start it again"), "{text}");
+    }
+
+    /// After a move, an older program still running is to be started again, and that is
+    /// said as something to do now.
+    #[test]
+    fn after_a_move_an_older_program_is_to_be_started_again() {
+        let moved = FirstMove::Moved {
+            uuid: "88477a9d-5bce-4740-8c21-bfca93543aed".to_string(),
+            name: "My memory".to_string(),
+            from: "/home/memory.db".into(),
+            to: "/home/88477A9D-5BCE-4740-8C21-BFCA93543AED/memory.db".into(),
+            backup: "/home/backups/first-folder-88477A9D.db".into(),
+            memories: 5,
+            linked: false,
+        };
+        let text = move_first_text(&report(moved));
+        assert!(text.contains("If one is a version before 5.3.1, quit it and start it again, so that it finds your first folder where it now is:"), "{text}");
+        assert!(text.ends_with("  geniuz mcp serve (process 52570)"), "{text}");
+        assert!(!text.contains("once this is done"), "{text}");
+    }
+
+    /// Where nothing needed moving, the programs running are not mentioned.
+    #[test]
+    fn where_nothing_was_moved_or_tried_the_programs_running_are_not_named() {
+        for outcome in [FirstMove::Nothing, FirstMove::Already { uuid: "88477a9d".to_string(), at: "/home/x/memory.db".into() }] {
+            let text = move_first_text(&report(outcome));
+            assert!(!text.contains("process 8408"), "{text}");
+        }
+    }
 }
