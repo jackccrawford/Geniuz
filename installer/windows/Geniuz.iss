@@ -214,7 +214,7 @@ begin
     'Memory location',
     'Where should Geniuz keep your memories?',
     'Geniuz keeps your memories — and the embedding model that searches them — in this folder.' + #13#10 + #13#10 +
-    'The default works for most people. You can change it to any folder you have rights to write — for example a different drive, or a synced folder if you want memories across machines.' + #13#10 + #13#10 +
+    'The default works for most people. You can change it to any folder you have rights to write, on another drive for example. Choose one on this computer, not one that a cloud service keeps in sync: syncing a folder while Geniuz writes in it can lose memories.' + #13#10 + #13#10 +
     'You can change this later by editing the GENIUZ_HOME environment variable.',
     False, ''
   );
