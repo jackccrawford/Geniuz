@@ -137,6 +137,7 @@ Filename: "{app}\{#MyAppTrayExeName}"; \
 [Code]
 var
   DataDirPage: TInputDirWizardPage;
+  FirstFolderNote: String;
 
 // >>> earlier folder
 function ExpandEnvironmentStrings(lpSrc: String; lpDst: String; nSize: DWORD): DWORD;
@@ -232,12 +233,97 @@ begin
   Result := Pos(';' + LowerCase(ExpandConstant(Param)) + ';', ';' + LowerCase(OrigPath) + ';') = 0;
 end;
 
+// >>> first folder
+function SetEnvironmentVariable(lpName, lpValue: String): BOOL;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+
+// What the person is told about the first folder, from what `folder move-first --json`
+// answered; '' where there was nothing to move. Read from its data, not its sentences.
+// A quote inside a name or a path is escaped there, so neither can pass for the data.
+function FirstFolderSaid(const Answer: String): String;
+begin
+  if Pos('"outcome": "moved"', Answer) > 0 then
+  begin
+    if Pos('"made_by_an_older_geniuz": true', Answer) > 0 then
+      Result := 'A folder that an older Geniuz had made beside your others now has a directory of its own, like them. A backup was made first.'
+    else
+      Result := 'Your first folder, My memory unless you renamed it, now has a directory of its own, like your other folders. A backup was made first.';
+  end
+  else if (Pos('"outcome": "nothing_to_move"', Answer) > 0) or
+    (Pos('"outcome": "already_moved"', Answer) > 0) or
+    (Pos('"outcome": "set_aside"', Answer) > 0) then
+    Result := ''
+  else
+    Result := 'Your first folder was not moved to a directory of its own. Nothing is lost. To move it later, quit Claude Desktop and Geniuz, then run this in a new terminal window: geniuz folder move-first';
+end;
+
+// Give the first folder of a Geniuz before 5.3.1 a directory of its own. On Windows an
+// older Geniuz has to be out of the way for that, and here it is: its programs have been
+// stopped and replaced, and the new window has not been started. The command backs the
+// folder up first, and refuses where it can't move it. Whatever it answers, the install
+// goes on: Geniuz works with the folder in either place.
+//
+// GENIUZ_HOME is set for this installer, and so for what it starts from here on, the
+// window at the end included: the value written to the registry reaches only programs
+// started from a session that has read it since.
+function MoveFirstFolder(const Exe, Home: String): String;
+var
+  Output: TExecOutput;
+  ResultCode, I: Integer;
+  Answer: String;
+begin
+  Answer := '';
+  if not SetEnvironmentVariable('GENIUZ_HOME', Home) then
+  begin
+    // Without it the command would look in the default folder, which may not be the one.
+    Log('First folder: GENIUZ_HOME could not be set, so the move was not tried.');
+    Result := FirstFolderSaid(Answer);
+    exit;
+  end;
+  try
+    if ExecAndCaptureOutput(Exe, 'folder move-first --json', '', SW_HIDE, ewWaitUntilTerminated, ResultCode, Output) then
+    begin
+      for I := 0 to GetArrayLength(Output.StdOut) - 1 do
+      begin
+        Log('First folder: ' + Output.StdOut[I]);
+        Answer := Answer + Output.StdOut[I] + #10;
+      end;
+      for I := 0 to GetArrayLength(Output.StdErr) - 1 do
+        Log('First folder (stderr): ' + Output.StdErr[I]);
+      Log(Format('First folder: the command ended with %d.', [ResultCode]));
+    end
+    else
+      Log('First folder: the command did not start: ' + SysErrorMessage(ResultCode));
+  except
+    Log('First folder: ' + GetExceptionMessage);
+  end;
+  Result := FirstFolderSaid(Answer);
+  if Result <> '' then
+    Log('First folder, said: ' + Result);
+end;
+
+// What was done with the first folder, said on the last page above the box that starts
+// Geniuz, which makes room for it. A silent install has no pages: it is in its log
+// (/LOG) all the same.
+procedure ShowOnLastPage(const Note: String);
+var
+  Before: Integer;
+begin
+  if Note = '' then exit;
+  Before := WizardForm.FinishedLabel.Height;
+  WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 + Note;
+  WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
+  Before := WizardForm.FinishedLabel.Height - Before;
+  WizardForm.RunList.Top := WizardForm.RunList.Top + Before;
+  WizardForm.RunList.Height := WizardForm.RunList.Height - Before;
+end;
+// <<< first folder
+
 // Earlier installers added another PATH entry on every upgrade. Collapse those.
-procedure CurStepChanged(CurStep: TSetupStep);
+procedure CollapsePathEntries;
 var
   Path, Entry: string;
 begin
-  if CurStep <> ssPostInstall then exit;
   if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Path) then exit;
   Entry := ';' + ExpandConstant('{app}') + ';';
   Path := ';' + Path + ';';
@@ -245,6 +331,21 @@ begin
   while Pos(Entry + Copy(Entry, 2, Length(Entry) - 1), Path) > 0 do
     StringChangeEx(Path, Entry + Copy(Entry, 2, Length(Entry) - 1), Entry, True);
   RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Copy(Path, 2, Length(Path) - 2));
+end;
+
+// After the files are in place and the hidden [Run] steps are done; before the window
+// is started from the last page.
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep <> ssPostInstall then exit;
+  WizardForm.StatusLabel.Caption := 'Giving your first folder a directory of its own...';
+  FirstFolderNote := MoveFirstFolder(ExpandConstant('{app}\{#MyAppExeName}'), GetDataDir(''));
+  CollapsePathEntries;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if CurPageID = wpFinished then ShowOnLastPage(FirstFolderNote);
 end;
 
 // A running copy would lock the files this installer has to replace.
