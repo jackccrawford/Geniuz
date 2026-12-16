@@ -40,8 +40,9 @@ file and the script disagree, the script is right; fix this file.
   done. The last page says what was done; nothing is said where there was
   nothing to move. A move that is refused, or a command that fails, never fails
   the install: the page says so, with the command to run later. Everything the
-  command answered is in the install log (`/LOG=<file>`), which is where a
-  silent install says it.
+  command answered, the reason for a refusal included, is in the install log:
+  `Setup Log <date> #<n>.txt` in `%TEMP%`, or the file named with `/LOG=<file>`.
+  A silent install says it only there.
 - **Launch.** Then the dashboard is launched; that step is skipped in a silent
   install. It is given the chosen folder as its `GENIUZ_HOME`, as the move is.
   Before 5.3.1 it was not, and after a first install into a folder other than
@@ -73,7 +74,7 @@ not launched until the next login.
 
 ## Build
 
-Requires Inno Setup 6+ (`ISCC.exe`) on a Windows machine:
+Requires Inno Setup 6.4 or later (`ISCC.exe`; the script uses `ExecAndCaptureOutput`) on a Windows machine:
 
 ```powershell
 choco install innosetup -y

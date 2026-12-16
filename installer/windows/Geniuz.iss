@@ -44,6 +44,12 @@ DefaultGroupName=Geniuz
 DisableProgramGroupPage=yes
 ; Per-user install only — no admin elevation, no all-users option.
 PrivilegesRequired=lowest
+; Programs started after the install, a new terminal among them, get the PATH and the
+; GENIUZ_HOME written below without signing in again.
+ChangesEnvironment=yes
+; A log in %TEMP% every time, not only with /LOG: it holds why a first folder was not
+; moved, which the last page says in one sentence.
+SetupLogging=yes
 OutputDir=output
 OutputBaseFilename=Geniuz-Setup
 Compression=lzma2
@@ -238,9 +244,11 @@ function SetEnvironmentVariable(lpName, lpValue: String): BOOL;
   external 'SetEnvironmentVariableW@kernel32.dll stdcall';
 
 // What the person is told about the first folder, from what `folder move-first --json`
-// answered; '' where there was nothing to move. Read from its data, not its sentences.
-// A quote inside a name or a path is escaped there, so neither can pass for the data.
-function FirstFolderSaid(const Answer: String): String;
+// answered; '' where there was nothing to move. Read from its data, not its sentences
+// (a test beside the command holds the form looked for here). A quote inside a name or a
+// path is escaped there, so neither can pass for the data. With no answer at all, a
+// folder still at the root is the sign that there was one to move.
+function FirstFolderSaid(const Answer: String; const AtRoot: Boolean): String;
 begin
   if Pos('"outcome": "moved"', Answer) > 0 then
   begin
@@ -252,6 +260,8 @@ begin
   else if (Pos('"outcome": "nothing_to_move"', Answer) > 0) or
     (Pos('"outcome": "already_moved"', Answer) > 0) or
     (Pos('"outcome": "set_aside"', Answer) > 0) then
+    Result := ''
+  else if (Pos('"outcome": "refused"', Answer) = 0) and not AtRoot then
     Result := ''
   else
     Result := 'Your first folder was not moved to a directory of its own. Nothing is lost. To move it later, quit Claude Desktop and Geniuz, then run this in a new terminal window: geniuz folder move-first';
@@ -270,14 +280,15 @@ function MoveFirstFolder(const Exe, Home: String): String;
 var
   Output: TExecOutput;
   ResultCode, I: Integer;
-  Answer: String;
+  Answer, Root: String;
 begin
   Answer := '';
+  Root := AddBackslash(Home) + 'memory.db';
   if not SetEnvironmentVariable('GENIUZ_HOME', Home) then
   begin
     // Without it the command would look in the default folder, which may not be the one.
     Log('First folder: GENIUZ_HOME could not be set, so the move was not tried.');
-    Result := FirstFolderSaid(Answer);
+    Result := FirstFolderSaid(Answer, FileExists(Root));
     exit;
   end;
   try
@@ -297,7 +308,7 @@ begin
   except
     Log('First folder: ' + GetExceptionMessage);
   end;
-  Result := FirstFolderSaid(Answer);
+  Result := FirstFolderSaid(Answer, FileExists(Root));
   if Result <> '' then
     Log('First folder, said: ' + Result);
 end;
