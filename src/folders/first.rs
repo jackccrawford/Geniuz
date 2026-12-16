@@ -285,7 +285,9 @@ impl Registry {
     }
 
     /// Put up whichever guards are missing. A name something else already has is left
-    /// as it is.
+    /// as it is, and the link goes up all the same: with none, an older Geniuz would make
+    /// a new memory.db beside that file and take it for its own log. Through the link,
+    /// SQLite names its files after the file it leads to, and never looks at that one.
     fn put_guards_up(&self) {
         #[cfg(unix)]
         for name in GUARDS {
@@ -684,13 +686,13 @@ impl Registry {
         // else writes in this directory. A rename, not a second name, so a drive without
         // those can still hold a backup. A copy whose name can't be given stays where it
         // is and is named: once checked, it is never removed.
-        let name_it = |suffix: &str| -> Result<PathBuf, String> {
+        let name_it = |from: &Path, suffix: &str| -> Result<PathBuf, String> {
             let path = (1..100)
                 .map(|n| if n == 1 { format!("{}{}.db", stem, suffix) } else { format!("{}-{}{}.db", stem, n, suffix) })
                 .map(|name| dir.join(name))
                 .find(|p| std::fs::symlink_metadata(p).is_err())
                 .ok_or_else(|| format!("couldn't find a free name for the copy in {}", dir.display()))?;
-            std::fs::rename(&partial, &path).map_err(|e| format!("couldn't name the copy {}: {}", path.display(), e))?;
+            std::fs::rename(from, &path).map_err(|e| format!("couldn't name the copy {}: {}", path.display(), e))?;
             sync_dir(&dir);
             Ok(path)
         };
@@ -702,22 +704,11 @@ impl Registry {
                     let _ = std::fs::remove_file(&partial);
                     return Err(format!("couldn't keep the checked copy: {}", e));
                 }
-                let partial = &checked;
-                let name_it = |suffix: &str| -> Result<PathBuf, String> {
-                    let path = (1..100)
-                        .map(|n| if n == 1 { format!("{}{}.db", stem, suffix) } else { format!("{}-{}{}.db", stem, n, suffix) })
-                        .map(|name| dir.join(name))
-                        .find(|p| std::fs::symlink_metadata(p).is_err())
-                        .ok_or_else(|| format!("couldn't find a free name for the copy in {}", dir.display()))?;
-                    std::fs::rename(partial, &path).map_err(|e| format!("couldn't name the copy {}: {}", path.display(), e))?;
-                    sync_dir(&dir);
-                    Ok(path)
-                };
-                name_it("").map(|path| (path, memories)).map_err(|why| {
-                    format!("{}; the checked copy is kept at {}", why, partial.display())
+                name_it(&checked, "").map(|path| (path, memories)).map_err(|why| {
+                    format!("{}; the checked copy is kept at {}", why, checked.display())
                 })
             }
-            Err(why) => Err(match name_it("-not-verified") {
+            Err(why) => Err(match name_it(&partial, "-not-verified") {
                 Ok(kept) => format!("{}; it is kept at {}", why, kept.display()),
                 Err(_) => why,
             }),

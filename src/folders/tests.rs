@@ -3579,6 +3579,9 @@ fn a_backup_that_fails_moves_nothing() {
     {
         use std::os::unix::fs::PermissionsExt;
         let (_tmp, reg, root, uuid) = root_with_a_memory();
+        if unsafe { libc::geteuid() } == 0 {
+            return; // Permissions don't stop root.
+        }
         let dir = reg.home.join(super::first::BACKUP_DIR);
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
@@ -4010,7 +4013,7 @@ fn geniuz_db_naming_the_old_root_path_reads_the_first_folder() {
     assert_eq!(reg.resolve(None, Some(&named), None).unwrap(), root);
 }
 
-/// What the measurement of 12 Dec caught: a program opens the root path (which takes no
+/// Why the root is guarded: a program opens the root path (which takes no
 /// lock), the move happens, then the program carries on under the old name. With the
 /// guards every statement it makes fails, and nothing is written anywhere. Without them
 /// (the second half) the same connection starts a `-wal` at the root and keeps into it,
@@ -4545,10 +4548,10 @@ fn the_root_name_is_never_empty_during_the_move() {
 }
 
 // ---------------------------------------------------------------------------------------
-// After a reader's attack on 729eb12: each way it found, turned round.
+// What a program already running, or a move stopped part way, can meet afterwards.
 // ---------------------------------------------------------------------------------------
 
-/// The reader's first finding: move, archive the first folder (within the hour, then),
+/// Move, archive the first folder (within the hour, then),
 /// a scan, then a start of an older Geniuz. It ended with a 0-byte root file that neither
 /// version could read and `move-first` refused for ever. Now the link and its guards go
 /// together, the older Geniuz makes a whole first folder at the root, and `move-first`
@@ -4598,7 +4601,7 @@ fn an_empty_root_file_after_an_archived_first_folder_is_set_aside_by_a_scan() {
     }
 }
 
-/// The reader's second finding: a connection that opened the root path before the move
+/// A connection that opened the root path before the move
 /// and is used long after. With guards on a clock its writes landed in a root `-wal`
 /// nothing reads. Now the guards stand while the link does, however old: every write
 /// fails, and nothing is written anywhere.
@@ -4624,7 +4627,7 @@ fn a_connection_opened_before_the_move_still_fails_long_after() {
     assert_eq!(memory_ids(&reg.home.join(&uuid).join(DB_FILE)), [M1.to_lowercase()]);
 }
 
-/// The reader's third finding: after the first folder is archived, a second
+/// After the first folder is archived, a second
 /// `move-first` said a link led older versions to the folder when it led nowhere. Now
 /// "linked" is said only of a link that leads to a folder, and with nothing at the root
 /// there is nothing to move and no link is claimed.
@@ -4638,7 +4641,7 @@ fn move_first_claims_a_link_only_where_one_leads_to_a_folder() {
     assert!(std::fs::symlink_metadata(&root).is_err());
 }
 
-/// The reader's fourth finding: setting an empty root file aside left the root name
+/// Setting an empty root file aside left the root name
 /// missing for a moment where the link should be. Watched from another thread, it never
 /// is now.
 #[cfg(unix)]
@@ -4671,7 +4674,7 @@ fn setting_an_empty_root_file_aside_never_leaves_the_root_name_missing() {
     }
 }
 
-/// The reader's fifth finding: one file under two names, the folders' lock held by
+/// One file under two names, the folders' lock held by
 /// another program, and guards taken down on a clock, opened the way to two logs over
 /// one file. Now, while two names exist, the guards stay, nothing in this version opens
 /// the root name, and the scan that gets the lock finishes it.
@@ -4750,8 +4753,8 @@ fn the_other_programs_are_listed_again_just_before_the_rename_where_there_is_no_
 }
 
 /// A move killed while it asked whether the drive can give a file a second name leaves
-/// its probe files: the next run, under the folders' lock, takes them away (found by
-/// trial D on 33772d7). Anything else by a like name is left.
+/// its probe files: the next run, under the folders' lock, takes them away.
+/// Anything else by a like name is left.
 #[cfg(unix)]
 #[test]
 fn probes_a_killed_move_left_are_taken_away_by_the_next() {

@@ -1074,7 +1074,7 @@ fn move_first_text(report: &MoveFirstReport) -> String {
     }
     // Said where something was moved or tried: where nothing needed moving it is noise.
     lines.extend(running_lines(report));
-    lines.iter().map(|l| crate::on_screen(l)).collect::<Vec<_>>().join("\n")
+    as_listed(&lines)
 }
 
 fn move_first_json(report: &MoveFirstReport) -> String {
@@ -1092,7 +1092,7 @@ fn move_first_json(report: &MoveFirstReport) -> String {
     v["ok"] = serde_json::json!(outcome != "refused");
     v["action"] = serde_json::json!("move-first");
     v["outcome"] = serde_json::json!(outcome);
-    v["message"] = serde_json::json!(move_first_text(&MoveFirstReport { outcome: report.outcome.clone(), running: Ok(Vec::new()) }));
+    v["message"] = serde_json::json!(move_first_text(report));
     match &report.running {
         Ok(list) => {
             v["other_programs"] = serde_json::json!(list.iter().map(|r| serde_json::json!({ "pid": r.pid, "program": r.program })).collect::<Vec<_>>());
@@ -1167,6 +1167,29 @@ mod move_first_words {
         assert!(text.contains("If one is a version before 5.3.1, quit it and start it again, so that it finds your first folder where it now is:"), "{text}");
         assert!(text.ends_with("  geniuz mcp serve (process 52570)"), "{text}");
         assert!(!text.contains("once this is done"), "{text}");
+    }
+
+    /// The message in the JSON is the whole of what a person is told: what to do about a
+    /// Geniuz still running too, which the list of programs alone doesn't say. And a line
+    /// separator in a path starts no line of its own.
+    #[test]
+    fn the_json_message_says_all_a_person_is_told_and_a_path_starts_no_line() {
+        let moved = report(FirstMove::Moved {
+            uuid: "88477a9d-5bce-4740-8c21-bfca93543aed".to_string(),
+            name: "My memory".to_string(),
+            from: "/ho\u{2028}me\u{2029}/memory.db".into(),
+            to: "/home/88477A9D-5BCE-4740-8C21-BFCA93543AED/memory.db".into(),
+            backup: "/home/backups/first-folder-88477A9D.db".into(),
+            memories: 5,
+            linked: true,
+            made_again: false,
+            name_clash: false,
+        });
+        let text = move_first_text(&moved);
+        assert!(text.contains("/ho\u{FFFD}me\u{FFFD}/memory.db") && !text.contains(['\u{2028}', '\u{2029}']), "{text}");
+        let json: serde_json::Value = serde_json::from_str(&move_first_json(&moved)).unwrap();
+        assert_eq!(json["message"], text.as_str());
+        assert!(text.contains("quit it and start it again"), "{text}");
     }
 
     /// A refusal that has nothing to do with another program says nothing of the
