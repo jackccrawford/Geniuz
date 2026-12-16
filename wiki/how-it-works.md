@@ -22,7 +22,7 @@ Before 5.3.1 every data directory had a first folder, "My memory", which is `~/.
 
 `geniuz folder move-first` gives it a directory of its own, named by its ID, like every other folder. Nothing else ever moves it: not a start, a list or a read. On macOS and Linux it first makes sure the drive can give a file a second name, which the move needs (exFAT and FAT can't): if not, it says so and nothing is copied or moved.
 
-It then takes the file out of WAL mode (which SQLite refuses while another program is using it: then nothing moves) and holds it, so no other program can read or write it. Holding it, it copies the file with SQLite's own backup into `backups/` in the data directory, as `first-folder-<ID>-<date>-<time>.db`, and checks the copy (SQLite's integrity check, the folder's ID, and as many memories as the original); if the copy can't be made or doesn't check out, nothing moves. The backup is never removed, and no scan takes it for a folder.
+It then takes the file out of WAL mode (which SQLite refuses while another program is using it: then nothing moves) and holds it, so no other program can read or write it. Holding it, it copies the file with SQLite's own backup into `backups/` in the data directory, as `first-folder-<short ID>-<date>-<time>.db`, and checks the copy (SQLite's integrity check, the folder's ID, and as many memories as the original); if the copy can't be made or doesn't check out, nothing moves. The backup is never removed, and no scan takes it for a folder.
 
 Then it notes the folder's ID in a `first-folder` file, and moves it into its directory.
 
