@@ -31,8 +31,29 @@ file and the script disagree, the script is right; fix this file.
   modify rights on the memory folder (so sandboxed Claude Desktop can open the
   database); `geniuz mcp install --env GENIUZ_HOME=<folder>` writes the Claude
   Desktop MCP config with the path embedded (sandboxed Claude does not inherit
-  the user's environment). Then the dashboard is launched; that step is
-  skipped in a silent install.
+  the user's environment).
+- **The first folder.** Then, before anything starts the dashboard, the
+  installer runs `geniuz folder move-first --json` on the chosen memory folder,
+  if the box for it is ticked:
+  a Geniuz before 5.3.1 kept its first folder, My memory, as `memory.db` at the
+  root, and this gives it a directory of its own after a backup. On Windows
+  that needs every other Geniuz program stopped, which the installer has just
+  done. The last page says what was done; nothing is said where there was
+  nothing to move. A move that is refused, or a command that fails, never fails
+  the install: the page says so, with the command to run later. Everything the
+  command answered, the reason for a refusal included, is in the install log:
+  `Setup Log <date> #<n>.txt` in `%TEMP%`, or the file named with `/LOG=<file>`.
+  The log holds paths, with the Windows user name in them, and the folder's name;
+  no memories.
+  A silent install says it only there. The box is shown only where the chosen
+  memory folder has a `memory.db` at its root (the command itself looks closer), starts ticked, and stays as the person left it at the
+  next upgrade. Clear it where another computer uses the same memory folder with
+  an older Geniuz, which would make a new, empty first folder. In a silent
+  install: `/MERGETASKS="!movefirst"`.
+- **Launch.** Then the dashboard is launched; that step is skipped in a silent
+  install. It is given the chosen folder as its `GENIUZ_HOME`, as the move is.
+  Before 5.3.1 it was not, and after a first install into a folder other than
+  the default it opened the default one until the next login.
 - **Uninstall** removes the `Path` entry and `GENIUZ_HOME`, and leaves the
   memory folder and database in place by design.
 
@@ -60,7 +81,7 @@ not launched until the next login.
 
 ## Build
 
-Requires Inno Setup 6+ (`ISCC.exe`) on a Windows machine:
+Requires Inno Setup 6.4 or later (`ISCC.exe`; the script uses `ExecAndCaptureOutput`) on a Windows machine:
 
 ```powershell
 choco install innosetup -y

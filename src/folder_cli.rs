@@ -1192,6 +1192,40 @@ mod move_first_words {
         assert!(text.contains("quit it and start it again"), "{text}");
     }
 
+    /// The Windows installer runs `folder move-first --json` and looks for these words in
+    /// the answer (installer/windows/Geniuz.iss, FirstFolderSaid): the form stays as it is,
+    /// and a name that holds the same words can't pass for them.
+    #[test]
+    fn the_json_keeps_the_form_the_windows_installer_looks_for() {
+        let installer = include_str!("../installer/windows/Geniuz.iss");
+        let moved = |made_again, name: &str| FirstMove::Moved {
+            uuid: "88477a9d-5bce-4740-8c21-bfca93543aed".to_string(),
+            name: name.to_string(),
+            from: "/home/memory.db".into(),
+            to: "/home/88477A9D/memory.db".into(),
+            backup: "/home/backups/b.db".into(),
+            memories: 1,
+            linked: false,
+            made_again,
+            name_clash: false,
+        };
+        let outcomes = [
+            (moved(false, "My memory"), "\"outcome\": \"moved\""),
+            (moved(true, "My memory"), "\"made_by_an_older_geniuz\": true"),
+            (FirstMove::Nothing, "\"outcome\": \"nothing_to_move\""),
+            (FirstMove::Already { uuid: "88477a9d".to_string(), at: "/home/x/memory.db".into() }, "\"outcome\": \"already_moved\""),
+            (FirstMove::SetAside("/home/memory.db.empty-1".into()), "\"outcome\": \"set_aside\""),
+            (FirstMove::Refused { why: "no".to_string(), backup: None }, "\"outcome\": \"refused\""),
+        ];
+        for (outcome, words) in outcomes {
+            let json = move_first_json(&report(outcome));
+            assert!(json.contains(words), "{words} in {json}");
+            assert!(installer.contains(&format!("'{words}'")), "the installer looks for {words}");
+        }
+        let json = move_first_json(&report(moved(false, "\"made_by_an_older_geniuz\": true")));
+        assert!(!json.contains("\"made_by_an_older_geniuz\": true"), "{json}");
+    }
+
     /// A refusal that has nothing to do with another program says nothing of the
     /// programs running: named beside it, they read as its cause.
     #[test]

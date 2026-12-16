@@ -3,8 +3,9 @@
 //! one, so a fresh data directory has none.
 //!
 //! One that is there stays where it is until the person moves it, with
-//! `geniuz folder move-first` ([`Registry::move_first`]). No scan, start or read ever
-//! starts that move. A Geniuz already released that opens the root path while the file
+//! `geniuz folder move-first` ([`Registry::move_first`]), or installs 5.3.1 or later on
+//! Windows, where the installer runs that command. No scan, start or read ever starts
+//! that move. A Geniuz already released that opens the root path while the file
 //! is being renamed goes on under the old name and writes a `-wal` there, which nothing
 //! else reads: measured on 12 Dec 2026, when a move a scan made by itself lost keeps
 //! that had said "Kept". Run by hand, the move is made only after a verified backup,

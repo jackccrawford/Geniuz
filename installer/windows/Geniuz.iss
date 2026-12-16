@@ -44,6 +44,12 @@ DefaultGroupName=Geniuz
 DisableProgramGroupPage=yes
 ; Per-user install only — no admin elevation, no all-users option.
 PrivilegesRequired=lowest
+; Programs started after the install, a new terminal among them, get the PATH and the
+; GENIUZ_HOME written below without signing in again.
+ChangesEnvironment=yes
+; A log in %TEMP% every time, not only with /LOG: it holds why a first folder was not
+; moved, which the last page says in one sentence.
+SetupLogging=yes
 OutputDir=output
 OutputBaseFilename=Geniuz-Setup
 Compression=lzma2
@@ -72,7 +78,20 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 ; Claude Desktop reads its MCP servers only when it starts, and closing its
 ; window leaves it running in the tray, so say how to restart it for real.
 FinishedLabel=Setup has finished installing [name] on your computer.%n%nIf Claude Desktop is open, restart it so it can use Geniuz: right-click the Claude icon near the clock, choose Quit, then open Claude again.
+; The page with the one box (see [Tasks]).
+WizardSelectTasks=My memory
+SelectTasksDesc=Move it in with your other folders?
+SelectTasksLabel2=An older Geniuz kept its first folder, My memory, apart from your other folders. Setup can move it in with them. A backup is made first, and every memory stays the same.%n%nDo you use this same memory folder on another computer? Then clear the box until Geniuz there is 5.3.1 or later.
 FinishedLabelNoIcons=Setup has finished installing [name] on your computer.%n%nIf Claude Desktop is open, restart it so it can use Geniuz: right-click the Claude icon near the clock, choose Quit, then open Claude again.
+
+[Tasks]
+; Asked only where the chosen memory folder has a first folder to move. Ticked: it is
+; what nearly everyone wants, and what a silent install does. Cleared, it stays cleared
+; at the next upgrade. Silent, it is cleared with /MERGETASKS="!movefirst".
+; It is the only task, so the page's own words (see [Messages]) explain it.
+Name: "movefirst"; \
+  Description: "Move My memory in with your other folders (recommended)"; \
+  Check: FirstFolderAtRoot
 
 [Files]
 Source: "geniuz.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -137,6 +156,7 @@ Filename: "{app}\{#MyAppTrayExeName}"; \
 [Code]
 var
   DataDirPage: TInputDirWizardPage;
+  FirstFolderNote: String;
 
 // >>> earlier folder
 function ExpandEnvironmentStrings(lpSrc: String; lpDst: String; nSize: DWORD): DWORD;
@@ -194,7 +214,7 @@ begin
     'Memory location',
     'Where should Geniuz keep your memories?',
     'Geniuz keeps your memories — and the embedding model that searches them — in this folder.' + #13#10 + #13#10 +
-    'The default works for most people. You can change it to any folder you have rights to write — for example a different drive, or a synced folder if you want memories across machines.' + #13#10 + #13#10 +
+    'The default works for most people. You can change it to any folder you have rights to write, on another drive for example. Choose one on this computer, not one that a cloud service keeps in sync: syncing a folder while Geniuz writes in it can lose memories. Choosing another folder does not move the memories you already have.' + #13#10 + #13#10 +
     'You can change this later by editing the GENIUZ_HOME environment variable.',
     False, ''
   );
@@ -232,12 +252,121 @@ begin
   Result := Pos(';' + LowerCase(ExpandConstant(Param)) + ';', ';' + LowerCase(OrigPath) + ';') = 0;
 end;
 
+// >>> first folder
+function SetEnvironmentVariable(lpName, lpValue: String): BOOL;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+
+// Whether the chosen memory folder has a memory.db at its root: a first folder not moved
+// yet. (The command looks closer, and says so where there is nothing to do.)
+function FirstFolderAtRoot: Boolean;
+begin
+  Result := FileExists(AddBackslash(GetDataDir('')) + 'memory.db');
+end;
+
+// What the person is told about the first folder, from what `folder move-first --json`
+// answered; '' where there was nothing to move. Read from its data, not its sentences
+// (a test beside the command holds the form looked for here). A quote inside a name or a
+// path is escaped there, so neither can pass for the data. With no answer at all, a
+// folder still at the root is the sign that there was one to move.
+function FirstFolderSaid(const Answer: String; const AtRoot: Boolean): String;
+begin
+  if Pos('"outcome": "moved"', Answer) > 0 then
+  begin
+    if Pos('"made_by_an_older_geniuz": true', Answer) > 0 then
+      Result := 'A folder that an older Geniuz had made again is now in with your other folders. A backup was made first.'
+    else
+      Result := 'Your first folder, My memory unless you renamed it, is now in with your other folders. A backup was made first.';
+  end
+  else if (Pos('"outcome": "nothing_to_move"', Answer) > 0) or
+    (Pos('"outcome": "already_moved"', Answer) > 0) or
+    (Pos('"outcome": "set_aside"', Answer) > 0) then
+    Result := ''
+  else if (Pos('"outcome": "refused"', Answer) = 0) and not AtRoot then
+    Result := ''
+  else
+    Result := 'My memory was not moved in with your other folders. Nothing is lost, and it works as before. To move it later, quit Claude Desktop and Geniuz, then run this in a new terminal window: geniuz folder move-first';
+end;
+
+// Give the first folder of a Geniuz before 5.3.1 a directory of its own. On Windows an
+// older Geniuz has to be out of the way for that, and here it is: its programs have been
+// stopped and replaced, and the new window has not been started. The command backs the
+// folder up first, and refuses where it can't move it. Whatever it answers, the install
+// goes on: Geniuz works with the folder in either place.
+//
+// GENIUZ_HOME is set for this installer, and so for what it starts from here on, the
+// window at the end included: the value written to the registry reaches only programs
+// started from a session that has read it since.
+function MoveFirstFolder(const Exe, Home: String; const Asked: Boolean): String;
+var
+  Output: TExecOutput;
+  ResultCode, I: Integer;
+  Answer, Root: String;
+begin
+  Answer := '';
+  Root := AddBackslash(Home) + 'memory.db';
+  if not SetEnvironmentVariable('GENIUZ_HOME', Home) then
+  begin
+    // Without it the command would look in the default folder, which may not be the one.
+    Log('First folder: GENIUZ_HOME could not be set, so the move was not tried.');
+    if Asked then Result := FirstFolderSaid(Answer, FileExists(Root)) else Result := '';
+    exit;
+  end;
+  if not Asked then
+  begin
+    // Nothing to move, or the box was cleared. `geniuz folder list` still says so.
+    Log('First folder: the move was not asked for.');
+    Result := '';
+    exit;
+  end;
+  try
+    if ExecAndCaptureOutput(Exe, 'folder move-first --json', '', SW_HIDE, ewWaitUntilTerminated, ResultCode, Output) then
+    begin
+      for I := 0 to GetArrayLength(Output.StdOut) - 1 do
+      begin
+        Log('First folder: ' + Output.StdOut[I]);
+        Answer := Answer + Output.StdOut[I] + #10;
+      end;
+      for I := 0 to GetArrayLength(Output.StdErr) - 1 do
+        Log('First folder (stderr): ' + Output.StdErr[I]);
+      Log(Format('First folder: the command ended with %d.', [ResultCode]));
+    end
+    else
+      Log('First folder: the command did not start: ' + SysErrorMessage(ResultCode));
+  except
+    Log('First folder: ' + GetExceptionMessage);
+  end;
+  Result := FirstFolderSaid(Answer, FileExists(Root));
+  if Result <> '' then
+    Log('First folder, said: ' + Result);
+end;
+
+// What was done with the first folder, said on the last page before "Click Finish", after
+// which nobody reads on. The box that starts Geniuz makes room for it. A silent install has no pages: it is in its log
+// (/LOG) all the same.
+procedure ShowOnLastPage(const Note: String);
+var
+  Before: Integer;
+  Words, Last: String;
+begin
+  if Note = '' then exit;
+  Before := WizardForm.FinishedLabel.Height;
+  Words := WizardForm.FinishedLabel.Caption;
+  Last := SetupMessage(msgClickFinish);
+  if StringChangeEx(Words, Last, Note + #13#10#13#10 + Last, True) = 0 then
+    Words := Words + #13#10#13#10 + Note;
+  WizardForm.FinishedLabel.Caption := Words;
+  WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
+  Before := WizardForm.FinishedLabel.Height - Before;
+  WizardForm.RunList.Top := WizardForm.RunList.Top + Before;
+  WizardForm.RunList.Height := WizardForm.RunList.Height - Before;
+end;
+// <<< first folder
+
 // Earlier installers added another PATH entry on every upgrade. Collapse those.
-procedure CurStepChanged(CurStep: TSetupStep);
+procedure CollapsePathEntries;
 var
   Path, Entry: string;
 begin
-  if CurStep <> ssPostInstall then exit;
   if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Path) then exit;
   Entry := ';' + ExpandConstant('{app}') + ';';
   Path := ';' + Path + ';';
@@ -245,6 +374,22 @@ begin
   while Pos(Entry + Copy(Entry, 2, Length(Entry) - 1), Path) > 0 do
     StringChangeEx(Path, Entry + Copy(Entry, 2, Length(Entry) - 1), Entry, True);
   RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Copy(Path, 2, Length(Path) - 2));
+end;
+
+// After the files are in place and the hidden [Run] steps are done; before the window
+// is started from the last page.
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep <> ssPostInstall then exit;
+  if WizardIsTaskSelected('movefirst') then
+    WizardForm.StatusLabel.Caption := 'Backing up My memory and moving it in with your other folders. A large one can take a while...';
+  FirstFolderNote := MoveFirstFolder(ExpandConstant('{app}\{#MyAppExeName}'), GetDataDir(''), WizardIsTaskSelected('movefirst'));
+  CollapsePathEntries;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if CurPageID = wpFinished then ShowOnLastPage(FirstFolderNote);
 end;
 
 // A running copy would lock the files this installer has to replace.
