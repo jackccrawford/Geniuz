@@ -315,11 +315,16 @@ pub(super) fn read_marker(path: &Path) -> Option<String> {
     }
     let mut open = std::fs::OpenOptions::new();
     open.read(true);
-    // Nor through a link put there after that look.
+    // Nor through a link put there after that look, nor waiting on a pipe, which
+    // would be read for ever: it is opened without waiting, and only a file is read.
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NOFOLLOW);
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut file = open.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut words = String::new();
-    std::io::Read::read_to_string(&mut open.open(path).ok()?, &mut words).ok()?;
+    std::io::Read::read_to_string(&mut file, &mut words).ok()?;
     Some(words)
 }
 
@@ -598,10 +603,17 @@ pub(super) fn finish_interrupted_moves(
         }
         let mut open = std::fs::OpenOptions::new();
         open.create(true).truncate(false).write(true);
-        // Nor through a link put there after that look.
+        // Nor through a link put there after that look, nor waiting on a pipe. A pipe
+        // is neither a link nor a second name, and one opened for writing with nobody
+        // reading it is waited on for ever: this listing would never come back, nor
+        // any after it in the same program. Opened without waiting, it is refused.
         #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NOFOLLOW);
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NOFOLLOW | libc::O_NONBLOCK);
         let Ok(owner) = open.open(&marker) else { continue };
+        // And only a file is a marker, whatever was opened.
+        if !owner.metadata().is_ok_and(|m| m.is_file()) {
+            continue;
+        }
         if owner.try_lock().is_err() {
             continue;
         }

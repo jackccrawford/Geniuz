@@ -843,6 +843,45 @@ fn a_listing_passes_over_a_stopped_move_whose_marker_may_be_another_name() {
     assert_eq!(super::moving::read_marker(&plain).as_deref(), Some("abc\n"));
 }
 
+/// A pipe is neither a link nor a second name. One planted as a stopped move's marker
+/// would be opened for writing with nobody reading it, and waited on for ever: the
+/// listing would never come back, nor any after it in the same program. It is opened
+/// without waiting and passed over, and so is one planted as the move's token.
+#[cfg(unix)]
+#[test]
+fn a_pipe_where_a_stopped_moves_marker_would_be_does_not_stop_a_listing() {
+    let (_tmp, reg) = setup();
+    let work = reg.create("Work", "", None).unwrap();
+    add_memory(&work.db_path, M1);
+    let planted = reg.home.join(format!("{}00000000-0000-0000-0000-000000000000", MOVING_PREFIX));
+    std::fs::create_dir_all(&planted).unwrap();
+    let (marker, token) = (planted.join(MOVE_OWNER), planted.join(MOVE_TOKEN));
+    for pipe in [&marker, &token] {
+        let path = std::ffi::CString::new(pipe.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o666) }, 0);
+    }
+    let (done, waiting) = std::sync::mpsc::channel();
+    let (home, asked) = (reg.home.clone(), token.clone());
+    std::thread::spawn(move || {
+        let reg = Registry::new(home);
+        let listed = reg.scan_remembering(&mut Remembered::default());
+        let plain = reg.scan();
+        let words = super::moving::read_marker(&asked);
+        let names = |s: &Scan| s.folders.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        let _ = done.send((names(&listed), names(&plain), words));
+    });
+    let got = waiting.recv_timeout(std::time::Duration::from_secs(10));
+    // Whatever happened, anything left waiting on a pipe is let go, so the test ends.
+    for pipe in [&marker, &token] {
+        let _ = std::fs::OpenOptions::new().read(true).write(true).open(pipe);
+    }
+    let (listed, plain, words) = got.expect("the listing came back");
+    assert_eq!(listed, ["My memory", "Work"]);
+    assert_eq!(plain, ["My memory", "Work"]);
+    assert_eq!(words, None, "a pipe is not a token");
+    assert!(planted.is_dir(), "what was planted is left where it is");
+}
+
 /// A move's hidden directory on the other drive is made new, in one step. One that is
 /// there already, or a link under its name, stops the move before anything is written.
 #[cfg(unix)]
