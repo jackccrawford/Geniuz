@@ -265,6 +265,11 @@ fn execute_keep(
                     item
                 ), true);
             }
+            // The folder's own file, or the index beside it, by any name: opening it and
+            // closing it again would give up SQLite's locks on the folder this is kept in.
+            if geniuz::folders::is_a_folders_own_file(std::path::Path::new(item), std::path::Path::new(&db.db_path)) {
+                return (format!("Error: {}: that is part of this folder itself, not an image.", item), true);
+            }
             if std::path::Path::new(item).is_file() {
                 let prepared = std::fs::File::open(item)
                     .map_err(|e| format!("couldn't read it: {}", e))
@@ -1274,6 +1279,29 @@ mod tests {
         assert!(out.ends_with(&format!("searched: thread {reply} · root {root} · 2 memories · all time · oldest first")), "{out}");
         let (out, is_err) = execute_recall(&db, None, &json!({}));
         assert!(!is_err && out.contains("elsewhere"), "no query means recent: {out}");
+    }
+
+    /// An agent can be led to name any path as an image. The folder's own file, by any
+    /// name, is refused before it is opened: on Mac and Linux, opening it and closing
+    /// it again would give up SQLite's locks on the folder, in a program that goes on
+    /// running.
+    #[cfg(unix)]
+    #[test]
+    fn an_image_path_that_is_the_folders_own_file_is_refused_unopened() {
+        crate::tests_use_their_own_home();
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Registry::new(dir.path());
+        reg.ensure_default().unwrap();
+        let own = dir.path().join("memory.db");
+        assert!(own.is_file());
+        let link = dir.path().join("shot.png");
+        std::os::unix::fs::symlink(&own, &link).unwrap();
+        for path in [&own, &link] {
+            let (out, is_error) = call_tool(&reg, None, "keep", &json!({
+                "folder": "My memory", "content": "x", "gist": "x", "images": [path.to_str().unwrap()]
+            }));
+            assert!(is_error && out.contains("part of this folder itself"), "{out}");
+        }
     }
 
     #[test]

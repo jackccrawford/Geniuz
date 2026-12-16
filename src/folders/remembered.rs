@@ -28,7 +28,10 @@
 //! back looks like no change (measured). On Windows the first bytes of both files
 //! are compared too, which catches a log begun again and a commit to a file that is
 //! not in write-ahead mode. Everywhere, after [`AT_MOST`] everything is read again:
-//! what a hidden write costs is a list that much out of date, never a memory.
+//! what a hidden write costs is a list, and what the window does from it, that much
+//! out of date. Nothing is deleted on the strength of it. (The window finishes moves
+//! that were stopped from this list, so the copy of a folder moved to such a drive
+//! could be set aside to wait for a person, instead of being put in place.)
 //!
 //! On Mac and Linux a stamp opens nothing: not the folder's file, not its log, not
 //! the index beside them (`memory.db-shm`). A lock there belongs to the program and
@@ -42,7 +45,10 @@
 //! in, because it also looks for the lock on the index; with that lock gone as well,
 //! it is (measured, 3.54 on both sides). So no part of Geniuz may open and close a
 //! folder's file or its index outside SQLite in a program that can have the folder
-//! open. SQLite holds no lock on the log, and reading it leaves the others (measured),
+//! open: a copy reads the file through SQLite's own handle (`moving::copy_through`),
+//! and a file someone names is first asked whether it is one of these
+//! ([`is_a_folders_own_file`]). SQLite holds no lock on the log, and reading it
+//! leaves the others (measured),
 //! but anyone who can write in the directory can make the log's name a link to
 //! another folder's file, so the log is not opened either.
 

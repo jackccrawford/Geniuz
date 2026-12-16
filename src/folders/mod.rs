@@ -1330,7 +1330,7 @@ pub use across::*;
 pub use check::{check_file, guards, not_checked, Checked, MOST_PROBLEMS};
 pub use identity::identity_at;
 pub use import::Imported;
-pub use moving::backup_to;
+pub use moving::{backup_to, is_a_folders_own_file};
 pub use remembered::Remembered;
 use identity::*;
 use moving::*;

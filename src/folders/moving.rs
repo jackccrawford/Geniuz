@@ -150,7 +150,7 @@ pub fn backup_to(db: &Path, target: &Path) -> Result<u64, String> {
 /// already at that name, such as a link put there by another account, is neither
 /// written through nor removed.
 fn copy_into_new(db: &Path, partial: &Path) -> Result<u64, String> {
-    let mut out = match std::fs::OpenOptions::new().write(true).create_new(true).open(partial) {
+    let mut out = match made_new_and_private(partial) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             return Err(format!(
@@ -243,14 +243,26 @@ fn copy_through(holding: &Connection, out: &mut std::fs::File) -> Result<u64, St
 /// forced to disk. Read through `holding`, never opened: see [`copy_through`].
 fn copy_folder_file(holding: &Connection, db: &Path, to: &Path) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
-    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(to).map_err(io)?;
+    let mut out = made_new_and_private(to).map_err(io)?;
     out.set_permissions(std::fs::metadata(db).map_err(io)?.permissions()).map_err(io)?;
     copy_through(holding, &mut out)?;
     out.sync_all().map_err(io)
 }
 
-/// Whether two names lead to one file. Asked on Mac and Linux, where opening a second
-/// name of a folder's file and closing it gives up SQLite's locks on the folder.
+/// A file made new for a copy of a folder, and private from its first moment. Made
+/// with the usual permissions and closed down afterwards, it could be opened in
+/// between by another account, which would then read whatever is written to it later:
+/// permissions are looked at when a file is opened, not when it is read. The caller
+/// gives it the folder's own permissions before anything is written.
+pub(super) fn made_new_and_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    open.open(path)
+}
+
+/// Whether two names lead to one file.
 #[cfg(unix)]
 fn leads_to_the_same_file(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -259,9 +271,48 @@ fn leads_to_the_same_file(a: &Path, b: &Path) -> bool {
         _ => false,
     }
 }
+
+/// Whether `path` leads, by any name, to the file of the folder at `db` or to the index
+/// beside it. A program that has that folder open must not open such a path and close
+/// it again: on Mac and Linux that gives up SQLite's locks on the folder (see
+/// `remembered`). Always false on Windows, where a lock belongs to the handle.
+pub fn is_a_folders_own_file(path: &Path, db: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let mut index = db.as_os_str().to_owned();
+        index.push("-shm");
+        leads_to_the_same_file(path, db) || leads_to_the_same_file(path, Path::new(&index))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, db);
+        false
+    }
+}
+
+/// Whether a file may be another name for one that SQLite has open: a symbolic link,
+/// or a file with more than one name. A move copies the other files in a folder's
+/// directory by opening them, and such a file could be the folder's own, the index
+/// beside it, or another folder's: opened and closed, it would give up SQLite's locks
+/// there (see `copy_through`). One that can't be looked at counts. Asked on Mac and
+/// Linux; a lock on Windows belongs to the handle.
+#[cfg(unix)]
+fn may_be_another_name(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink() || m.nlink() > 1).unwrap_or(true)
+}
 #[cfg(not(unix))]
-fn leads_to_the_same_file(_: &Path, _: &Path) -> bool {
+fn may_be_another_name(_: &Path) -> bool {
     false
+}
+
+/// What a move says when it finds such a file.
+fn another_name_refusal(dir: &Path, name: &str) -> String {
+    format!(
+        "{} holds {}, which is a link or has another name somewhere, so the folder wasn't moved. Geniuz copies the other files in a folder by opening them, and doesn't open one that may be the folder's own file under another name. Take it out of the folder, then move the folder.",
+        dir.display(),
+        name
+    )
 }
 
 /// Flush the `-wal` file into the database and hold off writers. The returned
@@ -380,15 +431,9 @@ pub(super) fn copy_then_retire(dir: &Path, dest: &Path, folder: &Folder, lock: C
         if !(name.ends_with("-wal") || name.ends_with("-shm")) && !entry.path().is_file() {
             return Err(format!("{} holds something other than files, so it wasn't moved.", dir.display()));
         }
-        // The other files are copied by opening them. One that is a second name of the
-        // folder's own file, or a link to it, would be the folder's file opened and
-        // closed: see `copy_through`.
-        if name != DB_FILE && leads_to_the_same_file(&entry.path(), &dir.join(DB_FILE)) {
-            return Err(format!(
-                "{} holds {}, which is another name for the folder's own file, so it wasn't moved. Take that name away, then move the folder.",
-                dir.display(),
-                name
-            ));
+        // The other files are copied by opening them: see `may_be_another_name`.
+        if !(name == DB_FILE || name.ends_with("-wal") || name.ends_with("-shm")) && may_be_another_name(&entry.path()) {
+            return Err(another_name_refusal(dir, &name));
         }
     }
 
@@ -439,6 +484,11 @@ pub(super) fn copy_then_retire(dir: &Path, dest: &Path, folder: &Folder, lock: C
             // never opened: see `copy_through`.
             copy_folder_file(&lock, &path, &copied).map_err(|e| left(format!("Couldn't copy {}: {}.", path.display(), e)))?;
             continue;
+        }
+        // Looked at again here, a moment before it is opened: the directory can be one
+        // that others write in, and the first look was before the copy began.
+        if may_be_another_name(&path) {
+            return Err(left(another_name_refusal(dir, &name)));
         }
         std::fs::copy(&path, &copied).map_err(|e| left(format!("Couldn't copy {}: {}.", path.display(), e)))?;
         // Windows refuses to flush a file opened only to read ("Access is denied"),

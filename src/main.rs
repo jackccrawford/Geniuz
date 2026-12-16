@@ -933,6 +933,16 @@ fn capture_files(
     let mut in_part: Vec<(PathBuf, usize, usize, String)> = Vec::new();
 
     for file_path in files {
+        // The file of the folder being kept in, or the index beside it, by any name:
+        // opening it and closing it again would give up SQLite's locks on that folder,
+        // and the files after it would be kept without them.
+        if geniuz::folders::is_a_folders_own_file(file_path, std::path::Path::new(&db.db_path)) {
+            let why = "it is part of the folder being kept in, not a file to capture";
+            eprintln!("[capture] Not read: {}: {}", file_path.display(), why);
+            errors += 1;
+            not_captured.push((file_path.clone(), why.to_string()));
+            continue;
+        }
         let content = match std::fs::read_to_string(file_path) {
             Ok(c) => c,
             Err(e) => {
@@ -2365,6 +2375,31 @@ mod capture_tests {
         let p = dir.join(name);
         std::fs::write(&p, bytes).unwrap();
         p
+    }
+
+    /// The file of the folder being kept in, or the index beside it, is not a file to
+    /// capture, by whatever name it is given: opening it and closing it again would
+    /// give up SQLite's locks on the folder, on Mac and Linux, and the files after it
+    /// would be kept without them. It is named, the capture fails, and the rest is kept.
+    #[cfg(unix)]
+    #[test]
+    fn capture_does_not_open_the_folder_it_keeps_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = folder(dir.path());
+        let own = std::path::PathBuf::from(&db.db_path);
+        let link = dir.path().join("looks-like-notes.md");
+        std::os::unix::fs::symlink(&own, &link).unwrap();
+        let good = write(dir.path(), "a.md", b"kept");
+
+        let out = capture_files(&db, &[own.clone(), link.clone(), good], &[], false, "", works).unwrap_err();
+        assert!(out.contains("Captured: 1 memories from 3 file(s)"), "{out}");
+        for refused in [&own, &link] {
+            assert!(
+                out.lines().any(|l| l.contains(&*refused.to_string_lossy()) && l.contains("part of the folder being kept in")),
+                "{out}"
+            );
+        }
+        assert_eq!(db.count().unwrap(), 1);
     }
 
     /// A file not read or not kept is not captured: the run fails, so a script

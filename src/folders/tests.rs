@@ -743,34 +743,107 @@ fn a_move_to_another_drive_leaves_sqlites_locks_on_the_folder() {
     assert_eq!(moved.stats().unwrap().0, 1);
 }
 
-/// The other files in a folder's directory are copied by opening them. A second name
-/// for the folder's own file among them, or a link to it, would be that file opened and
-/// closed, so the move is refused before anything is copied, and the locks stay.
+/// The other files in a folder's directory are copied by opening them. One that is a
+/// symbolic link, or has more than one name, may be the folder's own file, the index
+/// beside it, or another folder's file: opened and closed, it would give up SQLite's
+/// locks there. So the move is refused before anything is copied, and the locks stay.
+/// A file of the person's own with two names is refused with them: which file a second
+/// name belongs to can't be told without looking everywhere.
 #[cfg(unix)]
 #[test]
-fn a_move_to_another_drive_refuses_a_second_name_for_the_folders_own_file() {
-    for kind in ["a second name", "a symbolic link"] {
+fn a_move_to_another_drive_refuses_a_file_that_may_be_another_name() {
+    for kind in [
+        "a second name for the folder's file",
+        "a symbolic link to the folder's file",
+        "a second name for the folder's index",
+        "a symbolic link to the folder's index",
+        "a symbolic link to another folder's file",
+        "a file of the person's with two names",
+    ] {
         let (tmp, reg) = setup();
         let f = reg.create("Work", "", None).unwrap();
         add_memory(&f.db_path, M1);
+        let other = reg.create("Other", "", None).unwrap();
         let dir = f.db_path.parent().unwrap().to_path_buf();
-        if kind == "a second name" {
-            std::fs::hard_link(&f.db_path, dir.join("notes.txt")).unwrap();
-        } else {
-            std::os::unix::fs::symlink(&f.db_path, dir.join("notes.txt")).unwrap();
-        }
         let held = Connection::open(&f.db_path).unwrap();
         let _: i64 = held.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0)).unwrap();
+        let held_other = Connection::open(&other.db_path).unwrap();
+        let _: i64 = held_other.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0)).unwrap();
+        let index = PathBuf::from(format!("{}-shm", f.db_path.display()));
+        assert!(index.is_file(), "{kind}: an open folder has its index beside it");
+        let odd = dir.join("notes.txt");
+        match kind {
+            "a second name for the folder's file" => std::fs::hard_link(&f.db_path, &odd).unwrap(),
+            "a symbolic link to the folder's file" => std::os::unix::fs::symlink(&f.db_path, &odd).unwrap(),
+            "a second name for the folder's index" => std::fs::hard_link(&index, &odd).unwrap(),
+            "a symbolic link to the folder's index" => std::os::unix::fs::symlink(&index, &odd).unwrap(),
+            "a symbolic link to another folder's file" => std::os::unix::fs::symlink(&other.db_path, &odd).unwrap(),
+            _ => {
+                std::fs::write(&odd, "someone's").unwrap();
+                std::fs::hard_link(&odd, tmp.path().join("the-same-notes.txt")).unwrap();
+            }
+        }
         let dest = tmp.path().join("drive");
         std::fs::create_dir_all(&dest).unwrap();
 
         let err = copy_then_retire(&dir, &dest, &f, quiesce(&f.db_path).unwrap()).unwrap_err();
-        assert!(err.contains("another name for the folder's own file"), "{kind}: {err}");
-        assert!(sqlite_locks_held(&f.db_path), "{kind}: the refusal gave up a lock");
+        assert!(err.contains("notes.txt") && err.contains("is a link or has another name"), "{kind}: {err}");
+        assert!(sqlite_locks_held(&f.db_path), "{kind}: the refusal gave up a lock on the folder");
+        assert!(sqlite_locks_held(&other.db_path), "{kind}: the refusal gave up a lock on another folder");
         assert!(f.db_path.is_file() && !dest.join(&f.uuid).exists(), "{kind}: nothing moved");
         assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0, "{kind}: nothing was left on the other drive");
-        drop(held);
+        drop((held, held_other));
     }
+}
+
+/// A path someone names (a file to capture, an image to attach) is asked first whether
+/// it leads to the folder's own file or to the index beside it, by any name.
+#[cfg(unix)]
+#[test]
+fn a_path_that_leads_to_a_folders_file_or_its_index_is_told_from_any_other() {
+    let (tmp, reg) = setup();
+    let f = reg.create("Work", "", None).unwrap();
+    let held = Connection::open(&f.db_path).unwrap();
+    let _: i64 = held.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0)).unwrap();
+    let index = PathBuf::from(format!("{}-shm", f.db_path.display()));
+    let second = tmp.path().join("second-name");
+    std::fs::hard_link(&f.db_path, &second).unwrap();
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&f.db_path, &link).unwrap();
+    let to_index = tmp.path().join("to-the-index");
+    std::os::unix::fs::symlink(&index, &to_index).unwrap();
+    for own in [&f.db_path, &second, &link, &index, &to_index] {
+        assert!(is_a_folders_own_file(own, &f.db_path), "{}", own.display());
+    }
+    let plain = tmp.path().join("notes.txt");
+    std::fs::write(&plain, "someone's").unwrap();
+    for not in [&plain, &tmp.path().join("not-there"), &PathBuf::from(format!("{}-wal", f.db_path.display()))] {
+        assert!(!is_a_folders_own_file(not, &f.db_path), "{}", not.display());
+    }
+    // Asking opened nothing.
+    assert!(sqlite_locks_held(&f.db_path));
+}
+
+/// The file a copy of a folder is written into is private from the moment it is made,
+/// and is never made over something that is there.
+#[cfg(unix)]
+#[test]
+fn a_copy_of_a_folder_is_written_into_a_file_private_from_its_first_moment() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, reg) = setup();
+    let f = reg.create("Work", "", None).unwrap();
+    add_memory(&f.db_path, M1);
+    // The folder's file is given wider permissions, so that anything narrower in the
+    // copy on the way can only have come from how the copy was made.
+    std::fs::set_permissions(&f.db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let made = tmp.path().join("made");
+    let file = super::moving::made_new_and_private(&made).unwrap();
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(super::moving::made_new_and_private(&made).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+    // And the finished export is as open as the folder, no more.
+    let to = tmp.path().join("export.db");
+    backup_to(&f.db_path, &to).unwrap();
+    assert_eq!(std::fs::metadata(&to).unwrap().permissions().mode() & 0o777, 0o644);
 }
 
 /// An export copies a folder that another thread of the same program may have open,
