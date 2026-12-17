@@ -369,12 +369,15 @@ impl Registry {
         if !LINKS_FOR_OLDER {
             return None;
         }
-        let Some(AtRoot::FirstFolder(db)) = self.at_root() else { return None };
-        let not_now = |why: String| Some(FirstMove::Refused { why, backup: None });
         // A data directory nothing can be written in: nothing to try, and nothing to say.
         if !can_write_in(&self.home) {
             return None;
         }
+        // What a move that was stopped left is finished first, as any scan does: its own
+        // guards would else be taken below for something else's.
+        self.tidy_root();
+        let Some(AtRoot::FirstFolder(db)) = self.at_root() else { return None };
+        let not_now = |why: String| Some(FirstMove::Refused { why, backup: None });
         let size = std::fs::metadata(&db).map(|m| m.len()).unwrap_or(0);
         if size > up_to {
             return not_now(format!("at {} MB it takes a while to move. {} does it.", size / MB, MOVE_FIRST));
@@ -392,7 +395,11 @@ impl Registry {
         // the moment before it fails.
         let needs = size + ROOM_LEFT;
         if free(&self.home).is_some_and(|f| f < needs) {
-            return not_now(format!("its backup needs {} MB free on the drive.", needs.div_ceil(MB)));
+            return not_now(format!(
+                "the drive is nearly full. The move needs {} MB free: its backup, and {} MB to spare.",
+                needs.div_ceil(MB),
+                ROOM_LEFT / MB
+            ));
         }
         // An older program that is running goes on under the old path: its next write
         // would fail. It is left to finish, and the move to a later start.
@@ -1262,7 +1269,7 @@ pub(super) const TRIES_FILE: &str = "first-folder-tries";
 pub(super) const MB: u64 = 1_000_000;
 
 /// What a move Geniuz makes by itself leaves free on the drive, beside its backup.
-pub(super) const ROOM_LEFT: u64 = 500 * MB;
+pub(super) const ROOM_LEFT: u64 = 100 * MB;
 
 /// The largest first folder the MCP server moves as it starts. Moving 4.2 GB took five
 /// seconds on a fast drive, and a client's next message waits that long; this much is
@@ -1270,9 +1277,20 @@ pub(super) const ROOM_LEFT: u64 = 500 * MB;
 pub const SERVER_MOVES_UP_TO: u64 = 500 * MB;
 
 /// The bytes free, for this person, on the drive that holds `dir`. `None` if it can't be told.
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+pub(super) fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // Not statvfs: macOS counts its blocks in 32 bits, and a large drive would read as full.
+    // SAFETY: all zeroes is a valid statfs, the path ends in a zero, and the result is read
+    // only if the call says it filled it in.
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statfs(path.as_ptr(), &mut fs) } == 0).then(|| fs.f_bavail.saturating_mul(u64::from(fs.f_bsize)))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 #[allow(clippy::unnecessary_cast)] // the fields' types differ between systems
-fn free_space(dir: &Path) -> Option<u64> {
+pub(super) fn free_space(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     // SAFETY: all zeroes is a valid statvfs, the path ends in a zero, and the result is
@@ -1282,7 +1300,7 @@ fn free_space(dir: &Path) -> Option<u64> {
 }
 
 #[cfg(not(unix))]
-fn free_space(_dir: &Path) -> Option<u64> {
+pub(super) fn free_space(_dir: &Path) -> Option<u64> {
     None
 }
 

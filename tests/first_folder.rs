@@ -597,7 +597,18 @@ struct Server {
 #[cfg(unix)]
 impl Server {
     fn start(mut c: Command) -> Server {
-        let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // Linux won't start a program while a file handle that wrote it is open, and one a
+        // test beside this one has just started may hold a copy of it for a moment.
+        let mut child = (0..50)
+            .find_map(|_| match c.spawn() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    None
+                }
+                done => Some(done.unwrap()),
+            })
+            .expect("the program's file stayed busy");
         let (to, from) = (child.stdin.take().unwrap(), std::io::BufReader::new(child.stdout.take().unwrap()));
         Server { child, to, from }
     }

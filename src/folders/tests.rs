@@ -4283,6 +4283,39 @@ fn a_backup_that_never_ends_is_tried_three_times() {
     assert!(!reg.home.join(TRIES_FILE).exists());
 }
 
+/// A move that was stopped once its guards were up is finished by the next start, as it is
+/// by any scan: the guards are its own, not something else's.
+#[cfg(unix)]
+#[test]
+fn a_start_clears_the_guards_a_stopped_move_left_and_moves_the_folder() {
+    let (_tmp, reg, root, uuid) = root_with_a_memory();
+    std::fs::write(reg.home.join(super::first::FIRST_FOLDER_FILE), format!("{uuid}\n")).unwrap();
+    for guard in super::first::GUARDS {
+        let _ = std::fs::remove_file(reg.home.join(guard));
+        std::fs::create_dir(reg.home.join(guard)).unwrap();
+    }
+    // Not moved now, the folder can be used again all the same.
+    assert!(matches!(by_itself(&reg, &|| Err("not now".into())), Some(FirstMove::Refused { .. })));
+    assert!(super::first::GUARDS.iter().all(|g| !reg.home.join(g).is_dir()));
+    assert_eq!(memory_ids(&root), [M1.to_lowercase()]);
+    for guard in super::first::GUARDS {
+        let _ = std::fs::remove_file(reg.home.join(guard));
+        std::fs::create_dir(reg.home.join(guard)).unwrap();
+    }
+    assert!(matches!(by_itself(&reg, &|| Ok(())), Some(FirstMove::Moved { .. })));
+}
+
+/// The free space is read, and it is bytes: no more than the drive could hold.
+#[cfg(unix)]
+#[test]
+fn the_free_space_on_a_drive_is_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let free = super::first::free_space(tmp.path()).unwrap();
+    println!("free: {free}");
+    assert!(free > 0 && free < 1 << 60, "{free}");
+    assert_eq!(super::first::free_space(&tmp.path().join("gone")), None);
+}
+
 /// Nothing is started that would fill the drive or keep an MCP client waiting, and
 /// nothing is tried, or said, where nothing can be written.
 #[cfg(unix)]
@@ -4298,7 +4331,7 @@ fn a_first_folder_too_large_for_the_drive_or_the_server_is_left_for_now() {
         other => panic!("{other:?}"),
     };
     let short = why(reg.move_first_by_itself_if(u64::MAX, &|_| Some(size + ROOM_LEFT - 1), &|| Ok(())));
-    assert!(short.contains("MB free"), "{short}");
+    assert!(short.contains("nearly full"), "{short}");
     let large = why(reg.move_first_by_itself_if(size - 1, &|_| Some(u64::MAX), &|| Ok(())));
     assert!(large.contains("takes a while"), "{large}");
     std::fs::set_permissions(&reg.home, std::fs::Permissions::from_mode(0o500)).unwrap();
