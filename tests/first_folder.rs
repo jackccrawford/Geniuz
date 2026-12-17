@@ -585,3 +585,100 @@ fn a_root_link_whose_file_is_gone_is_said_as_5_3_0_said_it() {
     assert!(all.contains("Not searched:") && all.contains(&cant), "{all}");
     assert!(std::fs::symlink_metadata(home.join("memory.db")).unwrap().file_type().is_symlink(), "left as it is");
 }
+
+/// The MCP server, given one message at a time.
+#[cfg(unix)]
+struct Server {
+    child: std::process::Child,
+    to: std::process::ChildStdin,
+    from: std::io::BufReader<std::process::ChildStdout>,
+}
+
+#[cfg(unix)]
+impl Server {
+    fn start(mut c: Command) -> Server {
+        let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let (to, from) = (child.stdin.take().unwrap(), std::io::BufReader::new(child.stdout.take().unwrap()));
+        Server { child, to, from }
+    }
+
+    fn ask(&mut self, method: &str) -> String {
+        use std::io::BufRead;
+        writeln!(self.to, r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{{}}}}"#).unwrap();
+        let mut line = String::new();
+        self.from.read_line(&mut line).unwrap();
+        assert!(line.contains(r#""result""#), "{method}: {line}");
+        line
+    }
+
+    /// End it, and what it wrote to its log.
+    fn end(self) -> String {
+        drop(self.to);
+        String::from_utf8_lossy(&self.child.wait_with_output().unwrap().stderr).into_owned()
+    }
+}
+
+/// The MCP server moves a first folder left at the root, and only once it has answered
+/// its client's first message.
+#[cfg(unix)]
+#[test]
+fn the_server_moves_the_first_folder_after_its_first_answer() {
+    let (_t, home) = fresh();
+    as_530_left_it(&home);
+    let root = home.join("memory.db");
+    let is_file = || std::fs::symlink_metadata(&root).unwrap().is_file();
+    let mut c = command(&home, &["mcp", "serve"]);
+    c.env("GENIUZ_TEST_NO_OTHER_PROGRAMS", "1");
+    let mut server = Server::start(c);
+    server.ask("initialize");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(is_file(), "moved before a second message came");
+    server.ask("tools/list");
+    assert!(!is_file() && root.exists(), "a link to the folder's new place");
+    let log = server.end();
+    assert!(log.contains("now has a directory of its own"), "{log}");
+}
+
+/// A client's handshake is answered while another program has the first folder to itself,
+/// as one that is moving it does.
+#[cfg(unix)]
+#[test]
+fn the_server_answers_its_first_message_while_the_first_folder_is_held() {
+    let (_t, home) = fresh();
+    as_530_left_it(&home);
+    let held = rusqlite::Connection::open(home.join("memory.db")).unwrap();
+    held.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;").unwrap();
+    let began = std::time::Instant::now();
+    let mut server = Server::start(command(&home, &["mcp", "serve"]));
+    server.ask("initialize");
+    assert!(began.elapsed() < std::time::Duration::from_secs(4), "{:?}", began.elapsed());
+    drop(held);
+    server.end();
+}
+
+/// An MCP server from another installation, under the name install.sh gives the program on
+/// Linux, is running: the folder stays where it is, and the log says what it waits for. On a
+/// computer where Geniuz itself is running, that one may be what is named.
+#[cfg(unix)]
+#[test]
+fn an_older_server_still_running_is_waited_for() {
+    let (t, home) = fresh();
+    as_530_left_it(&home);
+    let root = home.join("memory.db");
+    let bin = t.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let older = bin.join("geniuz.bin");
+    std::fs::copy(env!("CARGO_BIN_EXE_geniuz"), &older).unwrap();
+    let mut c = Command::new(&older);
+    c.args(["mcp", "serve"]).env("GENIUZ_HOME", t.path().join("another-home")).env_remove("GENIUZ_DB");
+    let mut other = Server::start(c);
+    other.ask("initialize");
+
+    let mut server = Server::start(command(&home, &["mcp", "serve"]));
+    server.ask("initialize");
+    server.ask("tools/list");
+    let log = server.end();
+    assert!(std::fs::symlink_metadata(&root).unwrap().is_file(), "{log}");
+    assert!(log.contains("stays where it is for now: another Geniuz is running"), "{log}");
+    other.end();
+}

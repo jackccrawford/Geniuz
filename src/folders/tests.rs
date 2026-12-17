@@ -4207,6 +4207,12 @@ fn a_refused_move_of_a_folder_made_again_leaves_its_name_as_it_was() {
     assert!(now.name.starts_with("My memory (from an older Geniuz, "), "{}", now.name);
 }
 
+/// The move Geniuz makes by itself, on a drive with room, of a folder of any size.
+#[cfg(unix)]
+fn by_itself(reg: &Registry, others: &dyn Fn() -> Result<(), String>) -> Option<FirstMove> {
+    reg.move_first_by_itself_if(u64::MAX, &|_| Some(u64::MAX), others)
+}
+
 /// The window and the MCP server move the first folder as they start, into a directory
 /// named by the ID it has, with its backup and the link. Once: after that there is
 /// nothing to try. While an older Geniuz may be running it isn't tried, and nothing on
@@ -4216,19 +4222,20 @@ fn a_refused_move_of_a_folder_made_again_leaves_its_name_as_it_was() {
 fn geniuz_moves_the_first_folder_by_itself_once_no_older_one_runs() {
     let (_tmp, reg, root, uuid) = root_with_a_memory();
     let before = snapshot(&reg.home);
-    assert_eq!(reg.move_first_by_itself_if(&|| false), None);
+    let waits = by_itself(&reg, &|| Err("an older one runs.".into()));
+    assert!(matches!(waits, Some(FirstMove::Refused { why, backup: None }) if why == "an older one runs."));
     assert_eq!(snapshot(&reg.home), before, "not now: nothing is touched");
 
-    let Some(FirstMove::Moved { uuid: got, to, linked, .. }) = reg.move_first_by_itself_if(&|| true) else { panic!("not moved") };
+    let Some(FirstMove::Moved { uuid: got, to, linked, .. }) = by_itself(&reg, &|| Ok(())) else { panic!("not moved") };
     assert_eq!((got.as_str(), &to), (uuid.as_str(), &reg.home.join(&uuid).join(DB_FILE)), "under the ID it had");
     assert!(linked && canonical(&root) == canonical(&to));
     assert_eq!(memory_ids(&to), [M1.to_lowercase()]);
     assert_eq!(reg.resolve(None, None, None).unwrap(), to);
-    assert_eq!(reg.move_first_by_itself_if(&|| panic!("nothing to move, so nothing to look for")), None);
+    assert_eq!(by_itself(&reg, &|| panic!("nothing to move, so nothing to look for")), None);
 
     // A data directory with no first folder: nothing made, nothing looked for.
     let (_tmp, reg) = setup_fresh();
-    assert_eq!(reg.move_first_by_itself_if(&|| panic!("no first folder")), None);
+    assert_eq!(by_itself(&reg, &|| panic!("no first folder")), None);
 }
 
 /// What keeps refusing the move doesn't fill the disk with backups: a guard's name that
@@ -4241,7 +4248,7 @@ fn a_move_that_is_always_refused_stops_being_tried() {
     let taken = reg.home.join("memory.db-journal");
     std::fs::create_dir(&taken).unwrap();
     std::fs::write(taken.join("someone's"), "x").unwrap();
-    assert_eq!(reg.move_first_by_itself_if(&|| true), None);
+    assert!(matches!(by_itself(&reg, &|| Ok(())), Some(FirstMove::Refused { backup: None, .. })));
     assert!(!reg.home.join(super::first::BACKUP_DIR).exists());
     std::fs::remove_dir_all(&taken).unwrap();
     let backups = reg.home.join(super::first::BACKUP_DIR);
@@ -4249,9 +4256,113 @@ fn a_move_that_is_always_refused_stops_being_tried() {
     for n in 1..=3 {
         std::fs::write(backups.join(format!("first-folder-AAAA000{n}-20261216-220000.db")), "x").unwrap();
     }
-    assert_eq!(reg.move_first_by_itself_if(&|| true), None);
+    assert!(matches!(by_itself(&reg, &|| Ok(())), Some(FirstMove::Refused { backup: None, .. })));
     assert!(std::fs::symlink_metadata(&root).unwrap().is_file());
     moved(move_first(&reg));
+}
+
+/// A backup that was stopped or failed leaves none to count, so each is counted as it is
+/// started: after three it isn't tried again by itself. A move that is made ends the count.
+#[cfg(unix)]
+#[test]
+fn a_backup_that_never_ends_is_tried_three_times() {
+    use super::first::TRIES_FILE;
+    let (_tmp, reg, root, _uuid) = root_with_a_memory();
+    // No backup can be made: its directory's name is a file's.
+    let backups = reg.home.join(super::first::BACKUP_DIR);
+    std::fs::write(&backups, "x").unwrap();
+    for n in 1..=3 {
+        assert!(matches!(by_itself(&reg, &|| Ok(())), Some(FirstMove::Refused { .. })));
+        assert_eq!(std::fs::read_to_string(reg.home.join(TRIES_FILE)).unwrap().trim(), n.to_string());
+    }
+    let Some(FirstMove::Refused { why, .. }) = by_itself(&reg, &|| panic!("not tried again")) else { panic!() };
+    assert!(why.contains("tried 3 times") && why.contains("move-first"), "{why}");
+    assert!(std::fs::symlink_metadata(&root).unwrap().is_file());
+    std::fs::remove_file(&backups).unwrap();
+    moved(move_first(&reg));
+    assert!(!reg.home.join(TRIES_FILE).exists());
+}
+
+/// Nothing is started that would fill the drive or keep an MCP client waiting, and
+/// nothing is tried, or said, where nothing can be written.
+#[cfg(unix)]
+#[test]
+fn a_first_folder_too_large_for_the_drive_or_the_server_is_left_for_now() {
+    use super::first::ROOM_LEFT;
+    use std::os::unix::fs::PermissionsExt;
+    let (_tmp, reg, root, _uuid) = root_with_a_memory();
+    let before = snapshot(&reg.home);
+    let size = std::fs::metadata(&root).unwrap().len();
+    let why = |m: Option<FirstMove>| match m {
+        Some(FirstMove::Refused { why, backup: None }) => why,
+        other => panic!("{other:?}"),
+    };
+    let short = why(reg.move_first_by_itself_if(u64::MAX, &|_| Some(size + ROOM_LEFT - 1), &|| Ok(())));
+    assert!(short.contains("MB free"), "{short}");
+    let large = why(reg.move_first_by_itself_if(size - 1, &|_| Some(u64::MAX), &|| Ok(())));
+    assert!(large.contains("takes a while"), "{large}");
+    std::fs::set_permissions(&reg.home, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // The system's own account can write anywhere.
+    if std::fs::write(reg.home.join("probe"), "").is_err() {
+        assert_eq!(by_itself(&reg, &|| Ok(())), None);
+    }
+    std::fs::set_permissions(&reg.home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _ = std::fs::remove_file(reg.home.join("probe"));
+    assert_eq!(snapshot(&reg.home), before, "nothing is touched");
+    assert!(matches!(
+        reg.move_first_by_itself_if(size, &|_| Some(size + ROOM_LEFT), &|| Ok(())),
+        Some(FirstMove::Moved { .. })
+    ));
+}
+
+/// A change that holds the folders' lock doesn't wait for itself when the folder it names
+/// isn't there.
+#[test]
+fn a_change_to_a_folder_that_is_not_here_says_so_at_once() {
+    let (_tmp, reg) = setup();
+    let began = std::time::Instant::now();
+    assert!(reg.set_pinned("Nope", true).unwrap_err().starts_with("No folder called"));
+    assert!(reg.rename("Nope", "X").unwrap_err().starts_with("No folder called"));
+    assert!(reg.set_face("Nope", "").unwrap_err().starts_with("No folder called"));
+    assert!(reg.archive("Nope").unwrap_err().starts_with("No folder called"));
+    assert!(reg.relocate("Nope", &reg.home.join("elsewhere")).unwrap_err().starts_with("No folder called"));
+    assert!(began.elapsed() < std::time::Duration::from_secs(5), "{:?}", began.elapsed());
+}
+
+/// One program in the way is enough, and it is named. One whose start can't be told is in
+/// the way; one that has ended, or is another person's, is not.
+#[cfg(unix)]
+#[test]
+fn any_program_that_may_be_an_older_one_is_waited_for() {
+    use super::first::{all_current, Started};
+    let now = std::time::SystemTime::now();
+    let list = |pids: &[u32]| pids.iter().map(|p| Running { pid: *p, program: format!("geniuz-{p}") }).collect::<Vec<_>>();
+    let started = |pid: u32| match pid {
+        1 | 2 => Started::At(now),
+        3 => Started::Gone,
+        4 => Started::AnotherPersons,
+        _ => Started::Unknown,
+    };
+    let current = |r: &Running, when: std::time::SystemTime| r.pid == 1 && when == now;
+    assert_eq!(all_current(&list(&[]), &started, &current), Ok(()));
+    assert_eq!(all_current(&list(&[1, 3, 4]), &started, &current), Ok(()));
+    for pid in [2, 5] {
+        let why = all_current(&list(&[1, pid, 3]), &started, &current).unwrap_err();
+        assert!(why.contains(&format!("geniuz-{pid}, process {pid}")), "{why}");
+    }
+}
+
+/// A file another program holds is said to be in use, not to be no folder of Geniuz's.
+#[test]
+fn a_file_held_by_another_program_is_said_to_be_in_use() {
+    let (_tmp, reg) = setup();
+    let db = reg.create("Work", "", None).unwrap().db_path;
+    let held = super::first::hold_alone(&db, || {}).unwrap();
+    let other = Connection::open(&db).unwrap();
+    other.busy_timeout(std::time::Duration::ZERO).unwrap();
+    assert!(super::identity::memory_table(&other).unwrap_err().contains("using it just now"));
+    drop(held);
+    assert!(super::identity::memory_table(&other).is_ok());
 }
 
 /// A folder looked for in the instant another program is moving it is waited for, not
@@ -4273,6 +4384,13 @@ fn a_folder_being_moved_is_waited_for_before_it_is_said_to_be_missing() {
     assert_eq!(reg.find("Work").unwrap().uuid, work.uuid);
     mover.join().unwrap();
     assert!(reg.find("Nowhere").unwrap_err().starts_with("No folder called"));
+
+    // Still being changed after the wait: that is what is said, not that it isn't here.
+    let lock = std::fs::File::open(reg.home.join(LOCK_FILE)).unwrap();
+    lock.lock().unwrap();
+    let why = reg.find("Nowhere").unwrap_err();
+    assert!(why.contains("being changed just now") && why.contains("Nowhere"), "{why}");
+    assert_eq!(reg.find("Work").unwrap().uuid, work.uuid, "one that is here is found at once");
 }
 
 /// In use at that moment, the folder stays where it is, and a later start moves it.
@@ -4282,9 +4400,9 @@ fn a_first_folder_in_use_waits_for_a_later_start() {
     let (_tmp, reg, root, _uuid) = root_with_a_memory();
     let open = Connection::open(&root).unwrap();
     open.query_row("SELECT count(*) FROM memories", [], |r| r.get::<_, i64>(0)).unwrap();
-    assert!(matches!(reg.move_first_by_itself_if(&|| true), Some(FirstMove::Refused { backup: None, .. })));
+    assert!(matches!(by_itself(&reg, &|| Ok(())), Some(FirstMove::Refused { backup: None, .. })));
     drop(open);
-    assert!(matches!(reg.move_first_by_itself_if(&|| true), Some(FirstMove::Moved { .. })));
+    assert!(matches!(by_itself(&reg, &|| Ok(())), Some(FirstMove::Moved { .. })));
 }
 
 /// Which running programs are the one installed now: from the same installation, of the
@@ -4913,11 +5031,12 @@ fn geniuz_programs_are_found_by_name() {
     );
     #[cfg(unix)]
     assert_eq!(
-        super::first::parse_ps("  1 /sbin/launchd\n 43975 /Applications/Geniuz.app/Contents/Resources/geniuz\n88782 /Applications/Geniuz.app/Contents/MacOS/Geniuz\n 9 /usr/bin/geniuz-embed\n 12 geniuz-dashboar\n"),
+        super::first::parse_ps("  1 /sbin/launchd\n 43975 /Applications/Geniuz.app/Contents/Resources/geniuz\n88782 /Applications/Geniuz.app/Contents/MacOS/Geniuz\n 9 /usr/bin/geniuz-embed\n 12 geniuz-dashboar\n 13 geniuz.bin\n"),
         [
             (43975, "/Applications/Geniuz.app/Contents/Resources/geniuz".to_string()),
             (88782, "/Applications/Geniuz.app/Contents/MacOS/Geniuz".to_string()),
             (12, "geniuz-dashboar".to_string()),
+            (13, "geniuz.bin".to_string()),
         ]
     );
     // This program is never among the others.

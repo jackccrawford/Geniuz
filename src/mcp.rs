@@ -2025,14 +2025,9 @@ mod tests {
 
 pub fn serve() {
     let reg = Registry::from_env();
-    // Fail early on a broken setup, but hold nothing: each call resolves afresh.
-    // No folder to read by default is the usual state of a data directory made by
-    // 5.3.1 or later, and nothing to report.
-    if let Err(e) = crate::get_db() {
-        if e != geniuz::folders::NO_FOLDER_NAMED {
-            eprintln!("[geniuz] Couldn't open your folder: {}", e);
-        }
-    }
+    // No folder is opened before the handshake is answered: each call opens its own, and
+    // says what is wrong with it. Opened here to say so early, one that another program
+    // was moving or copying kept a client waiting, for half a minute in a trial.
 
     // Build the embedding backend once and reuse it for every
     // remember call. Constructing a fresh ort::Session per call inside a
@@ -2080,7 +2075,7 @@ pub fn serve() {
         // here between two messages, when this program has no folder open.
         if std::mem::replace(&mut answered_one, true) && !tried_the_move {
             tried_the_move = true;
-            geniuz::folders::say_moved(reg.move_first_by_itself());
+            geniuz::folders::say_moved(reg.move_first_by_itself(geniuz::folders::SERVER_MOVES_UP_TO));
         }
 
         let request: JsonRpcRequest = match serde_json::from_str(&line) {

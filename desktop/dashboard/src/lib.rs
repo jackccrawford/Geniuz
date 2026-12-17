@@ -1391,7 +1391,7 @@ pub fn run() {
     std::thread::spawn(|| {
         let reg = Registry::from_env();
         // A first folder from before 5.3.1 gets a directory of its own, once.
-        geniuz::folders::say_moved(reg.move_first_by_itself());
+        geniuz::folders::say_moved(reg.move_first_by_itself(u64::MAX));
         backfill_in_background(&reg);
     });
     tauri::Builder::default()

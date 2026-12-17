@@ -10,7 +10,7 @@ impl Registry {
     }
 
     pub(super) fn archive_unlocked(&self, query: &str) -> Result<PathBuf, String> {
-        let folder = self.find(query)?;
+        let folder = self.find_now(query)?;
         let dir = folder
             .db_path
             .parent()
@@ -144,7 +144,7 @@ impl Registry {
             return Err(format!("{} already exists.", target.display()));
         }
         std::fs::rename(dir, &target).map_err(|e| format!("Couldn't move {}: {}", dir.display(), e))?;
-        self.find(&folder.uuid)
+        self.find_now(&folder.uuid)
     }
 }
 
