@@ -2062,6 +2062,8 @@ pub fn serve() {
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
+    let mut answered_one = false;
+    let mut tried_the_move = false;
 
     for line in stdin.lock().lines() {
         let line = match line {
@@ -2071,6 +2073,14 @@ pub fn serve() {
 
         if line.trim().is_empty() {
             continue;
+        }
+
+        // A first folder from before 5.3.1 gets a directory of its own, once. After the
+        // handshake has been answered, as the backup of a large one takes a while, and
+        // here between two messages, when this program has no folder open.
+        if std::mem::replace(&mut answered_one, true) && !tried_the_move {
+            tried_the_move = true;
+            geniuz::folders::say_moved(reg.move_first_by_itself());
         }
 
         let request: JsonRpcRequest = match serde_json::from_str(&line) {

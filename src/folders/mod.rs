@@ -500,6 +500,18 @@ impl Registry {
     /// characters of its UUID. A name or UUID that matches nothing is an error:
     /// a typo must never send a memory somewhere else.
     pub fn find(&self, query: &str) -> Result<Folder, String> {
+        let found = self.find_now(query);
+        // Looked at in the instant it is moved, a folder is in neither place: told it
+        // isn't here, an agent may make another of that name. So before that is said, a
+        // change under way is waited for, and the folders are looked at again.
+        if found.as_ref().is_err_and(|e| e.starts_with("No folder called")) && self.home.join(LOCK_FILE).exists() {
+            drop(self.folders_lock(30));
+            return self.find_now(query);
+        }
+        found
+    }
+
+    fn find_now(&self, query: &str) -> Result<Folder, String> {
         let scan = self.scan();
         let q = query.trim().to_lowercase();
         let id_hit = |uuid: &str| {
@@ -1388,7 +1400,7 @@ mod remembered;
 pub use across::*;
 pub use check::{check_file, guards, not_checked, Checked, MOST_PROBLEMS};
 pub use identity::identity_at;
-pub use first::{other_geniuz_programs, AtRoot, FirstMove, MoveFirstReport, Running, refused_as_in_use, BACKUP_DIR, MOVE_FIRST, OTHERS_RUNNING};
+pub use first::{other_geniuz_programs, say_moved, AtRoot, FirstMove, MoveFirstReport, Running, refused_as_in_use, BACKUP_DIR, MOVE_FIRST, OTHERS_RUNNING};
 pub use import::Imported;
 pub use moving::{backup_to, is_a_folders_own_file};
 pub use remembered::Remembered;

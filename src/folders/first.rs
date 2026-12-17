@@ -2,13 +2,13 @@
 //! a Geniuz before 5.3.1 made, read when no folder is named. From 5.3.1 nothing makes
 //! one, so a fresh data directory has none.
 //!
-//! One that is there stays where it is until the person moves it, with
-//! `geniuz folder move-first` ([`Registry::move_first`]), or installs 5.3.1 or later on
-//! Windows, where the installer runs that command. No scan, start or read ever starts
-//! that move. A Geniuz already released that opens the root path while the file
+//! One that is there gets a directory named by its ID, like every other folder: by itself
+//! as the window or the MCP server starts ([`Registry::move_first_by_itself`]), on Windows
+//! by the installer, or at once with `geniuz folder move-first` ([`Registry::move_first`]).
+//! No scan or read ever starts that move. A Geniuz already released that opens the root path while the file
 //! is being renamed goes on under the old name and writes a `-wal` there, which nothing
 //! else reads: measured on 12 Dec 2026, when a move a scan made by itself lost keeps
-//! that had said "Kept". Run by hand, the move is made only after a verified backup,
+//! that had said "Kept". Now the move is made only after a verified backup,
 //! only while no other program is using the file, and with the root guarded (see
 //! [`hold_alone`] and `guard_root`).
 //!
@@ -308,7 +308,7 @@ impl Registry {
     }
 
     /// The folders' lock, trying `tries` times a tenth of a second apart.
-    fn folders_lock(&self, tries: usize) -> Option<std::fs::File> {
+    pub(super) fn folders_lock(&self, tries: usize) -> Option<std::fs::File> {
         for n in 0..tries {
             if let Some(l) = self.try_folders_lock() {
                 return Some(l);
@@ -343,6 +343,42 @@ impl Registry {
     /// nothing at the root, or the folder moved already, it says so and changes nothing.
     pub fn move_first(&self) -> MoveFirstReport {
         self.move_first_with(&other_geniuz_programs)
+    }
+
+    /// The same move, made by Geniuz itself: the window and the MCP server ask for it as
+    /// they start, so My memory ends up in a directory named by its ID, like every other
+    /// folder, with nobody asked. `None` where it wasn't tried: nothing to move, or not
+    /// now, and the next start asks again.
+    ///
+    /// Not on Windows: there the installer does it, and a person can tell it not to.
+    pub fn move_first_by_itself(&self) -> Option<FirstMove> {
+        self.move_first_by_itself_if(&others_are_current)
+    }
+
+    /// [`Registry::move_first_by_itself`], with the look at the other Geniuz programs given.
+    pub(super) fn move_first_by_itself_if(&self, others_current: &dyn Fn() -> bool) -> Option<FirstMove> {
+        if !LINKS_FOR_OLDER || !matches!(self.at_root(), Some(AtRoot::FirstFolder(_))) {
+            return None;
+        }
+        // What would refuse the move only after its backup is made is looked for first:
+        // asked at every start, it would leave a backup each time.
+        let taken = GUARDS.iter().any(|g| std::fs::symlink_metadata(self.home.join(g)).is_ok_and(|m| !m.is_file()));
+        if taken || self.first_backups() >= TRIES_BY_ITSELF {
+            return None;
+        }
+        // An older program that is running goes on under the old path: its next write
+        // would fail. It is left to finish, and the move to a later start.
+        if !others_current() {
+            return None;
+        }
+        Some(self.move_first_with(&|| Ok(Vec::new())).outcome)
+    }
+
+    /// How many backups of a first folder are here.
+    fn first_backups(&self) -> usize {
+        std::fs::read_dir(self.home.join(BACKUP_DIR))
+            .map(|entries| entries.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("first-folder-")).count())
+            .unwrap_or(0)
     }
 
     /// [`Registry::move_first`], with the way to list the other Geniuz programs given:
@@ -1152,6 +1188,145 @@ pub(super) fn is_link_for_older(db: &Path) -> bool {
         return false;
     };
     file == DB_FILE && id.to_str().is_some_and(is_folder_id)
+}
+
+/// What a move Geniuz made by itself came to, for the log of the program that made it. A
+/// refusal is said there too, and the next start asks again.
+pub fn say_moved(outcome: Option<FirstMove>) {
+    match outcome {
+        Some(FirstMove::Moved { name, to, backup, .. }) => {
+            eprintln!("[geniuz] {} now has a directory of its own, {}. A backup is at {}.", name, to.display(), backup.display())
+        }
+        Some(FirstMove::Refused { why, .. }) => eprintln!("[geniuz] The first folder stays where it is for now: {}", why),
+        _ => {}
+    }
+}
+
+/// A move Geniuz makes by itself is not tried again once there are this many backups:
+/// something keeps refusing it, and `folder move-first` says what.
+const TRIES_BY_ITSELF: usize = 3;
+
+/// Whether every other Geniuz program this person is running is the one installed now:
+/// the window, the menu app or an MCP server from the same installation as this program,
+/// started after that was put in place. Replacing an app leaves what is running as it
+/// was, under the same name and path: only when it started tells. Those three hold no
+/// folder open between calls. Any other Geniuz program (`watch` follows a folder for as
+/// long as it runs), one from elsewhere, or one that can't be told, is not.
+#[cfg(unix)]
+fn others_are_current() -> bool {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("GENIUZ_TEST_NO_OTHER_PROGRAMS").is_some_and(|v| v == "1") {
+        return true;
+    }
+    let Ok(own) = std::env::current_exe().and_then(std::fs::canonicalize) else { return false };
+    let Ok(programs) = other_geniuz_programs() else { return false };
+    programs.iter().all(|r| {
+        // Another person's program has another data directory.
+        match owner_and_start(r.pid) {
+            Started::Gone | Started::AnotherPersons => true,
+            Started::Unknown => false,
+            Started::At(when) => program_of(r.pid).is_some_and(|exe| is_current(&own, &exe, &r.program, when)),
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn others_are_current() -> bool {
+    false
+}
+
+#[cfg(unix)]
+enum Started {
+    At(std::time::SystemTime),
+    AnotherPersons,
+    Gone,
+    Unknown,
+}
+
+/// Who runs a program and when it started, by `ps`, to the second.
+#[cfg(unix)]
+fn owner_and_start(pid: u32) -> Started {
+    let Ok(out) = std::process::Command::new("ps").args(["-o", "uid=", "-o", "etime=", "-p", &pid.to_string()]).output() else {
+        return Started::Unknown;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut parts = text.split_whitespace();
+    let (Some(uid), Some(etime)) = (parts.next(), parts.next()) else { return Started::Gone };
+    // SAFETY: geteuid takes nothing and can't fail.
+    if uid.parse::<u32>().ok() != Some(unsafe { libc::geteuid() }) {
+        return Started::AnotherPersons;
+    }
+    match parse_etime(etime).and_then(|ago| std::time::SystemTime::now().checked_sub(ago)) {
+        Some(when) => Started::At(when),
+        None => Started::Unknown,
+    }
+}
+
+/// `ps -o etime=`: `[[dd-]hh:]mm:ss`.
+#[cfg(unix)]
+pub(super) fn parse_etime(text: &str) -> Option<std::time::Duration> {
+    let (days, clock) = match text.split_once('-') {
+        Some((d, rest)) => (d.parse::<u64>().ok()?, rest),
+        None => (0, text),
+    };
+    let parts: Vec<u64> = clock.split(':').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    let (h, m, s) = match parts[..] {
+        [m, s] => (0, m, s),
+        [h, m, s] => (h, m, s),
+        _ => return None,
+    };
+    Some(std::time::Duration::from_secs(((days * 24 + h) * 60 + m) * 60 + s))
+}
+
+/// The file a running program was started from. On Linux one that has been replaced
+/// since reads as "… (deleted)", which is no file, and so is not current.
+#[cfg(target_os = "linux")]
+fn program_of(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn program_of(pid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: the buffer is as long as it is said to be, and only what is written is read.
+    let n = unsafe { libc::proc_pidpath(pid as libc::c_int, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    (n > 0).then(|| {
+        buf.truncate(n as usize);
+        PathBuf::from(std::ffi::OsString::from_vec(buf))
+    })
+}
+
+#[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+fn program_of(_pid: u32) -> Option<PathBuf> {
+    None
+}
+
+/// Where a program's installation is: the outermost app bundle it is in, or its directory.
+#[cfg(unix)]
+fn installation(exe: &Path) -> Option<PathBuf> {
+    let bundle = exe.ancestors().filter(|p| p.extension().is_some_and(|e| e == "app")).last();
+    bundle.or_else(|| exe.parent()).map(Path::to_path_buf)
+}
+
+/// Whether the program at `exe`, with command line `args`, started at `when`, is one of
+/// this installation that holds no folder open between calls (see `others_are_current`).
+#[cfg(unix)]
+pub(super) fn is_current(own: &Path, exe: &Path, args: &str, when: std::time::SystemTime) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(exe) = std::fs::canonicalize(exe) else { return false };
+    let name = exe.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    // The menu app is `Geniuz`, the command line `geniuz`: told apart by their case.
+    let quiet = name == "Geniuz" || name == "geniuz-dashboard" || args.trim_end().ends_with(" mcp serve");
+    if !quiet || installation(&exe) != installation(own) {
+        return false;
+    }
+    // When the file was put there: its change time, which a copy can't carry along as it
+    // can the time of its contents. A start is known to the second, so one within two
+    // seconds of it is not taken for later.
+    let Ok(meta) = std::fs::metadata(&exe) else { return false };
+    let placed = std::time::UNIX_EPOCH + std::time::Duration::new(meta.ctime().max(0) as u64, 0);
+    when >= placed + std::time::Duration::from_secs(2)
 }
 
 /// The names Geniuz's programs run under: the command line (and the MCP server and
