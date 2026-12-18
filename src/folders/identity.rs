@@ -145,8 +145,16 @@ pub(super) fn is_geniuz_store(db: &Path) -> bool {
 /// The table holding a store's memories and its UUID column. Files from before
 /// Geniuz 4.0 used other names; they are brought forward by a script, not read here.
 pub(super) fn memory_table(conn: &Connection) -> Result<(&'static str, &'static str), String> {
-    if conn.prepare("SELECT memory_uuid FROM memories LIMIT 1").is_ok() {
-        return Ok(("memories", "memory_uuid"));
+    match conn.prepare("SELECT memory_uuid FROM memories LIMIT 1") {
+        Ok(_) => return Ok(("memories", "memory_uuid")),
+        // Held by another program, as a folder is while it is moved: nothing is known of
+        // its tables.
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if matches!(e.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) =>
+        {
+            return Err("Another program is using it just now. Try again in a moment.".to_string())
+        }
+        Err(_) => {}
     }
     Err("It has no memory table from Geniuz 4.0 or later.".to_string())
 }

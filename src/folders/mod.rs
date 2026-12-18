@@ -240,6 +240,9 @@ pub struct Registry {
     home: PathBuf,
 }
 
+/// How long a lookup waits for another program to finish changing the folders.
+const CHANGE_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+
 impl Registry {
     pub fn new(home: impl Into<PathBuf>) -> Self {
         Self { home: home.into() }
@@ -484,7 +487,7 @@ impl Registry {
     /// Pin a folder to the top of every list, or stop.
     pub fn set_pinned(&self, query: &str, on: bool) -> Result<Folder, String> {
         self.with_registry_lock(|| {
-            let folder = self.find(query)?;
+            let folder = self.find_now(query)?;
             let mut all = self.pinned();
             all.retain(|p| !p.eq_ignore_ascii_case(&folder.uuid));
             if on {
@@ -500,6 +503,41 @@ impl Registry {
     /// characters of its UUID. A name or UUID that matches nothing is an error:
     /// a typo must never send a memory somewhere else.
     pub fn find(&self, query: &str) -> Result<Folder, String> {
+        let found = self.find_now(query);
+        // Looked at in the instant it is moved, a folder is in neither place: told it
+        // isn't here, an agent may make another of that name. So before that is said, a
+        // change under way is waited for, and the folders are looked at again.
+        if !found.as_ref().is_err_and(|e| e.starts_with("No folder called")) {
+            return found;
+        }
+        if self.change_under_way(CHANGE_WAIT) {
+            return self.find_now(query).map_err(|e| {
+                if !e.starts_with("No folder called") {
+                    return e;
+                }
+                format!("The folders are being changed just now, so \"{}\" couldn't be looked up. Try again in a moment.", query.trim())
+            });
+        }
+        self.find_now(query)
+    }
+
+    /// Wait, for `at_most`, until no other program is changing the folders, and say
+    /// whether one still is. Where the lock can't be opened there is nothing to wait for.
+    fn change_under_way(&self, at_most: std::time::Duration) -> bool {
+        let Ok(lock) = std::fs::File::open(self.home.join(LOCK_FILE)) else { return false };
+        let until = std::time::Instant::now() + at_most;
+        while matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+            if std::time::Instant::now() >= until {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// [`Registry::find`], as the folders are at this moment: for a change that holds the
+    /// folders' lock itself, and would wait for its own.
+    fn find_now(&self, query: &str) -> Result<Folder, String> {
         let scan = self.scan();
         let q = query.trim().to_lowercase();
         let id_hit = |uuid: &str| {
@@ -869,11 +907,11 @@ impl Registry {
     }
 
     fn rename_unlocked(&self, query: &str, new_name: &str) -> Result<Folder, String> {
-        let folder = self.find(query)?;
+        let folder = self.find_now(query)?;
         let name = validate_name(new_name)?;
         self.check_name_free(&name, Some(&folder.uuid))?;
         replace_meta(&folder.db_path, KEY_NAME, &name)?;
-        self.find(&folder.uuid)
+        self.find_now(&folder.uuid)
     }
 
     pub fn describe(&self, query: &str, description: &str) -> Result<Folder, String> {
@@ -890,11 +928,11 @@ impl Registry {
         // Under the lock, so a move or an archive can't take the folder from
         // under the write.
         self.with_registry_lock(|| {
-            let folder = self.find(query)?;
+            let folder = self.find_now(query)?;
             if face != folder.face {
                 replace_meta(&folder.db_path, KEY_FACE, &face)?;
             }
-            self.find(&folder.uuid)
+            self.find_now(&folder.uuid)
         })
     }
 
@@ -1388,7 +1426,7 @@ mod remembered;
 pub use across::*;
 pub use check::{check_file, guards, not_checked, Checked, MOST_PROBLEMS};
 pub use identity::identity_at;
-pub use first::{other_geniuz_programs, AtRoot, FirstMove, MoveFirstReport, Running, refused_as_in_use, BACKUP_DIR, MOVE_FIRST, OTHERS_RUNNING};
+pub use first::{other_geniuz_programs, say_moved, AtRoot, FirstMove, MoveFirstReport, Running, refused_as_in_use, SERVER_MOVES_UP_TO, BACKUP_DIR, MOVE_FIRST, OTHERS_RUNNING};
 pub use import::Imported;
 pub use moving::{backup_to, is_a_folders_own_file};
 pub use remembered::Remembered;

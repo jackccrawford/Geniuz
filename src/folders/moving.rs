@@ -14,7 +14,7 @@ impl Registry {
     }
 
     pub(super) fn relocate_unlocked(&self, query: &str, dest: &Path) -> Result<Relocated, String> {
-        let folder = self.find(query)?;
+        let folder = self.find_now(query)?;
         let dir = folder
             .db_path
             .parent()
@@ -87,7 +87,7 @@ impl Registry {
                 let _ = self.remove_unlocked(old_parent);
             }
         }
-        Ok(Relocated { folder: self.find(&folder.uuid)?, left_behind })
+        Ok(Relocated { folder: self.find_now(&folder.uuid)?, left_behind })
     }
 }
 

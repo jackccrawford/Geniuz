@@ -152,12 +152,12 @@ struct GeniuzMenu: View {
 
     // MARK: - Header
 
-    /// How much is held, beside the version: the one number a person uses.
+    /// How much the folder shown holds, with its name: alone, the number reads as
+    /// everything there is.
     private var headerDetail: String {
         let version = "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0")"
         guard service.folderExists else { return version }
-        let noun = service.memoryCount == 1 ? "memory" : "memories"
-        return "\(formattedCount(service.memoryCount)) \(noun) · \(version)"
+        return "\(formattedCount(service.memoryCount)) in \(currentFolderName) · \(version)"
     }
 
     private var header: some View {

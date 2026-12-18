@@ -1388,7 +1388,12 @@ pub fn run() {
         geniuz::private::Found::StillOpen(note) => eprintln!("[geniuz] {}", note),
         _ => {}
     }
-    std::thread::spawn(|| backfill_in_background(&Registry::from_env()));
+    std::thread::spawn(|| {
+        let reg = Registry::from_env();
+        // A first folder from before 5.3.1 gets a directory of its own, once.
+        geniuz::folders::say_moved(reg.move_first_by_itself(u64::MAX));
+        backfill_in_background(&reg);
+    });
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // Re-launch attempt: focus the existing window instead of
