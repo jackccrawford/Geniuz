@@ -33,7 +33,7 @@ On a Mac, the menubar tells you when a newer Geniuz is out, and **Download** ope
 | You use | Next step |
 |---|---|
 | Claude Code, Cursor, Windsurf | `geniuz skill` prints instructions to give your agent |
-| Claude Desktop | Connects by itself when Geniuz opens. Restart Claude Desktop once. To connect by hand: `geniuz mcp install`. It keeps a data folder the entry already names (before 5.3.5 it dropped it); `--env GENIUZ_HOME=<that folder, as a full path>` sets or changes it, `--env GENIUZ_HOME=` with nothing after it goes back to the default, and `geniuz mcp status` shows the folder Claude is given |
+| Claude Desktop | Connects by itself when Geniuz opens. Restart Claude Desktop once. To connect by hand: `geniuz mcp install`. It keeps a data folder the entry already names (before 5.3.5 it dropped it); `--env GENIUZ_HOME=<that folder, as a full path>` sets or changes it, `--env GENIUZ_HOME=` with nothing after it goes back to the default, and `geniuz mcp status` says which data folder the entry gives Claude, or that it names none |
 | Your own agents | Call `geniuz keep` and `geniuz recall` from a shell, or run `geniuz mcp serve` |
 
 Then keep talking. Your AI saves what matters as you go. Tomorrow, in a new chat, ask it what you told it today.
@@ -50,7 +50,7 @@ Over MCP there are five tools. The server also explains to a connecting AI when 
 | `story` | Returns the method for telling the story of a topic from the memories: what happened, in order, what was decided and why, what changed along the way, and what is still open, each fact traced to its memory. The AI then does the reading |
 | `welcome` | A short first visit, for a person who asks to be shown Geniuz: a few steps that keep one note of theirs and find it again, and a ready-made page. The same welcome is an MCP prompt, in apps that list prompts |
 
-A parameter a tool doesn't take is refused by name, and nothing is done. Before 5.3.3 it was ignored, so a misspelled `folder` could read the wrong place without a word.
+A parameter a tool doesn't take is refused by name, and nothing is done. Before 5.3.3 it was ignored, so a misspelled `folder` could read the wrong place without a word. A name that starts with `_` is let through: those are left for the app that calls the tool.
 
 ## Commands
 

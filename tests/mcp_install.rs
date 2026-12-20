@@ -91,6 +91,13 @@ fn an_install_by_hand_keeps_the_data_folder_and_says_so() {
     let config = config_inside(&s, None);
     let chosen_s = chosen.to_string_lossy().into_owned();
 
+    // A first install that names no folder: status says the entry names none, and where
+    // Claude's Geniuz then keeps its notes.
+    let said = out(&geniuz(&s, None, &["mcp", "install"]));
+    assert!(!said.contains("Data folder:"), "{said}");
+    let said = out(&geniuz(&s, None, &["mcp", "status"]));
+    assert!(said.contains(&format!("Data folder: none is named in the entry, so Claude's Geniuz uses its default, {}", default.display())), "{said}");
+
     // As an installer does it: the folder is given.
     let said = out(&geniuz(&s, None, &["mcp", "install", "--env", &format!("GENIUZ_HOME={chosen_s}")]));
     assert!(said.lines().any(|l| l.trim() == format!("Data folder: {chosen_s}")), "{said}");
@@ -113,11 +120,19 @@ fn an_install_by_hand_keeps_the_data_folder_and_says_so() {
     assert!(said.contains("There is no folder at that path yet"), "{said}");
     assert_eq!(entry_env(&config), serde_json::json!({ "GENIUZ_HOME": missing }));
 
+    // A path that is a file is called that: Geniuz can't use it at all.
+    let file = s.home.join("a-file");
+    std::fs::write(&file, "not a folder").unwrap();
+    let said = out(&geniuz(&s, None, &["mcp", "install", "--env", &format!("GENIUZ_HOME={}", file.display())]));
+    assert!(said.contains("That path is a file, not a folder"), "{said}");
+    let said = out(&geniuz(&s, None, &["mcp", "status"]));
+    assert!(said.contains("That path is a file, not a folder"), "{said}");
+
     // The way back to the default: nothing after the equals sign.
     let said = out(&geniuz(&s, None, &["mcp", "install", "--env", "GENIUZ_HOME="]));
     assert!(said.contains(&format!("Data folder: the default, {} (the entry's GENIUZ_HOME is empty)", default.display())), "{said}");
     let said = out(&geniuz(&s, None, &["mcp", "status"]));
-    assert!(!said.contains("Data folder:"), "{said}");
+    assert!(said.contains(&format!("Data folder: the default, {} (the entry's GENIUZ_HOME is empty)", default.display())), "{said}");
     assert!(!said.contains("In this command's own data directory"), "{said}");
 
     // From a shell whose GENIUZ_HOME is elsewhere, the entry that names none still gives

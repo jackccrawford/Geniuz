@@ -1837,7 +1837,7 @@ mod tests {
         let start = json!({"mcpServers": {"Geniuz": {"command": "/old", "env": {"GENIUZ_HOME": "notes", "OTHER": "x"}}}}).to_string();
         std::fs::write(&config, &start).unwrap();
         let written = install_to_path(&config, PROGRAM, &serde_json::Map::new()).unwrap();
-        assert_eq!(written.left_out.as_deref(), Some("notes"));
+        assert_eq!(written.left_out, Some(LeftOut::NotFullPath("notes".to_string())));
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
         assert_eq!(v["mcpServers"]["Geniuz"]["env"], json!({"OTHER": "x"}));
         let said = data_folder_lines(&written, false);
@@ -1869,11 +1869,11 @@ mod tests {
         let written = laid_over(env_of(&[("Other", "x")]), &env_of(&[("OTHER", "y")]), true);
         assert_eq!(written.env, env_of(&[("OTHER", "y")]), "any name given replaces its kept spelling");
         let written = laid_over(env_of(&[("Geniuz_Home", "notes")]), &nothing, true);
-        assert_eq!((written.env.len(), written.left_out.as_deref()), (0, Some("notes")), "and one that is no full path is left out under any spelling");
+        assert_eq!((written.env.len(), written.left_out), (0, Some(LeftOut::NotFullPath("notes".to_string()))), "and one that is no full path is left out under any spelling");
         // One that is not text names no folder: left out, and given back as it was written.
         let number: serde_json::Map<String, Value> = json!({"GENIUZ_HOME": 5, "OTHER": "x"}).as_object().unwrap().clone();
         let written = laid_over(number.clone(), &nothing, false);
-        assert_eq!((written.env, written.left_out.as_deref()), (env_of(&[("OTHER", "x")]), Some("5")));
+        assert_eq!((written.env, written.left_out), (env_of(&[("OTHER", "x")]), Some(LeftOut::NotText("5".to_string()))));
         let written = laid_over(number, &env_of(&[("GENIUZ_HOME", &new)]), false);
         assert_eq!((written.env, written.left_out), (env_of(&[("GENIUZ_HOME", &new), ("OTHER", "x")]), None));
 
@@ -1910,6 +1910,27 @@ mod tests {
 
         let none = EntryEnv { env: serde_json::Map::new(), left_out: None };
         assert!(data_folder_lines(&none, false).is_empty(), "an entry that names none, and nothing given: nothing to say");
+
+        // A path that is a file is not "nothing there yet": Geniuz can't use it at all.
+        let file = tmp.path().join("a-file");
+        std::fs::write(&file, "not a folder").unwrap();
+        let a_file = data_folder_lines(&naming(&file.to_string_lossy()), true);
+        assert_eq!(a_file.len(), 2, "{a_file:?}");
+        assert!(a_file[1].starts_with("That path is a file, not a folder"), "{a_file:?}");
+
+        // What the entry held is shown without what a terminal would act on.
+        let escape = format!("{there}/\u{1b}[2Jgone");
+        let said = data_folder_lines(&naming(&escape), true);
+        assert!(!said.iter().any(|l| l.contains('\u{1b}')) && said[0].contains("/\u{FFFD}[2Jgone"), "{said:?}");
+        let left = EntryEnv { env: serde_json::Map::new(), left_out: Some(LeftOut::NotFullPath("no\u{1b}tes".to_string())) };
+        let said = data_folder_lines(&left, false);
+        assert!(!said[0].contains('\u{1b}') && said[0].contains("not a full path (\"no\u{FFFD}tes\")"), "{said:?}");
+
+        // One that was not text is said to be that, not "not a full path".
+        let not_text = EntryEnv { env: serde_json::Map::new(), left_out: Some(LeftOut::NotText("42".to_string())) };
+        let said = data_folder_lines(&not_text, false);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("The entry's GENIUZ_HOME was not text (42)") && said[0].contains("left out"), "{said:?}");
     }
 
     /// The count install gives is of this command's own data directory. It is what
@@ -1948,18 +1969,59 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let there = tmp.path().to_string_lossy().into_owned();
         let missing = tmp.path().join("not-made").to_string_lossy().into_owned();
+        let default = std::path::PathBuf::from(full("/home/you/.geniuz"));
+        let status = |env: &serde_json::Map<String, Value>| status_data_folder_lines(env, &default);
         assert_eq!(
-            status_data_folder_lines(&env_of(&[("GENIUZ_HOME", &there)])),
+            status(&env_of(&[("GENIUZ_HOME", &there)])),
             vec![format!("Data folder: {there} (the one Claude's Geniuz is given)")]
         );
-        let nothing_there = status_data_folder_lines(&env_of(&[("GENIUZ_HOME", &missing)]));
+        let nothing_there = status(&env_of(&[("GENIUZ_HOME", &missing)]));
         assert_eq!(nothing_there.len(), 2, "{nothing_there:?}");
         assert!(nothing_there[1].contains("no folder at that path"), "{nothing_there:?}");
-        let refused = status_data_folder_lines(&env_of(&[("GENIUZ_HOME", "notes")]));
+        let file = tmp.path().join("a-file");
+        std::fs::write(&file, "not a folder").unwrap();
+        let a_file = status(&env_of(&[("GENIUZ_HOME", &file.to_string_lossy())]));
+        assert_eq!(a_file.len(), 2, "{a_file:?}");
+        assert!(a_file[1].contains("That path is a file, not a folder"), "{a_file:?}");
+        let refused = status(&env_of(&[("GENIUZ_HOME", "notes")]));
         assert_eq!(refused.len(), 1, "{refused:?}");
         assert!(refused[0].contains("\"notes\" is not a full path") && refused[0].contains("won't start"), "{refused:?}");
-        assert!(status_data_folder_lines(&env_of(&[("GENIUZ_HOME", "")])).is_empty());
-        assert!(status_data_folder_lines(&serde_json::Map::new()).is_empty());
+
+        // An entry that names none, or an empty one, is said too: it is where Claude reads.
+        assert_eq!(
+            status(&env_of(&[("GENIUZ_HOME", "")])),
+            vec![format!("Data folder: the default, {} (the entry's GENIUZ_HOME is empty)", default.display())]
+        );
+        let none = status(&serde_json::Map::new());
+        assert_eq!(none.len(), 1, "{none:?}");
+        assert!(none[0].starts_with("Data folder: none is named in the entry") && none[0].contains(&default.display().to_string()), "{none:?}");
+
+        // One that is not text names no folder, and is called that.
+        let number: serde_json::Map<String, Value> = json!({"GENIUZ_HOME": 42}).as_object().unwrap().clone();
+        let not_text = status(&number);
+        assert_eq!(not_text.len(), 1, "{not_text:?}");
+        assert!(not_text[0].contains("is not text (42)"), "{not_text:?}");
+
+        // And nothing a terminal would act on reaches it from the config.
+        let said = status(&env_of(&[("GENIUZ_HOME", &format!("{there}/\u{1b}[2Jgone"))]));
+        assert!(!said.iter().any(|l| l.contains('\u{1b}')), "{said:?}");
+    }
+
+    /// Install and status read one and the same entry: Geniuz's own name before another
+    /// spelling, so status never shows one entry's program beside another's data folder.
+    #[test]
+    fn install_and_status_read_the_same_entry() {
+        let both = json!({"mcpServers": {
+            "GENIUZ": {"command": "/shout", "env": {"GENIUZ_HOME": full("/data/shout")}},
+            "Geniuz": {"command": "/own"},
+        }});
+        assert_eq!(geniuz_entry(&both).unwrap()["command"], "/own");
+        assert!(entry_env(&both).is_empty(), "its own entry has no env, and another's is not borrowed");
+        let older = json!({"mcpServers": {"geniuz": {"command": "/older"}, "other": {"command": "x"}}});
+        assert_eq!(geniuz_entry(&older).unwrap()["command"], "/older");
+        assert!(geniuz_entry(&json!({"mcpServers": {"other": {"command": "x"}}})).is_none());
+        assert!(geniuz_entry(&json!({"mcpServers": []})).is_none());
+        assert!(geniuz_entry(&json!([])).is_none());
     }
 
     /// The config is replaced by a rename, which mustn't put a file where a person keeps
@@ -3014,8 +3076,37 @@ Drag Geniuz to Applications, open it from there, and run this again.".to_string(
 struct EntryEnv {
     /// The `env` the entry now has.
     env: serde_json::Map<String, serde_json::Value>,
-    /// A GENIUZ_HOME the entry had that Geniuz refuses to start with, and so didn't keep.
-    left_out: Option<String>,
+    /// A GENIUZ_HOME the entry had that names no folder Geniuz can use, and so wasn't kept.
+    left_out: Option<LeftOut>,
+}
+
+/// Why a GENIUZ_HOME an entry had was not kept, with the value as it was written.
+#[derive(Debug, PartialEq)]
+enum LeftOut {
+    /// Geniuz refuses to start with one that is not a full path.
+    NotFullPath(String),
+    /// A number, a list: it names no folder.
+    NotText(String),
+}
+
+/// A value read from Claude's config, as the terminal is given it: whoever wrote that
+/// file chose it, and a terminal acts on a control character among its letters.
+fn shown(text: &str) -> String {
+    geniuz::folders::as_shown(text, &[])
+}
+
+/// What to say of a data folder's path where no folder is at it.
+fn at_path(home: &str) -> Option<&'static str> {
+    let path = std::path::Path::new(home);
+    if path.is_dir() {
+        None
+    } else if path.exists() {
+        Some("That path is a file, not a folder, so Geniuz can't keep or find notes there.")
+    } else {
+        // A mistyped folder gives Claude an empty Geniuz with no sign of why. It isn't
+        // refused: a folder named now and filled later is a fair thing to want.
+        Some("There is no folder at that path yet, so Claude will start there with no notes.")
+    }
 }
 
 /// What `mcp install` says of the data folder an entry now names. `given_home` is
@@ -3025,17 +3116,15 @@ fn data_folder_lines(entry: &EntryEnv, given_home: bool) -> Vec<String> {
     match env_home(&entry.env) {
         Some(home) => {
             if given_home {
-                lines.push(format!("Data folder: {}", home));
+                lines.push(format!("Data folder: {}", shown(home)));
             } else {
                 lines.push(format!(
                     "Data folder: {} (kept from the entry that was there; --env GENIUZ_HOME=<folder> changes it)",
-                    home
+                    shown(home)
                 ));
             }
-            // A mistyped folder gives Claude an empty Geniuz with no sign of why. It isn't
-            // refused: a folder named now and filled later is a fair thing to want.
-            if !std::path::Path::new(home).is_dir() {
-                lines.push("There is no folder at that path yet, so Claude will start there with no notes.".to_string());
+            if let Some(line) = at_path(home) {
+                lines.push(line.to_string());
             }
         }
         // Given with nothing after the equals sign: the entry's GENIUZ_HOME is empty, which
@@ -3046,27 +3135,46 @@ fn data_folder_lines(entry: &EntryEnv, given_home: bool) -> Vec<String> {
         )),
         None => {}
     }
-    if let Some(refused) = &entry.left_out {
-        lines.push(format!(
+    match &entry.left_out {
+        Some(LeftOut::NotFullPath(home)) => lines.push(format!(
             "The entry named a data folder that is not a full path (\"{}\"). Geniuz won't start with one, so it was left out. --env GENIUZ_HOME=<a full path> names one.",
-            refused
-        ));
+            shown(home)
+        )),
+        Some(LeftOut::NotText(value)) => lines.push(format!(
+            "The entry's GENIUZ_HOME was not text ({}), which names no folder, so it was left out. --env GENIUZ_HOME=<a full path> names one.",
+            shown(value)
+        )),
+        None => {}
     }
     lines
 }
 
-/// What `mcp status` says of the data folder an entry names.
-fn status_data_folder_lines(env: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
-    let Some(home) = env_home(env) else { return Vec::new() };
+/// What `mcp status` says of the data folder Geniuz's entry gives Claude: the one it
+/// names, that it names none, or that what it names is no folder Geniuz can use.
+fn status_data_folder_lines(env: &serde_json::Map<String, serde_json::Value>, default: &std::path::Path) -> Vec<String> {
+    let home = match env_home_value(env) {
+        None => return vec![format!(
+            "Data folder: none is named in the entry, so Claude's Geniuz uses its default, {}, unless Claude was started with a GENIUZ_HOME of its own",
+            default.display()
+        )],
+        Some(serde_json::Value::String(home)) => home,
+        Some(other) => return vec![format!(
+            "Data folder: the entry's GENIUZ_HOME is not text ({}), so it names no folder. 'geniuz mcp install' leaves it out, and --env GENIUZ_HOME=<a full path> names one",
+            shown(&other.to_string())
+        )],
+    };
+    if home.is_empty() {
+        return vec![format!("Data folder: the default, {} (the entry's GENIUZ_HOME is empty)", default.display())];
+    }
     if geniuz::home_refused(home).is_some() {
         return vec![format!(
             "Data folder: \"{}\" is not a full path, so Geniuz won't start for Claude. 'geniuz mcp install --env GENIUZ_HOME=<a full path>' names one, and 'geniuz mcp install' alone leaves it out",
-            home
+            shown(home)
         )];
     }
-    let mut lines = vec![format!("Data folder: {} (the one Claude's Geniuz is given)", home)];
-    if !std::path::Path::new(home).is_dir() {
-        lines.push("  There is no folder at that path, so Claude starts there with no notes.".to_string());
+    let mut lines = vec![format!("Data folder: {} (the one Claude's Geniuz is given)", shown(home))];
+    if let Some(line) = at_path(home) {
+        lines.push(format!("  {}", line));
     }
     lines
 }
@@ -3143,15 +3251,19 @@ fn install_to_path(
 /// and then its env is read: an entry of the right name with no env has none, whatever
 /// another spelling beside it holds.
 fn entry_env(config: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
-    let Some(servers) = config.get("mcpServers").and_then(|s| s.as_object()) else {
-        return serde_json::Map::new();
-    };
-    servers.get(SERVER_KEY)
-        .or_else(|| servers.iter().find(|(key, _)| is_server_key(key)).map(|(_, entry)| entry))
+    geniuz_entry(config)
         .and_then(|entry| entry.get("env"))
         .and_then(|env| env.as_object())
         .cloned()
         .unwrap_or_default()
+}
+
+/// Geniuz's entry in a Claude Desktop config: the one under its own name, or else one
+/// an older version spelled differently. Install and status read the same one.
+fn geniuz_entry(config: &serde_json::Value) -> Option<&serde_json::Value> {
+    let servers = config.get("mcpServers")?.as_object()?;
+    servers.get(SERVER_KEY)
+        .or_else(|| servers.iter().find(|(key, _)| is_server_key(key)).map(|(_, entry)| entry))
 }
 
 /// The `env` a new entry gets: what the entry had, with what is given now laid over it.
@@ -3189,8 +3301,8 @@ fn laid_over(
         let refused = env.iter()
             .find(|(name, _)| same(name, "GENIUZ_HOME"))
             .and_then(|(_, value)| match value.as_str() {
-                Some(home) => geniuz::home_refused(home).map(|_| home.to_string()),
-                None => Some(value.to_string()),
+                Some(home) => geniuz::home_refused(home).map(|_| LeftOut::NotFullPath(home.to_string())),
+                None => Some(LeftOut::NotText(value.to_string())),
             });
         if let Some(home) = refused {
             env.retain(|name, _| !same(name, "GENIUZ_HOME"));
@@ -3209,10 +3321,16 @@ fn same_env_name(a: &str, b: &str, case_blind: bool) -> bool {
 /// The data folder an entry's `env` gives Claude's Geniuz, if it names one. An empty
 /// GENIUZ_HOME counts as not set, as it does everywhere else.
 fn env_home(env: &serde_json::Map<String, serde_json::Value>) -> Option<&str> {
+    env_home_value(env)
+        .and_then(|value| value.as_str())
+        .filter(|home| !home.is_empty())
+}
+
+/// What an entry's `env` holds for GENIUZ_HOME, as it is written there: text or not.
+fn env_home_value(env: &serde_json::Map<String, serde_json::Value>) -> Option<&serde_json::Value> {
     env.iter()
         .find(|(name, _)| same_env_name(name, "GENIUZ_HOME", cfg!(windows)))
-        .and_then(|(_, value)| value.as_str())
-        .filter(|home| !home.is_empty())
+        .map(|(_, value)| value)
 }
 
 /// The config holds every other server and setting of the chat app, so it is written
@@ -3301,10 +3419,7 @@ pub fn status() -> Result<String, String> {
             }
         };
 
-        let entry = config.get("mcpServers")
-            .and_then(|s| s.as_object())
-            .and_then(|s| s.iter().find(|(key, _)| is_server_key(key)))
-            .map(|(_, v)| v);
+        let entry = geniuz_entry(&config);
         let command = entry.and_then(|e| e.get("command")).and_then(|c| c.as_str());
         // A path that's gone means Claude can't start Geniuz, whatever the config says.
         let missing = command.is_some_and(|c| c.contains('/') && !std::path::Path::new(c).exists());
@@ -3326,8 +3441,10 @@ pub fn status() -> Result<String, String> {
         // The data folder Claude's Geniuz is given, where the entry names one: it is the
         // folder Claude reads, whatever this shell's own GENIUZ_HOME says.
         let env = entry_env(&config);
-        for line in status_data_folder_lines(&env) {
-            lines.push(format!("  {}", line));
+        if entry.is_some() {
+            for line in status_data_folder_lines(&env, &geniuz::default_data_dir()) {
+                lines.push(format!("  {}", line));
+            }
         }
         // An entry that names none gives Claude the default directory, which is another
         // one too where this shell's GENIUZ_HOME is set.

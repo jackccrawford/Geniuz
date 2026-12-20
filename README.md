@@ -48,7 +48,7 @@ On a computer that used Geniuz before 5.3.1, the first folder, My memory, is a s
 
 | The AI | How |
 |---|---|
-| Claude Desktop | Connects by itself when Geniuz opens. Restart Claude Desktop once. `geniuz mcp status` shows whether it is set, and the data folder Claude is given where the entry names one. By hand: `geniuz mcp install`. From 5.3.5 it keeps a data folder the entry already names. Before that it dropped it, so where the notes are somewhere other than `~/.geniuz` (on Windows, a data folder chosen at install), add `--env GENIUZ_HOME=<that folder, as a full path>`, or Claude will read the default folder and the notes will seem to be gone |
+| Claude Desktop | Connects by itself when Geniuz opens. Restart Claude Desktop once. `geniuz mcp status` shows whether it is set and, from 5.3.5, which data folder the entry gives Claude. By hand: `geniuz mcp install`. From 5.3.5 it keeps a data folder the entry already names. Before that it dropped it, so where the notes are somewhere other than `~/.geniuz` (on Windows, a data folder chosen at install), add `--env GENIUZ_HOME=<that folder, as a full path>`, or Claude will read the default folder and the notes will seem to be gone |
 | Anything else that speaks MCP | Add `geniuz mcp serve` as a stdio server |
 | An agent with a shell (Claude Code, Cursor, Windsurf, Aider, your own) | `geniuz skill` prints the full guide. The commands below are enough to start |
 
@@ -62,7 +62,7 @@ Through MCP there are five tools:
 | `story` | Returns the method for telling the story of a topic from the notes: what happened, in order, what was decided and why, what is still open, each fact traced to its note |
 | `welcome` | A short first visit, for a person who asks to be shown Geniuz. The same welcome is an MCP prompt, in apps that list prompts |
 
-A parameter a tool doesn't take is refused by name, and nothing is done, so a misspelled `folder` can't quietly read the wrong place.
+A parameter a tool doesn't take is refused by name, and nothing is done, so a misspelled `folder` can't quietly read the wrong place. A name that starts with `_` is let through: those are left for the app that calls the tool.
 
 ## First use
 
