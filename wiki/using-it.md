@@ -33,7 +33,7 @@ On a Mac, the menubar tells you when a newer Geniuz is out, and **Download** ope
 | You use | Next step |
 |---|---|
 | Claude Code, Cursor, Windsurf | `geniuz skill` prints instructions to give your agent |
-| Claude Desktop | Connects by itself when Geniuz opens. Restart Claude Desktop once. To connect by hand: `geniuz mcp install` |
+| Claude Desktop | Connects by itself when Geniuz opens. Restart Claude Desktop once. To connect by hand: `geniuz mcp install`. It writes Geniuz's entry afresh, so if your notes are somewhere other than `~/.geniuz`, add `--env GENIUZ_HOME=<that folder, as a full path>` |
 | Your own agents | Call `geniuz keep` and `geniuz recall` from a shell, or run `geniuz mcp serve` |
 
 Then keep talking. Your AI saves what matters as you go. Tomorrow, in a new chat, ask it what you told it today.

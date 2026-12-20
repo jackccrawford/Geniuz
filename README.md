@@ -1,64 +1,113 @@
 # Geniuz
 
-Your AI starts every conversation from zero. Geniuz keeps what matters, the calls you made and the reasons behind them, on your own computer, where any AI you use can find it.
+Memory that lasts beyond a chat, kept on the person's own computer. An AI keeps what matters as it works: decisions and the reasons behind them, preferences, what to pick up next. Any AI the person uses can find it again later, by meaning, by exact words, or by address.
 
-Free and open source. No account, no cloud, no telemetry.
+Free and open source, under the MIT license. No account and no telemetry. Notes are kept on this computer, in Geniuz's own data folder, not in the cloud. When a cloud model is in use, that provider's privacy terms apply to what is kept or recalled during the session.
+
+**This page is written for an agent:** one that has been asked what Geniuz is, to set it up, or to start using it. People are welcome to read it too. Two things are always more current than this page: `geniuz --version` says what is installed, and `geniuz skill` prints the guide that belongs to that version.
+
+## What it is
+
+- **One program, two ways in.** The `geniuz` command, for anything that can run a shell, and an MCP server, `geniuz mcp serve`, for anything that speaks MCP. Both read and write the same notes.
+- **Notes live in folders.** A folder is a separate store with a description that says what belongs in it: one for work, one per project, one where agents leave each other messages. A new computer starts with no folders.
+- **A note has a gist and content.** The gist is how it is found later, and the content is the full detail. A note can also have a parent, which makes a thread, and up to five images.
+- **Nothing is edited or deleted.** The database itself refuses. A correction is a new note, threaded under the one it corrects, so what is found can be trusted. The one exception is an image, which the folder's owner can withdraw or replace. A note's words can't be taken back, so passwords and other secrets don't belong here.
+- **A search reads the query two ways at once:** by meaning, with a small model that runs on the computer, and by its words. `--grep` shows every line that holds exact text.
+- **Every note has an address,** `FOLDER:MEMORY`, such as `13625F6B:3487B9B0`. It opens that note from any folder, so it is the thing to pass along.
+- **For the person** there is a dashboard (`geniuz dashboard`) and, on a Mac, a menu bar app.
+
+The program calls a note a memory. The two words mean the same thing here.
 
 ## Install
 
-| You have | Do this |
+Installing changes the person's computer, so it is their decision.
+
+| The computer | How |
 |---|---|
-| A Mac (Apple Silicon, Sonoma or later) | [Download Geniuz.dmg](https://github.com/jackccrawford/Geniuz/releases/latest/download/Geniuz.dmg) and drag it to Applications |
-| Windows 11 | [Download Geniuz-Setup.exe](https://github.com/jackccrawford/Geniuz/releases/latest/download/Geniuz-Setup.exe) |
-| Linux (x86_64 or arm64) | Run the command below |
+| A Mac with Apple silicon, macOS 14 (Sonoma) or later | Download [Geniuz.dmg](https://github.com/jackccrawford/Geniuz/releases/latest/download/Geniuz.dmg), open it and drag Geniuz to Applications. The app sets up the `geniuz` command for Terminal the first time it runs |
+| Windows 11 | Download and run [Geniuz-Setup.exe](https://github.com/jackccrawford/Geniuz/releases/latest/download/Geniuz-Setup.exe). It installs for the one user, with no admin prompt |
+| Linux, x86_64 or arm64 (a Raspberry Pi 4 or later, with a 64-bit OS) | Run the command below. It installs to `~/.geniuz/bin/` |
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/jackccrawford/geniuz/main/install.sh | bash
 ```
 
-### Coming from an earlier version
+`geniuz --version` shows that it worked. On Linux, in a graphical session on x86_64, the script also installs the dashboard as a system package and asks for the sudo password to do it. Putting `GENIUZ_NO_DASHBOARD=1` before `bash` skips that. If the shell can't find the command afterwards, the script's last lines name the directory to add to `PATH`. The [latest release](https://github.com/jackccrawford/Geniuz/releases/latest) also has a `.deb`, an AppImage and tarballs.
 
-Remove the old version first, then install this one as above. Your memories aren't stored in the app, so they stay where they are, in the folder called My memory. A read that names no folder still reads it, unless a `.geniuz-folder` file or `GENIUZ_DB` names another.
+### Updating
 
-| You have | Remove it with |
+Install the new version the same way, over the old one. Notes aren't stored in the app, so they stay where they are.
+
+Then restart whatever runs Geniuz for the AI, once: quit and reopen Claude Desktop, or start a new agent session. A Geniuz server that is already running keeps the code it started with.
+
+On a computer that used Geniuz before 5.3.1, the first folder, My memory, is a single file at the top of the data directory. Geniuz 5.3.2 or later gives it a directory of its own, like every other folder, after a checked backup and once no older Geniuz is running. On Windows the installer offers to do it. `geniuz folder move-first --check` says whether anything is waiting, and changes nothing.
+
+`.geniuz` in the home directory is where the notes live. Removing the app never removes it, and nothing should delete it.
+
+## Connect an AI
+
+| The AI | How |
 |---|---|
-| A Mac | Quit Geniuz and drag it to the Trash |
-| Windows 11 | Settings → Apps → Geniuz → Uninstall. If you picked your own data folder, pick it again when you install |
-| Linux | Nothing to remove: the install command replaces the old version |
+| Claude Desktop | Connects by itself when Geniuz opens. Restart Claude Desktop once. `geniuz mcp status` shows whether it is set. By hand: `geniuz mcp install`, which writes Geniuz's entry afresh. Where the notes are somewhere other than `~/.geniuz` (on Windows, a data folder chosen at install), add `--env GENIUZ_HOME=<that folder, as a full path>`, or Claude will read the default folder and the notes will seem to be gone |
+| Anything else that speaks MCP | Add `geniuz mcp serve` as a stdio server |
+| An agent with a shell (Claude Code, Cursor, Windsurf, Aider, your own) | `geniuz skill` prints the full guide. The commands below are enough to start |
 
-Don't delete `.geniuz` in your home directory. That's where your memories live.
+Through MCP there are five tools:
 
-## Connect your AI
-
-| You use | Do this |
+| Tool | What it does |
 |---|---|
-| Claude Desktop | Connects by itself when Geniuz opens. Restart Claude Desktop once. To connect by hand: `geniuz mcp install` |
-| Anything else that speaks MCP | Add `geniuz mcp serve` as a server |
-| Anything that can run a command | `geniuz skill` prints a guide to give your agent |
+| `recall` | Finds notes by meaning and by their words. With no query it shows the newest, which is a quick way to see what is already known. `open` returns up to 50 notes in full, by address, in one call |
+| `keep` | Saves a note. It names its folder, its gist and its content every time |
+| `folders` | Lists the folders with their descriptions, and makes a new one |
+| `story` | Returns the method for telling the story of a topic from the notes: what happened, in order, what was decided and why, what is still open, each fact traced to its note |
+| `welcome` | A short first visit, for a person who asks to be shown Geniuz. The same welcome is an MCP prompt, in apps that list prompts |
 
-Then keep talking. Your AI saves what matters as you go. Tomorrow, in a new chat, ask it what you told it today.
+A parameter a tool doesn't take is refused by name, and nothing is done, so a misspelled `folder` can't quietly read the wrong place.
 
-## Try it
+## First use
 
 ```bash
-geniuz folder create Clients
-geniuz keep --in Clients -c "Acme wants invoices rounded down. They failed an audit over it in 2024." -g "client: Acme rounding"
-geniuz recall --in Clients "how does Acme want amounts rounded"
-
+geniuz folder list
 geniuz folder create Work -d "Client projects. No passwords here."
-geniuz keep --in Work -c "Dana is the contact at Acme." -g "client: Acme contact"
+
+geniuz keep --in Work -g "client: Acme rounding" -c "Acme wants invoices rounded down. They failed an audit over it in 2024."
+geniuz keep --in Work -g "client: Acme contact" -c "Dana is the contact at Acme."
+
+geniuz recall --in Work "how does Acme want amounts rounded"
 geniuz recall --all "who do I talk to at Acme"
+geniuz recall --grep Acme
+geniuz recall
 ```
 
-The first `keep` downloads a small model (about 130 MB) that runs on your computer.
+- **A keep names its folder and its gist every time.** Without either it is refused, and the refusal says what to add. It answers with the new note's address, such as `Kept 13625F6B:F96D91B4`.
+- **A recall with no query shows the newest notes.** `--all` reads every folder, an address in place of the query opens that one note, and `--thread` with a note's address shows the whole thread it belongs to.
+- **The first keep downloads the search model,** about 130 MB, once. After that, search runs on the computer.
+- **Which folder a recall reads when none is named, in order:** the file `GENIUZ_DB` names, then the folder named in a `.geniuz-folder` file in this directory or a parent, then My memory on a computer where a Geniuz before 5.3.1 made one, and otherwise every folder. To give a project its own folder for reading, put the folder's name or ID in a `.geniuz-folder` file in the project.
+- **For scripts,** `--json` gives every note with its full ID, its address and the time it was kept, and `--count` prints the number alone.
 
-## What makes it different
+## Working with it
 
-- **It's yours.** Your memories are files on your computer, and search runs there too.
-- **It isn't tied to one AI.** Change tools and your memory comes with you.
-- **Nothing is overwritten.** A correction is added beside the original, so you can trust what you find.
-- **It finds things two ways.** By meaning, for what you can't quite name, and exactly, for names and numbers.
-- **Folders keep things apart.** Work, Home, one per project, or a place agents leave each other messages.
+What tends to go well, for an agent keeping notes for someone:
+
+- **Asking first.** Most people like to be asked, once, whether notes should be kept. In a scheduled or unattended run, with no one to ask, keeping what the next run will need is what Geniuz is for.
+- **Reading before writing.** The newest notes, and each folder's description, show what is already known and where a new note belongs.
+- **Keeping what the files can't say.** A decision and why, a preference, what broke and how it was fixed, what to pick up next. A note that says "fixed auth bug" saves nobody any time. One that says what broke, why, and how it was fixed saves an hour.
+- **Writing for a reader who knows nothing.** The next session starts cold, and the gist is all it sees until it opens the note.
+- **Remembering that a note is permanent.** It can't be moved, changed or removed afterwards. A mistake is corrected by a new note under it, with `-p` and the first note's ID.
+
+## Where the notes are
+
+Everything is under `~/.geniuz/` unless it was moved: one directory per folder, named by the folder's ID, with the search model and the settings beside them. `GENIUZ_HOME` moves it, and takes a full path.
+
+```bash
+geniuz folder check --all                      # is every folder's file sound? reads only
+mkdir -p ~/Backups
+geniuz folder export Work ~/Backups/work.db    # one complete file, safe to take while Geniuz is in use
+geniuz folder export --all ~/Backups/today     # every folder, archived ones included
+geniuz folder import ~/Downloads/work.db       # on another computer: the same folder, the same addresses
+```
+
+A folder is moved between computers by export and import. The file holds what the folder held when it was exported, and nothing is merged later. So stop keeping on the first computer before the export, or what is kept there afterwards stays there. A copy of a live folder made by hand can miss recent notes.
 
 ## The idea, if you only take one thing
 
@@ -66,10 +115,21 @@ One table: a UUID, a JSON payload, a parent, a time. Rows are added and never ch
 
 Borrow it and tailor it. Make something updatable only where a concrete need says so, and write that need down beside the schema. Ours is [`schema/schema.sql`](schema/schema.sql).
 
+## Build from source
+
+```bash
+git clone https://github.com/jackccrawford/Geniuz && cd Geniuz
+cargo build --release --bin geniuz
+cargo test
+```
+
+`rust-toolchain.toml` names the one Rust version Geniuz is built with, and rustup installs it if it is missing. The tests make a data directory of their own and never touch the notes on the computer. [Contributing](CONTRIBUTING.md) has the rest.
+
 ## Learn more
 
-- **[The wiki](https://geniuz.life/wiki/)** explains how it works, every command, and why it's built this way.
-- **[geniuz.life](https://geniuz.life)** is the short version, and [the longer story](https://geniuz.life/why/).
-- **[Contributing](CONTRIBUTING.md)**, [issues](https://github.com/jackccrawford/Geniuz/issues) and [discussions](https://github.com/jackccrawford/Geniuz/discussions).
+- **For an agent:** [llms.txt](https://geniuz.life/llms.txt) is a short index, and [llms-full.txt](https://geniuz.life/llms-full.txt) is every page of geniuz.life, the wiki included, as one text file.
+- **[The wiki](https://geniuz.life/wiki/)** explains how it works, every command, and why it is built this way. It lives in this repo too, in [`wiki/`](wiki/).
+- **[geniuz.life](https://geniuz.life)** is the short version for a person, and [the longer story](https://geniuz.life/why/).
+- **[Issues](https://github.com/jackccrawford/Geniuz/issues)** are where to report a problem or suggest a change.
 
 MIT licensed. See [LICENSE](LICENSE).
