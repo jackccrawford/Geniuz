@@ -82,7 +82,7 @@ geniuz recall
 - **A keep names its folder and its gist every time.** Without either it is refused, and the refusal says what to add. It answers with the new note's address, such as `Kept 13625F6B:F96D91B4`.
 - **A recall with no query shows the newest notes.** `--all` reads every folder, an address in place of the query opens that one note, and `--thread` with a note's address shows the whole thread it belongs to.
 - **The first keep downloads the search model,** about 130 MB, once. After that, search runs on the computer.
-- **A project can have its own folder for reading.** Put the folder's name or ID in a `.geniuz-folder` file in the project, and a recall run there reads it when no folder is named.
+- **Which folder a recall reads when none is named, in order:** the file `GENIUZ_DB` names, then the folder named in a `.geniuz-folder` file in this directory or a parent, then My memory on a computer where a Geniuz before 5.3.1 made one, and otherwise every folder. To give a project its own folder for reading, put the folder's name or ID in a `.geniuz-folder` file in the project.
 - **For scripts,** `--json` gives every note with its full ID, its address and the time it was kept, and `--count` prints the number alone.
 
 ## Working with it
