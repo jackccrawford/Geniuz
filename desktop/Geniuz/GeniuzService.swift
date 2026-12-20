@@ -163,6 +163,12 @@ class GeniuzService: ObservableObject {
     @Published var folderExists: Bool = false
     @Published var recentExpanded: Bool = false
     @Published var restartRequired: Bool = false
+    /// My memory waits to move until a Claude Desktop opened before this Geniuz restarts.
+    @Published var firstFolderWaitsOnClaude: Bool = false
+    private let firstFolderNoticeKey = "firstFolderNoticeAnsweredBy"
+    /// Geniuz is asked at most this often; between, its last answer stands.
+    private var firstFolderAskedAt = Date.distantPast
+    private var firstFolderLastAnswer = false
     @Published var cliOnPath: Bool = false
     @Published var cliInstallFailed: Bool = false
     /// True once `cliOnPath` holds an answer rather than its starting value.
@@ -287,8 +293,12 @@ class GeniuzService: ObservableObject {
             NSLog("[geniuz-app] couldn't run geniuz: %@", error.localizedDescription)
             return nil
         }
+        // A program that hangs mustn't hold every later refresh behind it.
+        let timeout = DispatchWorkItem { process.terminate() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: timeout)
         let data = out.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
+        timeout.cancel()
         return process.terminationStatus == 0 ? data : nil
     }
 
@@ -378,6 +388,10 @@ class GeniuzService: ObservableObject {
             DispatchQueue.main.async { [weak self] in self?.refresh() }
             return
         }
+        let claudes = Set(NSWorkspace.shared.runningApplications
+            .filter { $0.bundleIdentifier == claudeBundleID }
+            .map { $0.processIdentifier })
+        let answeredFor = UserDefaults.standard.string(forKey: firstFolderNoticeKey)
         // One serial queue for all of this: the folder cache and its stamps are only
         // ever touched there, because concurrent refreshes race.
         work.async { [weak self] in
@@ -398,6 +412,7 @@ class GeniuzService: ObservableObject {
                 if self.installCommandQuietly() { onPath = self.checkCliOnPath() }
             }
             let s = self.loadSettings()
+            let waitsOnClaude = self.firstFolderWaitsOnClaude(claudes: claudes, answeredFor: answeredFor)
 
             DispatchQueue.main.async {
                 self.folders = folders
@@ -410,6 +425,7 @@ class GeniuzService: ObservableObject {
                 self.recentMemories = folder.recentMemories
                 self.recentGists = folder.recentGists
                 self.settleClaudeConnection(entry)
+                self.firstFolderWaitsOnClaude = waitsOnClaude
                 self.claudeCodeConnected = claudeCode
                 self.cliOnPath = onPath
                 self.cliChecked = true
@@ -1001,6 +1017,43 @@ class GeniuzService: ObservableObject {
         if alert.runModal() == .alertFirstButtonReturn {
             restartClaude()
         }
+    }
+
+    /// On the refresh queue. A plain file at the root and an open Claude are looked at
+    /// every time; Geniuz is asked what the move waits for at most once a minute.
+    private func firstFolderWaitsOnClaude(claudes: Set<Int32>, answeredFor: String?) -> Bool {
+        guard !claudes.isEmpty,
+              FirstFolderNotice.worthAsking(dataDir: dataDir, answeredFor: answeredFor, version: appVersion) else {
+            firstFolderLastAnswer = false
+            return false
+        }
+        if Date().timeIntervalSince(firstFolderAskedAt) < 60 { return firstFolderLastAnswer }
+        firstFolderAskedAt = Date()
+        // The check always exits 0 with its answer; nil means it couldn't be run, and
+        // then nothing is offered.
+        guard let check = runGeniuz(["folder", "move-first", "--check", "--json"]) else {
+            firstFolderLastAnswer = false
+            return false
+        }
+        firstFolderLastAnswer = FirstFolderNotice.shouldShow(check: check, claudes: claudes, parent: FirstFolderNotice.parentPID)
+        return firstFolderLastAnswer
+    }
+
+    /// The first-folder notice is answered once per version, either way. Restarting
+    /// asks first: Claude quits, and whatever it is in the middle of stops.
+    func answerFirstFolderNotice(restart: Bool) {
+        if restart {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "Restart Claude now?"
+            alert.informativeText = "Claude quits and opens again, and My memory moves into a folder of its own. Anything Claude is in the middle of, such as an answer being written, stops."
+            alert.addButton(withTitle: "Restart Claude")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        UserDefaults.standard.set(appVersion, forKey: firstFolderNoticeKey)
+        firstFolderWaitsOnClaude = false
+        if restart { restartClaude() }
     }
 
     func restartClaude() {

@@ -12,6 +12,9 @@ struct GeniuzMenu: View {
             if let update = service.availableUpdate {
                 updateRow(update)
             }
+            if service.firstFolderWaitsOnClaude {
+                firstFolderRow
+            }
             if needsAttention {
                 connectionStatus
             }
@@ -124,6 +127,34 @@ struct GeniuzMenu: View {
             Button("Download") { service.openUpdate() }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 8)
+    }
+
+    // MARK: - My memory waiting on Claude
+
+    /// Shown once per version, and only while it's true: My memory moves into a folder
+    /// of its own when Claude restarts. Nothing happens unless Restart Claude is chosen.
+    private var firstFolderRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "folder.badge.gearshape")
+                    .foregroundColor(.accentColor)
+                    .font(.system(size: 13))
+                Text("My memory moves into a folder of its own the next time Claude restarts.")
+                    .font(.system(size: 12))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                Spacer()
+                Button("Later") { service.answerFirstFolderNotice(restart: false) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                Button("Restart Claude") { service.answerFirstFolderNotice(restart: true) }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+            }
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 8)

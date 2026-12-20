@@ -43,7 +43,7 @@ fn not_a_file_to_open(db: &Path) -> Option<String> {
     None
 }
 
-pub(super) fn open_read_only(db: &Path) -> Result<Connection, String> {
+pub(crate) fn open_read_only(db: &Path) -> Result<Connection, String> {
     if let Some(why) = not_a_file_to_open(db) {
         return Err(why);
     }

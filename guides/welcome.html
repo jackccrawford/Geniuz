@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Welcome to Geniuz</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fbf8f4,#16130f);--ink:light-dark(#1d1a16,#efe9e1);--soft:light-dark(#6b625a,#a99f95);--card:light-dark(#ffffff,#221e19);--rule:light-dark(#e7dfd5,#352f28);--clay:#cf5535}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 "Hanken Grotesk",system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:760px;margin:0 auto;padding:48px 24px 64px}
+h1,h2{font-family:Newsreader,Georgia,"Times New Roman",serif;font-weight:600;line-height:1.15;margin:0}
+h1{font-size:clamp(34px,6vw,48px)}
+h1 .dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--clay);margin-left:6px;vertical-align:middle}
+.lede{font-size:19px;margin:14px 0 0;max-width:56ch}
+.date{color:var(--soft);font-size:14px;margin-top:6px}
+section{margin-top:40px}
+h2{font-size:24px;margin-bottom:12px}
+.card{background:var(--card);border:1px solid var(--rule);border-radius:12px;padding:18px 20px}
+.note .gist{font-weight:600}
+.note .text{margin:8px 0 0;white-space:pre-wrap}
+.note .addr{margin-top:10px;font:13px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--soft)}
+.found{margin-top:10px;font-size:14px;color:var(--soft)}
+ul{margin:0;padding-left:1.1em}
+.try{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}
+.try .card p{margin:6px 0 0;color:var(--soft);font-size:14px}
+.try .ask{font-family:Newsreader,Georgia,serif;font-size:18px}
+.facts{display:grid;gap:8px;margin:0;padding:0;list-style:none}
+.facts li{padding-left:18px;position:relative}
+.facts li::before{content:"";position:absolute;left:0;top:.65em;width:7px;height:7px;border-radius:50%;background:var(--clay)}
+footer{margin-top:48px;color:var(--soft);font-size:13px;border-top:1px solid var(--rule);padding-top:16px}
+</style>
+</head>
+<body>
+<main>
+  <h1>Welcome to Geniuz<span class="dot" aria-hidden="true"></span></h1>
+  <p class="lede">Your Claude now keeps notes that last beyond this chat. Any later chat can find them again, even in other words.</p>
+  <p class="date">{{DATE}}</p>
+
+  <section>
+    <h2>Your first note</h2>
+    <div class="card note">
+      <div class="gist">{{FIRST_GIST}}</div>
+      <p class="text">{{FIRST_TEXT}}</p>
+      <div class="addr">{{FIRST_ADDRESS}}</div>
+    </div>
+    <p class="found">Found again by searching for “{{FOUND_WITH}}”.</p>
+  </section>
+
+  <section>
+    <h2>Your folders</h2>
+    <div class="card"><ul>{{FOLDERS}}</ul></div>
+  </section>
+
+  <section>
+    <h2>Things to try</h2>
+    <div class="try">
+      <div class="card"><div class="ask">“Remember that…”</div><p>Say it in any chat, and it's kept for the next.</p></div>
+      <div class="card"><div class="ask">“What do you know about…?”</div><p>A later chat finds what was kept, even in other words.</p></div>
+      <div class="card"><div class="ask">“Tell me the story of…”</div><p>Notes kept over weeks, told as what happened.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Good to know</h2>
+    <ul class="facts">
+      <li>Notes are kept on this computer, in Geniuz’s own data folder, not in the cloud. When Claude reads a note, it’s sent along with your chat, like anything else you type.</li>
+      <li>Claude keeps a note when you ask, or asks you first. A kept note stays as it was kept: it isn't changed or removed.</li>
+      <li>Folders keep things apart: work and home, one project and another.</li>
+      <li>On a Mac or Windows, the Geniuz menu and its dashboard show what's been kept, any time.</li>
+    </ul>
+  </section>
+
+  <footer>Geniuz · geniuz.life</footer>
+</main>
+</body>
+</html>

@@ -1256,6 +1256,8 @@ fn run_command(cli: Cli) -> Result<String, String> {
         Command::Folder(cmd) => folder_cli::run(cmd),
 
         Command::Tui => {
+            // Said before it starts, on stderr, so it is read once and not drawn over.
+            eprintln!("geniuz tui goes away in the next version. The dashboard (geniuz dashboard) and recall do what it does.");
             tui::run()?;
             Ok(String::new())
         }

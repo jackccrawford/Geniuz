@@ -4283,6 +4283,54 @@ fn a_backup_that_never_ends_is_tried_three_times() {
     assert!(!reg.home.join(TRIES_FILE).exists());
 }
 
+/// The check says what a move by itself would do, with the same holds as the move, and
+/// changes nothing.
+#[cfg(unix)]
+#[test]
+fn the_first_move_check_says_what_would_happen_and_changes_nothing() {
+    use super::first::{FirstWait, InTheWay, ROOM_LEFT};
+    let (_tmp, reg, root, _uuid) = root_with_a_memory();
+    let before = snapshot(&reg.home);
+    let none = || Ok(Vec::new());
+    assert_eq!(reg.first_move_check_if(u64::MAX, &|_| Some(u64::MAX), &none), FirstWait::Ready);
+    let claude = InTheWay { pid: 4242, program: "geniuz mcp serve".into(), why: "older" };
+    let one = || Ok(vec![InTheWay { pid: 4242, program: "geniuz mcp serve".into(), why: "older" }]);
+    assert_eq!(reg.first_move_check_if(u64::MAX, &|_| Some(u64::MAX), &one), FirstWait::Programs(vec![claude]));
+    let size = std::fs::metadata(&root).unwrap().len();
+    let FirstWait::Stays(why) = reg.first_move_check_if(size - 1, &|_| Some(u64::MAX), &none) else { panic!() };
+    assert!(why.contains("takes a while"), "{why}");
+    let FirstWait::Stays(why) = reg.first_move_check_if(u64::MAX, &|_| Some(size + ROOM_LEFT - 1), &|| panic!("not asked once held back")) else { panic!() };
+    assert!(why.contains("isn't room"), "{why}");
+    let FirstWait::Stays(why) = reg.first_move_check_if(u64::MAX, &|_| Some(u64::MAX), &|| Err("can't list them".into())) else { panic!() };
+    assert_eq!(why, "can't list them");
+    assert_eq!(snapshot(&reg.home), before, "a check changes nothing");
+    // Moved, there is nothing left to check.
+    moved(move_first(&reg));
+    assert_eq!(reg.first_move_check_if(u64::MAX, &|_| Some(u64::MAX), &none), FirstWait::Nothing);
+}
+
+/// Guards up with My memory still at the root, while the folders' lock is held, are
+/// another Geniuz's move under way: said so, and nothing touched.
+#[cfg(unix)]
+#[test]
+fn a_move_under_way_elsewhere_is_named_as_one() {
+    let (_tmp, reg, root, _uuid) = root_with_a_memory();
+    for guard in super::first::GUARDS {
+        let _ = std::fs::remove_file(reg.home.join(guard));
+        std::fs::create_dir(reg.home.join(guard)).unwrap();
+    }
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(reg.home.join(LOCK_FILE)).unwrap();
+    lock.lock().unwrap();
+    let before = snapshot(&reg.home);
+    let Some(FirstMove::Refused { why, backup: None }) = by_itself(&reg, &|| Ok(())) else { panic!() };
+    assert_eq!(why, "another Geniuz is moving it at this moment.");
+    assert_eq!(snapshot(&reg.home), before, "nothing touched while it moves");
+    // Once that lock is let go, the next start settles the guards and moves it.
+    lock.unlock().unwrap();
+    assert!(matches!(by_itself(&reg, &|| Ok(())), Some(FirstMove::Moved { .. })));
+    assert!(std::fs::symlink_metadata(&root).unwrap().file_type().is_symlink());
+}
+
 /// A move that was stopped once its guards were up is finished by the next start, as it is
 /// by any scan: the guards are its own, not something else's.
 #[cfg(unix)]
@@ -4331,7 +4379,8 @@ fn a_first_folder_too_large_for_the_drive_or_the_server_is_left_for_now() {
         other => panic!("{other:?}"),
     };
     let short = why(reg.move_first_by_itself_if(u64::MAX, &|_| Some(size + ROOM_LEFT - 1), &|| Ok(())));
-    assert!(short.contains("nearly full"), "{short}");
+    assert!(short.contains("isn't room on the drive") && short.contains(&format!("; {} MB are", (size + ROOM_LEFT - 1) / 1_000_000)), "{short}");
+    assert!(!short.contains("nearly full"), "a large folder on a roomy drive isn't a full drive: {short}");
     let large = why(reg.move_first_by_itself_if(size - 1, &|_| Some(u64::MAX), &|| Ok(())));
     assert!(large.contains("takes a while"), "{large}");
     std::fs::set_permissions(&reg.home, std::fs::Permissions::from_mode(0o500)).unwrap();

@@ -148,6 +148,36 @@ impl Registry {
     }
 }
 
+impl Registry {
+    /// What `archived` passes over: an archive directory that can't be read, and an
+    /// archived folder whose file can't be read. A backup of everything names these,
+    /// since it can't take them.
+    pub fn archived_unreadable(&self) -> Vec<(PathBuf, String)> {
+        let mut roots = vec![self.home.clone()];
+        roots.extend(self.added());
+        let mut out = Vec::new();
+        for root in roots {
+            let shelf = root.join(ARCHIVE_DIR);
+            let entries = match std::fs::read_dir(&shelf) {
+                Ok(e) => e,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => { out.push((shelf, format!("the archive can't be read: {}", e))); continue; }
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.contains(MOVED_MARK) || name.contains(ABANDONED_MARK) || !entry.path().is_dir() {
+                    continue;
+                }
+                let db = entry.path().join(DB_FILE);
+                if read_identity(&db).is_none() {
+                    out.push((db, "an archived folder whose file can't be read".to_string()));
+                }
+            }
+        }
+        out
+    }
+}
+
 /// The folders archived in one place Geniuz reads, which can be restored.
 pub(super) fn archived_in(root: &Path, mut seen: Option<&mut Remembered>) -> Vec<Folder> {
     let mut out = Vec::new();

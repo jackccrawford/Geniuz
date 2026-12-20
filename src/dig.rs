@@ -276,11 +276,19 @@ impl Harvest {
 
     /// Separate the pointers that lead somewhere from those that don't. A memory can't be
     /// edited, so an address in its text outlives whatever it named.
-    pub fn resolving(mut self, db: &crate::db::DatabaseManager) -> Self {
+    pub fn resolving(self, db: &crate::db::DatabaseManager) -> Self {
         if self.pointers.is_empty() {
             return self;
         }
         let folders = crate::folders::Registry::from_env().scan().folders;
+        self.resolving_in(db, &folders)
+    }
+
+    /// As `resolving`, against these folders.
+    pub fn resolving_in(mut self, db: &crate::db::DatabaseManager, folders: &[crate::folders::Folder]) -> Self {
+        if self.pointers.is_empty() {
+            return self;
+        }
         // A pointer more than one memory shares is refused as ambiguous when it is
         // opened, but it does lead somewhere. Any other failure to look one up leads
         // nowhere a reader can go.
@@ -296,7 +304,51 @@ impl Harvest {
                 .is_some_and(|other| in_db(&other, memory)),
             None => in_db(db, p) || folders.iter().any(|f| f.short_id().eq_ignore_ascii_case(p)),
         };
-        let (live, dead) = std::mem::take(&mut self.pointers).into_iter().partition(resolves);
+        let (mut live, dead): (Vec<String>, Vec<String>) = std::mem::take(&mut self.pointers).into_iter().partition(resolves);
+        // A bare ID that isn't here may be a memory in another folder, written before
+        // addresses carried their folder. Each other folder is opened once and asked for
+        // all of them; one that is found is shown as its full address, which opens it.
+        let (bare, mut dead): (Vec<String>, Vec<String>) = dead.into_iter().partition(|p| !p.contains(':'));
+        let mut found: Vec<(String, Vec<String>)> = bare.iter().map(|p| (p.clone(), Vec::new())).collect();
+        if !found.is_empty() {
+            let here = std::fs::canonicalize(&db.db_path).ok();
+            for f in folders {
+                if std::fs::canonicalize(&f.db_path).ok() == here {
+                    continue;
+                }
+                // Read-only and light: this runs over every folder, so it only asks the
+                // memories table, and a folder it can't read is passed over.
+                // The same refusals as every read-only open (a FIFO in place of the file
+                // would hang it).
+                let Ok(conn) = crate::folders::open_read_only(&f.db_path) else { continue };
+                let _ = conn.busy_timeout(std::time::Duration::from_millis(200));
+                // A range on the key, which its index answers: LIKE ignores case, and so
+                // reads every row. IDs are kept upper-case; the lower-case range is for
+                // files written elsewhere. A row whose time or words can't be read would
+                // only fail to open, so it isn't offered, as in the folder itself.
+                let Ok(mut ask) = conn.prepare(
+                    "SELECT 1 FROM memories WHERE ((memory_uuid >= ?1 AND memory_uuid < ?1 || '.') \
+                     OR (memory_uuid >= ?2 AND memory_uuid < ?2 || '.')) \
+                     AND typeof(created_at) = 'text' AND json_valid(payload) LIMIT 1",
+                ) else { continue };
+                for (id, at) in found.iter_mut() {
+                    if ask.exists([id.to_uppercase(), id.to_lowercase()]).unwrap_or(false) {
+                        at.push(format!("{}:{}", f.short_id(), id.to_uppercase()));
+                    }
+                }
+            }
+        }
+        for (id, at) in found {
+            if at.is_empty() {
+                dead.push(id);
+            } else {
+                for a in at {
+                    if !live.iter().any(|l| l.eq_ignore_ascii_case(&a)) {
+                        live.push(a);
+                    }
+                }
+            }
+        }
         self.pointers = live;
         self.not_found = dead;
         self
@@ -414,6 +466,62 @@ fn escape_like(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A bare ID that names a memory in another folder is shown as its full address;
+    /// one found nowhere stays "not found here"; the folder's own memories aren't
+    /// looked for elsewhere.
+    #[test]
+    fn a_bare_pointer_into_another_folder_becomes_its_address() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let reg = crate::folders::Registry::new(tmp.path());
+        let work = reg.create("Work", "", None).unwrap();
+        let home = reg.create("Home", "", None).unwrap();
+        let wdb = crate::db::DatabaseManager::new(&work.db_path.to_string_lossy()).unwrap();
+        let hdb = crate::db::DatabaseManager::new(&home.db_path.to_string_lossy()).unwrap();
+        let put = |db: &crate::db::DatabaseManager, id: &str| {
+            rusqlite::Connection::open(&db.db_path).unwrap().execute(
+                "INSERT INTO memories (memory_uuid, payload, created_at) VALUES (?1, ?2, datetime('now'))",
+                rusqlite::params![format!("{id}-0000-4000-A000-000000000001"), r#"{"content":"c","gist":"g"}"#],
+            ).unwrap();
+        };
+        put(&hdb, "A1B2C3D4");
+        put(&wdb, "C3D4E5F6");
+        let folders = reg.scan().folders;
+        let h = Harvest { pointers: vec!["A1B2C3D4".into(), "B2C3D4E5".into(), "C3D4E5F6".into()], ..Default::default() };
+        let h = h.resolving_in(&wdb, &folders);
+        assert_eq!(h.pointers, vec!["C3D4E5F6".to_string(), format!("{}:A1B2C3D4", home.short_id())]);
+        assert_eq!(h.not_found, vec!["B2C3D4E5".to_string()]);
+        // Lower-case input, an ID only in the middle of another folder's uuid, and a folder
+        // that isn't a database: found, not found, and passed over.
+        rusqlite::Connection::open(&hdb.db_path).unwrap().execute(
+            "INSERT INTO memories (memory_uuid, payload, created_at) VALUES ('FFFF0000-0000-4000-A000-B1B2C3D40001', '{}', datetime('now'))", [],
+        ).unwrap();
+        let junk = reg.create("Junk", "", None).unwrap();
+        std::fs::write(&junk.db_path, b"not a database").unwrap();
+        let folders2: Vec<_> = folders.iter().cloned().chain(std::iter::once(junk.clone())).collect();
+        let h = Harvest { pointers: vec!["a1b2c3d4".into(), "B1B2C3D4".into()], ..Default::default() }.resolving_in(&wdb, &folders2);
+        assert_eq!(h.pointers, vec![format!("{}:A1B2C3D4", home.short_id())], "{:?}", h);
+        assert_eq!(h.not_found, vec!["B1B2C3D4".to_string()]);
+        // Stored lower-case by another writer: found by the second range. A row whose time
+        // or words can't be read isn't offered.
+        let raw = |sql: &str| rusqlite::Connection::open(&hdb.db_path).unwrap().execute(sql, []).unwrap();
+        raw("INSERT INTO memories (memory_uuid, payload, created_at) VALUES ('d4e5f6a1-0000-4000-a000-000000000001', '{}', datetime('now'))");
+        raw("INSERT INTO memories (memory_uuid, payload, created_at) VALUES ('E5F6A1B2-0000-4000-A000-000000000001', '{}', X'00')");
+        raw("INSERT INTO memories (memory_uuid, payload, created_at) VALUES ('F6A1B2C3-0000-4000-A000-000000000001', 'not json', datetime('now'))");
+        let h = Harvest { pointers: vec!["D4E5F6A1".into(), "E5F6A1B2".into(), "F6A1B2C3".into()], ..Default::default() }.resolving_in(&wdb, &folders);
+        assert_eq!(h.pointers, vec![format!("{}:D4E5F6A1", home.short_id())], "{:?}", h);
+        assert_eq!(h.not_found, vec!["E5F6A1B2".to_string(), "F6A1B2C3".to_string()]);
+        // Written both ways in one text, it is offered once.
+        let full = format!("{}:A1B2C3D4", home.short_id());
+        let h = Harvest { pointers: vec![full.clone(), "A1B2C3D4".into()], ..Default::default() }.resolving_in(&wdb, &folders);
+        assert_eq!(h.pointers, vec![full]);
+        // The same ID in two other folders is offered as both addresses.
+        let third = reg.create("Third", "", None).unwrap();
+        put(&crate::db::DatabaseManager::new(&third.db_path.to_string_lossy()).unwrap(), "A1B2C3D4");
+        let h = Harvest { pointers: vec!["A1B2C3D4".into()], ..Default::default() }.resolving_in(&wdb, &reg.scan().folders);
+        assert_eq!(h.pointers.len(), 2, "{:?}", h.pointers);
+        assert!(h.not_found.is_empty());
+    }
+
     #[test]
     fn a_contraction_is_not_a_name() {
         let hits = ["Then I'm sure Dana said so. We've met O'Brien.", "And I'm told Dana agreed. Don't ask; We've seen O'Brien."];

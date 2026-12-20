@@ -66,7 +66,6 @@ geniuz keep -f Work -c "Same dialog, fixed" -g "fix: save dialog" --image-id 1B2
 geniuz image -f Work
 geniuz image -f Work 1B2C3D4E -o shot.webp
 
-geniuz tui
 geniuz dashboard
 geniuz capture -f Docs ./docs/
 geniuz backfill
@@ -186,7 +185,7 @@ On Windows and Linux, use Ctrl in place of ⌘.
 
 Everything is under `~/.geniuz/` unless you moved it: one directory per folder, named by its ID, `archive/`, `models/`, `settings.json` and `bin/`, and, on a computer that used a Geniuz before 5.3.1, `memory.db`: My memory, until Geniuz 5.3.2 or later gives it a directory like the others. After that, on macOS and Linux, `memory.db` is a link to its new place, for older versions, `backups/` holds the copy made before the move (`first-folder-<short ID>-<date>-<time>.db`), and a small file, `first-folder`, at the top of the data directory, holds the folder's ID. A few small files hold your choices: `added-folders`, `pinned-folders` and `shortcuts.json`. A `current` file from before 5.0.8 is no longer read.
 
-**To back up**, use Export under Data & Export in the dashboard, which saves the folder on screen as one complete file, or `geniuz folder export Work ~/Backups/work.db` from the command line. `geniuz folder export --all ~/Backups/2026-11-17` writes one file per folder into that directory. An export never overwrites a file, from the dashboard or the command line, so a nightly job gives each run a new directory, named for its date, and removes old ones itself. Time Machine and similar tools are fine too. A backup is a file to keep, not a folder to use: it holds the same permanent IDs, so Geniuz refuses it while the original is present.
+**To back up**, use Export under Data & Export in the dashboard, which saves the folder on screen as one complete file, or `geniuz folder export Work ~/Backups/work.db` from the command line. `geniuz folder export --all ~/Backups/2026-11-17` writes one file per folder into that directory, and each archived folder into its `archived/` directory; anything it can't write is named, and the run fails. Imported again, an archived folder's copy comes back as a folder in use. An export never overwrites a file, from the dashboard or the command line, so a nightly job gives each run a new directory, named for its date, and removes old ones itself. Time Machine and similar tools are fine too. A backup is a file to keep, not a folder to use: it holds the same permanent IDs, so Geniuz refuses it while the original is present.
 
 **To bring a folder to another computer**, export it there and import the file here: `geniuz folder import ~/Downloads/clients.db`. It arrives as the same folder: the same ID, and every memory with its own ID and its thread, so an address written anywhere still opens. The file you import from isn't changed. Good to know:
 
