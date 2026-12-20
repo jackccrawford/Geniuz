@@ -4,7 +4,7 @@ Your AI saves what matters as you work, and finds it again in the next conversat
 
 ## How your AI knows to use it
 
-When an AI tool connects, Geniuz tells it what to do: recall at the start of a conversation, and before finishing a task, keep what a future session would need and could not get from the files, such as decisions and why, people, preferences and constraints. This is part of the [MCP server](../src/mcp.rs). Tool descriptions alone weren't enough: in our tests, agents ignored them until they had this guidance.
+When an AI tool connects, Geniuz explains itself to it: that a recall with no query shows the newest memories, a quick way to see what is already known; that many people like to be asked once whether notes should be kept; that what is worth keeping is what a later chat would need and couldn't get from the files, such as decisions and why, preferences and what to pick up next; and that memories live in folders and can't be moved or removed afterwards. It explains, and leaves the choice to the AI and the person. This is part of the [MCP server](../src/mcp.rs). Tool descriptions alone weren't enough: in our tests, agents ignored them until they had this guidance. The five tools are listed in [Using it](using-it.md#the-tools-your-ai-gets).
 
 ## What a memory is
 
@@ -98,6 +98,8 @@ Other kinds of recall are not searches:
 | `--random` | Something you may have forgotten |
 | `--thread 98672A90` | A whole thread, starting at its root |
 
+Where the memories a recall lists point onward, its answer ends with that: `names seen:`, the names that come up in them, and `pointers:`, the addresses they mention. From 5.3.3 a bare 8-character ID that names a memory in another folder is shown there as its full address, so it opens as it stands.
+
 Two more forms reach across folders. `recall --all "topic"` searches every folder and shows each result with its address. `recall 13625F6B:3487B9B0` opens that memory in full, whichever folder it is in. In the dashboard, Find can search any selection of folders, and an address in a memory's text can be clicked.
 
 Memories kept before 5.1.6 have no embedding for their gist. Geniuz makes those during a search of the folder, for memories that already have an embedding for their words; the dashboard makes them for every folder when it opens; and `geniuz backfill --all` makes every missing embedding, words and gist, at once.
@@ -123,4 +125,4 @@ For completeness, Geniuz reaches the network in a few small ways, and none of th
 - **Hugging Face:** to download the model, once, from one fixed revision, checked against the checksum Geniuz carries.
 - **GitHub:** when you run the install script or download a release, and when Geniuz checks for a newer version. The Mac menubar checks, and on Windows and Linux the dashboard's tray icon does, daily from the first start; **Check now** in the dashboard's Settings checks too. A check sends the version you have and nothing from your folders. In Settings you can make it weekly, only when you ask, or turn it off.
 
-Geniuz itself sends memory text to another address in only one case: if `GENIUZ_EMBED_URL` points at another machine and the built-in model fails to load (or, for the embeddings the dashboard makes when it opens, isn't on this computer yet), text goes there to be embedded. By default that address is your own machine. What you recall through an AI tool goes wherever that tool sends it.
+Geniuz itself sends memory text to another address in only one case: if `GENIUZ_EMBED_URL` points at another machine and the built-in model fails to load (or, for the embeddings the dashboard makes when it opens, isn't on this computer yet), text goes there to be embedded. By default that address is your own machine. What you keep or recall through an AI tool goes wherever that tool sends it: when it is a cloud model, that provider's privacy terms apply to it.

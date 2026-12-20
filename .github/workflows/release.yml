@@ -35,7 +35,7 @@ jobs:
             exit 1
           fi
 
-      # The version comes from rust-toolchain.toml, the same one mars and orbit use.
+      # The version comes from rust-toolchain.toml, the same one every other build uses.
       - name: Install Rust
         run: |
           rustup show
@@ -101,7 +101,7 @@ jobs:
             # geniuz-embed is the helper that can keep the search model loaded, as the
             # Windows installer already ships. It runs only for someone who sets
             # GENIUZ_EMBED_SPAWN=1; a keep then takes 0.2 s where it took 1.65 s
-            # (explora, 17 Nov 2026). install.sh installs it when it is here.
+            # (measured on Linux, 17 Nov 2026). install.sh installs it when it is here.
             tar czf ../../../geniuz-${{ matrix.name }}.tar.gz geniuz geniuz-embed libonnxruntime.so.1.22.0
           else
             tar czf ../../../geniuz-${{ matrix.name }}.tar.gz geniuz

@@ -40,7 +40,7 @@ Install the new version the same way, over the old one. Notes aren't stored in t
 
 Then restart whatever runs Geniuz for the AI, once: quit and reopen Claude Desktop, or start a new agent session. A Geniuz server that is already running keeps the code it started with.
 
-On a computer that used Geniuz before 5.3.1, the first folder, My memory, is a single file at the top of the data directory. Geniuz 5.3.2 or later gives it a directory of its own, like every other folder, after a checked backup and once no older Geniuz is running. On Windows the installer offers to do it. `geniuz folder move-first --check` says whether anything is waiting, and changes nothing.
+On a computer that used Geniuz before 5.3.1, the first folder, My memory, is a single file at the top of the data directory. Geniuz 5.3.2 or later gives it a directory of its own, like every other folder, after a checked backup and once no older Geniuz is running. On Windows the installer offers to do it. On a Mac or Linux, `geniuz folder move-first --check` says whether that move would happen now and what holds it back, and changes nothing.
 
 `.geniuz` in the home directory is where the notes live. Removing the app never removes it, and nothing should delete it.
 
@@ -48,7 +48,7 @@ On a computer that used Geniuz before 5.3.1, the first folder, My memory, is a s
 
 | The AI | How |
 |---|---|
-| Claude Desktop | Connects by itself when Geniuz opens. Restart Claude Desktop once. `geniuz mcp status` shows whether it is set. By hand: `geniuz mcp install`, which writes Geniuz's entry afresh. Where the notes are somewhere other than `~/.geniuz` (on Windows, a data folder chosen at install), add `--env GENIUZ_HOME=<that folder, as a full path>`, or Claude will read the default folder and the notes will seem to be gone |
+| Claude Desktop | Connects by itself when Geniuz opens. Restart Claude Desktop once. `geniuz mcp status` shows whether it is set and, from 5.3.5, which data folder the entry gives Claude. By hand: `geniuz mcp install`. From 5.3.5 it keeps a data folder the entry already names. Before that it dropped it, so where the notes are somewhere other than `~/.geniuz` (on Windows, a data folder chosen at install), add `--env GENIUZ_HOME=<that folder, as a full path>`, or Claude will read the default folder and the notes will seem to be gone |
 | Anything else that speaks MCP | Add `geniuz mcp serve` as a stdio server |
 | An agent with a shell (Claude Code, Cursor, Windsurf, Aider, your own) | `geniuz skill` prints the full guide. The commands below are enough to start |
 
@@ -62,7 +62,7 @@ Through MCP there are five tools:
 | `story` | Returns the method for telling the story of a topic from the notes: what happened, in order, what was decided and why, what is still open, each fact traced to its note |
 | `welcome` | A short first visit, for a person who asks to be shown Geniuz. The same welcome is an MCP prompt, in apps that list prompts |
 
-A parameter a tool doesn't take is refused by name, and nothing is done, so a misspelled `folder` can't quietly read the wrong place.
+A parameter a tool doesn't take is refused by name, and nothing is done, so a misspelled `folder` can't quietly read the wrong place. A name that starts with `_` is let through: those are left for the app that calls the tool.
 
 ## First use
 

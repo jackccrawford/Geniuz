@@ -1,0 +1,212 @@
+//! `geniuz mcp install` and `geniuz mcp status`, run as a person runs them, against a
+//! Claude Desktop config in a home directory made for the test.
+//!
+//! Only where the config's place follows HOME (macOS and Linux). On Windows it is a Known
+//! Folder that a test can't move, so there this file runs nothing: a test here would
+//! write to the person's own config. Each test first asks `mcp status` where the config
+//! is, and stops unless that is inside its own directory.
+#![cfg(unix)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// A home directory with nothing of the person's in it. `models` in each data directory
+/// is a file, so the search model is neither loaded nor fetched.
+struct Scratch {
+    _tmp: tempfile::TempDir,
+    home: PathBuf,
+}
+
+fn scratch() -> Scratch {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    Scratch { _tmp: tmp, home }
+}
+
+/// A data directory inside the scratch home.
+fn data_dir(s: &Scratch, name: &str) -> PathBuf {
+    let dir = s.home.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("models"), "No search model here.\n").unwrap();
+    dir
+}
+
+/// The program, as started from a shell whose GENIUZ_HOME is `shell_home` (or unset).
+fn geniuz(s: &Scratch, shell_home: Option<&Path>, args: &[&str]) -> Output {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_geniuz"));
+    c.args(args)
+        .env("HOME", &s.home)
+        .env("XDG_CONFIG_HOME", s.home.join(".config"))
+        .env("GENIUZ_EMBED_SOCKET", format!("mcp-install-test-{}", std::process::id()))
+        .env("GENIUZ_EMBED_URL", "http://127.0.0.1:9")
+        .env_remove("GENIUZ_DB")
+        .env_remove("GENIUZ_STATION")
+        .env_remove("GENIUZ_MODELS_PATH")
+        .env_remove("GENIUZ_EMBED_SPAWN")
+        .env_remove("XDG_RUNTIME_DIR")
+        .current_dir(&s.home);
+    match shell_home {
+        Some(home) => c.env("GENIUZ_HOME", home),
+        None => c.env_remove("GENIUZ_HOME"),
+    };
+    c.output().unwrap()
+}
+
+fn out(o: &Output) -> String {
+    format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+}
+
+/// Where this program would write Claude's config, read from `mcp status`. Panics unless
+/// it is inside the scratch home, so nothing below can touch a real config.
+fn config_inside(s: &Scratch, shell_home: Option<&Path>) -> PathBuf {
+    let said = out(&geniuz(s, shell_home, &["mcp", "status"]));
+    // Every config it names, since install writes every one of them.
+    let paths: Vec<PathBuf> = said
+        .lines()
+        .map(|l| l.trim().trim_start_matches("Config: ").trim_end_matches(" (not present)"))
+        .filter(|l| l.ends_with("claude_desktop_config.json"))
+        .map(PathBuf::from)
+        .collect();
+    assert!(!paths.is_empty(), "mcp status named no config: {said}");
+    for path in &paths {
+        assert!(path.starts_with(&s.home), "a config is outside the test's own home, so nothing is run: {}", path.display());
+    }
+    assert_eq!(paths.len(), 1, "the tests below read one config: {said}");
+    paths.into_iter().next().unwrap()
+}
+
+fn entry_env(config: &Path) -> serde_json::Value {
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(config).unwrap()).unwrap();
+    v["mcpServers"]["Geniuz"]["env"].clone()
+}
+
+/// The installer's call, then an install by hand, then the way back to the default:
+/// what the entry holds after each, and what install and status say of it.
+#[test]
+fn an_install_by_hand_keeps_the_data_folder_and_says_so() {
+    let s = scratch();
+    let default = data_dir(&s, ".geniuz");
+    let chosen = data_dir(&s, "chosen");
+    let config = config_inside(&s, None);
+    let chosen_s = chosen.to_string_lossy().into_owned();
+
+    // A first install that names no folder: status says the entry names none, and where
+    // Claude's Geniuz then keeps its notes.
+    let said = out(&geniuz(&s, None, &["mcp", "install"]));
+    assert!(!said.contains("Data folder:"), "{said}");
+    let said = out(&geniuz(&s, None, &["mcp", "status"]));
+    assert!(said.contains(&format!("Data folder: none is named in the entry, so Claude's Geniuz uses its default, {}", default.display())), "{said}");
+
+    // As an installer does it: the folder is given.
+    let said = out(&geniuz(&s, None, &["mcp", "install", "--env", &format!("GENIUZ_HOME={chosen_s}")]));
+    assert!(said.lines().any(|l| l.trim() == format!("Data folder: {chosen_s}")), "{said}");
+    assert!(!said.contains("kept from the entry"), "{said}");
+    assert_eq!(entry_env(&config), serde_json::json!({ "GENIUZ_HOME": chosen_s }));
+
+    // By hand, naming nothing: the folder is still there, and install says it kept it.
+    let said = out(&geniuz(&s, None, &["mcp", "install"]));
+    assert!(said.contains(&format!("Data folder: {chosen_s} (kept from the entry that was there")), "{said}");
+    assert_eq!(entry_env(&config), serde_json::json!({ "GENIUZ_HOME": chosen_s }));
+
+    // Status shows the folder Claude is given, and says the rest is about this shell's own.
+    let said = out(&geniuz(&s, None, &["mcp", "status"]));
+    assert!(said.contains(&format!("Data folder: {chosen_s} (the one Claude's Geniuz is given)")), "{said}");
+    assert!(said.contains(&format!("In this command's own data directory, {}:", default.display())), "{said}");
+
+    // A folder that isn't there is written, with a word that nothing is there.
+    let missing = s.home.join("mistyped").to_string_lossy().into_owned();
+    let said = out(&geniuz(&s, None, &["mcp", "install", "--env", &format!("GENIUZ_HOME={missing}")]));
+    assert!(said.contains("There is no folder at that path yet"), "{said}");
+    assert_eq!(entry_env(&config), serde_json::json!({ "GENIUZ_HOME": missing }));
+
+    // A path that is a file is called that: Geniuz can't use it at all.
+    let file = s.home.join("a-file");
+    std::fs::write(&file, "not a folder").unwrap();
+    let said = out(&geniuz(&s, None, &["mcp", "install", "--env", &format!("GENIUZ_HOME={}", file.display())]));
+    assert!(said.contains("That path is a file, not a folder"), "{said}");
+    let said = out(&geniuz(&s, None, &["mcp", "status"]));
+    assert!(said.contains("That path is a file, not a folder"), "{said}");
+
+    // The way back to the default: nothing after the equals sign.
+    let said = out(&geniuz(&s, None, &["mcp", "install", "--env", "GENIUZ_HOME="]));
+    assert!(said.contains(&format!("Data folder: the default, {} (the entry's GENIUZ_HOME is empty)", default.display())), "{said}");
+    let said = out(&geniuz(&s, None, &["mcp", "status"]));
+    assert!(said.contains(&format!("Data folder: the default, {} (the entry's GENIUZ_HOME is empty)", default.display())), "{said}");
+    assert!(!said.contains("In this command's own data directory"), "{said}");
+
+    // From a shell whose GENIUZ_HOME is elsewhere, the entry that names none still gives
+    // Claude the default: status says its own lines are about this shell's directory.
+    let said = out(&geniuz(&s, Some(&chosen), &["mcp", "status"]));
+    assert!(said.contains(&format!("In this command's own data directory, {}:", chosen.display())), "{said}");
+}
+
+/// A kept data folder that is not a full path would stop Geniuz starting for Claude.
+/// Status says so, and an install by hand leaves it out and says that.
+#[test]
+fn a_data_folder_that_is_not_a_full_path_is_said_and_left_out() {
+    let s = scratch();
+    data_dir(&s, ".geniuz");
+    let config = config_inside(&s, None);
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, r#"{"mcpServers":{"Geniuz":{"command":"/gone","env":{"GENIUZ_HOME":"notes","OTHER":"x"}}}}"#).unwrap();
+
+    let said = out(&geniuz(&s, None, &["mcp", "status"]));
+    assert!(said.contains("Data folder: \"notes\" is not a full path"), "{said}");
+
+    let said = out(&geniuz(&s, None, &["mcp", "install"]));
+    assert!(said.contains("not a full path (\"notes\")") && said.contains("left out"), "{said}");
+    assert_eq!(entry_env(&config), serde_json::json!({ "OTHER": "x" }));
+}
+
+/// "N memories, and Claude will find them" counts this shell's own data directory. It
+/// is said only where the entry gives Claude that same directory. The data directory
+/// here is one a Geniuz before 5.3.1 left, with a first folder: the only kind where
+/// Claude, naming no folder, reads one folder.
+#[test]
+fn the_memories_claude_will_find_are_counted_only_in_the_folder_claude_reads() {
+    let s = scratch();
+    data_dir(&s, ".geniuz");
+    let notes = data_dir(&s, "notes");
+    let other = data_dir(&s, "other");
+    config_inside(&s, Some(&notes));
+
+    for args in [
+        &["folder", "create", "My memory"][..],
+        &["keep", "-f", "My memory", "-c", "The harbor survey is due in March.", "-g", "plan: harbor survey"],
+    ] {
+        let o = geniuz(&s, Some(&notes), args);
+        assert!(o.status.success(), "{:?}: {}", args, out(&o));
+    }
+    // Where a Geniuz before 5.3.1 kept its first folder: the file at the root.
+    let dir = std::fs::read_dir(&notes)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.join("memory.db").is_file())
+        .expect("the folder was made");
+    for end in ["", "-wal", "-shm"] {
+        let from = dir.join(format!("memory.db{end}"));
+        if from.exists() {
+            std::fs::rename(&from, notes.join(format!("memory.db{end}"))).unwrap();
+        }
+    }
+    std::fs::remove_dir(&dir).unwrap();
+
+    let find_them = "and Claude will find them";
+    let notes_s = notes.to_string_lossy().into_owned();
+
+    // The entry gives Claude this shell's directory: the count is said.
+    let said = out(&geniuz(&s, Some(&notes), &["mcp", "install", "--env", &format!("GENIUZ_HOME={notes_s}")]));
+    assert!(said.contains("has 1 memories") && said.contains(find_them), "{said}");
+    // Kept on a plain install from the same shell: still said.
+    let said = out(&geniuz(&s, Some(&notes), &["mcp", "install"]));
+    assert!(said.contains(find_them), "{said}");
+
+    // The entry gives Claude another directory: nothing is said of this shell's.
+    let said = out(&geniuz(&s, Some(&notes), &["mcp", "install", "--env", &format!("GENIUZ_HOME={}", other.display())]));
+    assert!(!said.contains(find_them), "{said}");
+    // The entry names none, so Claude reads the default, which is not this shell's.
+    let said = out(&geniuz(&s, Some(&notes), &["mcp", "install", "--env", "GENIUZ_HOME="]));
+    assert!(!said.contains(find_them), "{said}");
+}

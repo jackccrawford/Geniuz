@@ -67,7 +67,7 @@ jobs:
             librsvg2-dev libxdo-dev libssl-dev build-essential curl wget file patchelf \
             squashfs-tools desktop-file-utils zsync
 
-      # The version comes from rust-toolchain.toml, the same one mars and orbit use.
+      # The version comes from rust-toolchain.toml, the same one every other build uses.
       - name: Install Rust
         run: rustup show
 
