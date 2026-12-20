@@ -360,9 +360,10 @@ pub enum Command {
         json: bool,
     },
 
-    /// Launch the terminal UI for browsing your memories
+    /// The terminal UI for browsing your memories (goes away in the next version)
     #[command(
-        after_help = "An interactive terminal app for navigating your memories.\nRequires an interactive terminal (refuses to launch from scripts/agents)."
+        hide = true,
+        after_help = "An interactive terminal app for navigating your memories.\nRequires an interactive terminal (refuses to launch from scripts/agents).\nIt goes away in the next version: the dashboard (geniuz dashboard) and recall do what it did."
     )]
     Tui,
 
@@ -428,7 +429,8 @@ pub enum FolderCommand {
 
     /// Write a complete copy of a folder to one file, safe to take while Geniuz is in use
     #[command(
-        after_help = "The copy is one file holding every memory and image of the folder, with the same IDs.\nIt is a backup to keep, not a folder to use: 'folder add' refuses it while the original is here.\nA plain copy of a folder's files can miss recent memories; this can't.\nAn existing file is never overwritten.\n\n  geniuz folder export Work ~/Backups/work.db\n  geniuz folder export --all ~/Backups/2026-11-17     One file per folder, in that directory"
+        after_help = "The copy is one file holding every memory and image of the folder, with the same IDs.\nIt is a backup to keep, not a folder to use: 'folder add' refuses it while the original is here.\nA plain copy of a folder's files can miss recent memories; this can't.\nAn existing file is never overwritten.\n\n  geniuz folder export Work ~/Backups/work.db\n  geniuz folder export --all ~/Backups/2026-11-17     One file per folder, in that directory;
+                                                     archived folders in its archived/ directory"
     )]
     Export {
         /// Name or 8-character ID (leave out with --all)
@@ -528,6 +530,9 @@ pub enum FolderCommand {
         /// Output as JSON
         #[arg(long)]
         json: bool,
+        /// Say what a move Claude's Geniuz makes by itself would do now, and change nothing
+        #[arg(long)]
+        check: bool,
     },
 
     /// Archive a folder: hide it and keep it. Nothing is deleted; `folder restore` brings it back
@@ -590,7 +595,7 @@ pub enum McpCommand {
 
     /// Install Geniuz into Claude Desktop config
     #[command(
-        after_help = "Adds Geniuz as an MCP server in Claude Desktop's config file.\nAfter running this, restart Claude Desktop to activate.\n\nYour Claude will have three new tools: keep, recall, folders.\n\nUse --env KEY=VALUE to embed environment variables in the MCP entry:\nthe Windows installer uses this to pass GENIUZ_HOME so the sandboxed\nClaude knows where the user's data directory lives."
+        after_help = "Adds Geniuz as an MCP server in Claude Desktop's config file.\nAfter running this, restart Claude Desktop to activate.\n\nYour Claude will have five new tools: keep, recall, folders, story, welcome.\n\nUse --env KEY=VALUE to embed environment variables in the MCP entry:\nthe Windows installer uses this to pass GENIUZ_HOME so the sandboxed\nClaude knows where the user's data directory lives."
     )]
     Install {
         /// Embed an environment variable in the MCP server entry. Repeatable.

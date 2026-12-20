@@ -84,6 +84,30 @@ pub struct Running {
     pub program: String,
 }
 
+/// A program in the way of a move by itself, and why: `older` (this install, started
+/// before it was updated: a restart of that program lets the move happen), `elsewhere`
+/// (another install of Geniuz, which a restart starts again as it was), or `unknown`
+/// (its start or file can't be read).
+#[derive(Debug, Clone, PartialEq)]
+pub struct InTheWay {
+    pub pid: u32,
+    pub program: String,
+    pub why: &'static str,
+}
+
+/// What a move Geniuz makes by itself would do now: [`Registry::first_move_check`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum FirstWait {
+    /// No first folder at the root to move.
+    Nothing,
+    /// It would move at the next start of a Geniuz.
+    Ready,
+    /// Only these Geniuz programs are in the way, each with why.
+    Programs(Vec<InTheWay>),
+    /// Something else holds it back, said.
+    Stays(String),
+}
+
 /// What `folder move-first` did.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FirstMove {
@@ -378,28 +402,8 @@ impl Registry {
         self.tidy_root();
         let Some(AtRoot::FirstFolder(db)) = self.at_root() else { return None };
         let not_now = |why: String| Some(FirstMove::Refused { why, backup: None });
-        let size = std::fs::metadata(&db).map(|m| m.len()).unwrap_or(0);
-        if size > up_to {
-            return not_now(format!("at {} MB it takes a while to move. {} does it.", size / MB, MOVE_FIRST));
-        }
-        // What would refuse the move only after its backup is made is looked for first:
-        // asked at every start, it would leave a backup each time.
-        let taken = GUARDS.iter().any(|g| std::fs::symlink_metadata(self.home.join(g)).is_ok_and(|m| !m.is_file()));
-        if taken {
-            return not_now(format!("something else has a name it needs in {}. {} says what.", self.home.display(), MOVE_FIRST));
-        }
-        if self.first_backups().max(self.tries()) >= TRIES_BY_ITSELF {
-            return not_now(format!("it has been tried {} times. {} says what stops it.", TRIES_BY_ITSELF, MOVE_FIRST));
-        }
-        // The backup is as large as the folder: it must not fill the drive, not even for
-        // the moment before it fails.
-        let needs = size + ROOM_LEFT;
-        if free(&self.home).is_some_and(|f| f < needs) {
-            return not_now(format!(
-                "the drive is nearly full. The move needs {} MB free: its backup, and {} MB to spare.",
-                needs.div_ceil(MB),
-                ROOM_LEFT / MB
-            ));
+        if let Some(why) = self.held_back(&db, up_to, free) {
+            return not_now(why);
         }
         // An older program that is running goes on under the old path: its next write
         // would fail. It is left to finish, and the move to a later start.
@@ -407,6 +411,74 @@ impl Registry {
             return not_now(why);
         }
         Some(self.move_first_as(true, &|| Ok(Vec::new())).outcome)
+    }
+
+    /// What holds a move Geniuz makes by itself back, apart from the other programs
+    /// running: shared by the move and by [`Registry::first_move_check`], so the two
+    /// can't come to differ.
+    fn held_back(&self, db: &Path, up_to: u64, free: &dyn Fn(&Path) -> Option<u64>) -> Option<String> {
+        let size = std::fs::metadata(db).map(|m| m.len()).unwrap_or(0);
+        if size > up_to {
+            return Some(format!("at {} MB it takes a while to move. {} does it.", size / MB, MOVE_FIRST));
+        }
+        // What would refuse the move only after its backup is made is looked for first:
+        // asked at every start, it would leave a backup each time.
+        let taken = GUARDS.iter().any(|g| std::fs::symlink_metadata(self.home.join(g)).is_ok_and(|m| !m.is_file()));
+        if taken {
+            // Guards with My memory still at the root are most often another Geniuz's
+            // move, under way at this moment: it holds the folders' lock while it moves.
+            if self.change_under_way(std::time::Duration::ZERO) {
+                return Some("another Geniuz is moving it at this moment.".to_string());
+            }
+            return Some(format!("something else has a name it needs in {}. {} says what.", self.home.display(), MOVE_FIRST));
+        }
+        if self.first_backups().max(self.tries()) >= TRIES_BY_ITSELF {
+            return Some(format!("it has been tried {} times. {} says what stops it.", TRIES_BY_ITSELF, MOVE_FIRST));
+        }
+        // The backup is as large as the folder: it must not fill the drive, not even for
+        // the moment before it fails.
+        let needs = size + ROOM_LEFT;
+        let has = free(&self.home)?;
+        if has < needs {
+            return Some(format!(
+                "there isn't room on the drive for its backup. The move needs {} MB free (the backup, and {} MB to spare); {} MB are.",
+                needs.div_ceil(MB),
+                ROOM_LEFT / MB,
+                has / MB
+            ));
+        }
+        None
+    }
+
+    /// What a move Geniuz makes by itself would do at this moment, without doing it or
+    /// changing anything. The menu asks this before offering to restart Claude. Unlike
+    /// the move it doesn't first settle what a stopped move left (`tidy_root` writes);
+    /// such a root reads as held back here, which only keeps the menu quiet.
+    pub fn first_move_check(&self, up_to: u64) -> FirstWait {
+        self.first_move_check_if(up_to, &free_space, &older_programs)
+    }
+
+    pub(super) fn first_move_check_if(
+        &self,
+        up_to: u64,
+        free: &dyn Fn(&Path) -> Option<u64>,
+        older: &dyn Fn() -> Result<Vec<InTheWay>, String>,
+    ) -> FirstWait {
+        if !LINKS_FOR_OLDER {
+            return FirstWait::Stays("the installer does it on Windows.".to_string());
+        }
+        if !can_write_in(&self.home) {
+            return FirstWait::Stays(format!("nothing can be written in {}.", self.home.display()));
+        }
+        let Some(AtRoot::FirstFolder(db)) = self.at_root() else { return FirstWait::Nothing };
+        if let Some(why) = self.held_back(&db, up_to, free) {
+            return FirstWait::Stays(why);
+        }
+        match older() {
+            Err(why) => FirstWait::Stays(why),
+            Ok(programs) if programs.is_empty() => FirstWait::Ready,
+            Ok(programs) => FirstWait::Programs(programs),
+        }
     }
 
     /// How many times Geniuz itself started a backup for this move, since the last move that was
@@ -1335,6 +1407,46 @@ fn others_are_current() -> Result<(), String> {
     all_current(&programs, &owner_and_start, &|r, when| program_of(r.pid).is_some_and(|exe| is_current(&own, &exe, &r.program, when)))
 }
 
+/// Every other Geniuz program that [`others_are_current`] would find in the way, with why.
+#[cfg(unix)]
+fn older_programs() -> Result<Vec<InTheWay>, String> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("GENIUZ_TEST_NO_OTHER_PROGRAMS").is_some_and(|v| v == "1") {
+        return Ok(Vec::new());
+    }
+    let own = std::env::current_exe().and_then(std::fs::canonicalize).map_err(|e| format!("this program's own file can't be found: {}.", e))?;
+    let programs = other_geniuz_programs().map_err(|e| format!("the other programs running can't be listed: {}.", e))?;
+    Ok(programs
+        .into_iter()
+        .filter(|r| in_the_way(r, &owner_and_start, &|r, when| program_of(r.pid).is_some_and(|exe| is_current(&own, &exe, &r.program, when))))
+        .map(|r| {
+            let why = match program_of(r.pid).and_then(|exe| std::fs::canonicalize(exe).ok()) {
+                Some(exe) if exe == own => "older",
+                Some(_) => "elsewhere",
+                None => "unknown",
+            };
+            InTheWay { pid: r.pid, program: r.program, why }
+        })
+        .collect())
+}
+
+#[cfg(not(unix))]
+fn older_programs() -> Result<Vec<InTheWay>, String> {
+    Err("the installer does it on Windows.".to_string())
+}
+
+/// Whether one program keeps a move from being made: the rule [`all_current`] applies.
+#[cfg(unix)]
+fn in_the_way(r: &Running, started: &dyn Fn(u32) -> Started, current: &dyn Fn(&Running, std::time::SystemTime) -> bool) -> bool {
+    match started(r.pid) {
+        // Another person's program has a data directory of its own, unless the two were
+        // given one to share: then the hold is what protects the file.
+        Started::Gone | Started::AnotherPersons => false,
+        Started::Unknown => true,
+        Started::At(when) => !current(r, when),
+    }
+}
+
 /// [`others_are_current`], with the programs and the looks at each of them given.
 #[cfg(unix)]
 pub(super) fn all_current(
@@ -1342,14 +1454,7 @@ pub(super) fn all_current(
     started: &dyn Fn(u32) -> Started,
     current: &dyn Fn(&Running, std::time::SystemTime) -> bool,
 ) -> Result<(), String> {
-    let in_the_way = programs.iter().find(|r| match started(r.pid) {
-        // Another person's program has a data directory of its own, unless the two were
-        // given one to share: then the hold is what protects the file.
-        Started::Gone | Started::AnotherPersons => false,
-        Started::Unknown => true,
-        Started::At(when) => !current(r, when),
-    });
-    match in_the_way {
+    match programs.iter().find(|r| in_the_way(r, started, current)) {
         None => Ok(()),
         Some(r) => Err(format!(
             "another Geniuz is running that may be an older one, or keeps a folder open ({}, process {}).",

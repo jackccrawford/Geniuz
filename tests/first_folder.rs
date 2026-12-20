@@ -249,6 +249,33 @@ fn folder_move_first_answers_as_data() {
     assert!(done["other_programs"].is_array() || done["other_programs_unknown"].is_string(), "{done}");
 }
 
+/// `folder move-first --check` says what a move by itself would do and changes nothing:
+/// the Mac menu runs it once a minute, so a check that moved would move behind the
+/// person's back. Its JSON is what the menu reads.
+#[test]
+fn folder_move_first_check_only_says() {
+    let (_t, home) = fresh();
+    let out = alone(&home, &["folder", "move-first", "--check", "--json"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v, serde_json::json!({ "state": "nothing" }));
+
+    as_530_left_it(&home);
+    let listing = |h: &Path| { let mut n: Vec<_> = std::fs::read_dir(h).unwrap().flatten().map(|e| e.file_name()).collect(); n.sort(); n };
+    let before = listing(&home);
+    for _ in 0..2 {
+        let out = alone(&home, &["folder", "move-first", "--check", "--json"]);
+        assert!(out.status.success(), "{:?}", text(&out));
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v, serde_json::json!({ "state": "ready" }));
+    }
+    assert!(std::fs::symlink_metadata(home.join("memory.db")).unwrap().is_file(), "still at the root");
+    assert!(!home.join("backups").exists(), "no backup made");
+    assert_eq!(listing(&home), before, "nothing added or taken away");
+    let (said, _) = text(&alone(&home, &["folder", "move-first", "--check"]));
+    assert!(said.contains("moves the next time a Geniuz starts"), "{said}");
+}
+
 /// While two folders are called "My memory", `folder list` says so, in words and as data,
 /// whatever is at the root: the first folder, one an older Geniuz made again, or nothing.
 /// What it says of a folder made again is what the command will do with that one.

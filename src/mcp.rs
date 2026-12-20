@@ -1,4 +1,4 @@
-//! MCP server over stdio — exposes geniuz as keep, recall and folders tools
+//! MCP server over stdio — exposes geniuz as keep, recall, folders, story and welcome tools
 //!
 //! Claude Desktop connects via stdio transport. Tool descriptions guide the
 //! model toward proactive memory use — recalling on startup, keeping during
@@ -95,7 +95,7 @@ fn tool_definitions() -> Value {
         "description": "Which folder to read, by name or 8-character ID. Choose one with the folders tool. Left out, this reads the folder set for where you were started (a .geniuz-folder file or GENIUZ_DB); else the first folder (My memory), where there is one; else every folder, as all does. An unknown name is an error, never a different folder."
     });
     for tool in tools["tools"].as_array_mut().into_iter().flatten() {
-        if tool["name"] != "folders" {
+        if tool["name"] != "folders" && tool["name"] != "story" && tool["name"] != "welcome" {
             tool["inputSchema"]["properties"]["folder"] = folder.clone();
         }
         // A memory is written only where the writer says: keep needs its folder.
@@ -109,6 +109,29 @@ fn tool_definitions() -> Value {
         }
     }
     tools
+}
+
+/// A parameter the tool doesn't take is refused, naming the ones it does: ignored, a
+/// misspelt `folder` or `limit` would quietly read somewhere else or return a different
+/// number of notes. Keys starting with `_` are left for the client. The older names
+/// (`remember`, `recall_recent`) are not checked, for configurations that still use them.
+fn unknown_parameters(name: &str, args: &Value) -> Option<String> {
+    let given = args.as_object()?;
+    let tools = tool_definitions();
+    let tool = tools["tools"].as_array()?.iter().find(|t| t["name"] == name)?;
+    let known = tool["inputSchema"]["properties"].as_object()?;
+    let mut unknown: Vec<&str> = given.keys().map(String::as_str).filter(|k| !k.starts_with('_') && !known.contains_key(*k)).collect();
+    if unknown.is_empty() {
+        return None;
+    }
+    unknown.sort_unstable();
+    let mut takes: Vec<&str> = known.keys().map(String::as_str).collect();
+    takes.sort_unstable();
+    let what = if unknown.len() == 1 { format!("a parameter named {}", unknown[0]) } else { format!("parameters named {}", unknown.join(", ")) };
+    if takes.is_empty() {
+        return Some(format!("Error: {} doesn't take {}, so nothing was done. It takes no parameters.", name, what));
+    }
+    Some(format!("Error: {} doesn't take {}, so nothing was done. It takes: {}.", name, what, takes.join(", ")))
 }
 
 fn base_tool_definitions() -> Value {
@@ -169,6 +192,11 @@ fn base_tool_definitions() -> Value {
                             "type": "boolean",
                             "description": "If true, returns full content of each memory. Default false (gist summaries only)."
                         },
+                        "open": {
+                            "type": ["array", "string"],
+                            "items": { "type": "string" },
+                            "description": "Optional. Addresses to open, like [\"13625F6B:3487B9B0\", \"96A3AC4E:0B6F41BB\"]: returns each memory in full, whichever folders they are in, in one call, instead of searching. Use it after a search, to read the notes you found. At most 50."
+                        },
                         "image": {
                             "type": "string",
                             "description": "Optional. The ID or address of an image, as shown after 'image' on a result line (for example 1B2C3D4E). Returns that image itself, to look at, with its size and the notes that show it, instead of searching. Looking at one costs about 1,700 tokens."
@@ -216,6 +244,24 @@ fn base_tool_definitions() -> Value {
                         }
                     }
                 }
+            },
+            {
+                "name": "story",
+                "description": "How to tell the story of a topic from the notes: what happened, in order, what was decided and why, what changed along the way, and what's still open, with each fact traced to its note. It returns the method, written into Geniuz, for the topic given; the notes themselves are read with recall. It reads and keeps nothing.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "topic": {
+                            "type": "string",
+                            "description": "What the story is about, in the person's words: a project, a decision, a person, a period."
+                        }
+                    }
+                }
+            },
+            {
+                "name": "welcome",
+                "description": "How a first visit to Geniuz usually goes, for when the person asks to be shown Geniuz or how to start with it: a few short steps that keep one note of theirs and find it again, then a ready-made welcome page filled in from what was done. It returns the steps and the page; it reads and keeps nothing.",
+                "inputSchema": { "type": "object", "properties": {} }
             }
         ]
     })
@@ -224,6 +270,42 @@ fn base_tool_definitions() -> Value {
 // =============================================================================
 // Tool Execution
 // =============================================================================
+
+/// The method for telling the story of a topic from the notes, written into Geniuz
+/// (guides/story.md), not kept in any folder: every copy carries the one its version
+/// shipped with. Worded as explanation, like the rest of this server's text.
+const STORY: &str = include_str!("../guides/story.md");
+
+/// The welcome prompt: a first walk through Geniuz by doing it, ending in a page.
+const WELCOME: &str = "welcome";
+const WELCOME_ASK: &str = include_str!("../guides/welcome.md");
+const WELCOME_PAGE: &str = include_str!("../guides/welcome.html");
+/// The same first visit, as the welcome tool explains it: for a client that shows tools
+/// and not prompts (Claude Desktop, 19 Dec 2026), asked for in the person's words.
+const WELCOME_STEPS: &str = include_str!("../guides/welcome-tool.md");
+
+fn prompt_definitions() -> Value {
+    json!({ "prompts": [{
+        "name": WELCOME,
+        "title": "Welcome to Geniuz",
+        "description": "A first walk through Geniuz: keep a note, find it again, and see a welcome page made from it.",
+        "arguments": []
+    }] })
+}
+
+fn welcome_prompt() -> Value {
+    json!({
+        "description": "A first walk through Geniuz, ending in a welcome page.",
+        "messages": [{ "role": "user", "content": { "type": "text", "text": format!("{}{}", WELCOME_ASK, WELCOME_PAGE) } }]
+    })
+}
+
+fn story_text(topic: Option<&str>) -> String {
+    match topic.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => format!("The topic: {}\n\n{}", t, STORY),
+        None => STORY.to_string(),
+    }
+}
 
 fn execute_keep(
     db: &DatabaseManager,
@@ -301,7 +383,7 @@ fn execute_keep(
     // something about the past is said in the gist and content.
     match db.keep_with_images(content, gist, thread, &attach, backend) {
         Ok(result) if result.embedded => (format!("Kept ({}){}", db.address(&result.uuid), with(&result)), false),
-        // State, not instruction. This server exposes three tools and none of
+        // State, not instruction. This server exposes five tools and none of
         // them runs the CLI, so telling the caller to run `backfill` is a
         // command it may be unable to follow — while some hosts have a shell
         // and could. Report what is true and let the caller decide whether to
@@ -605,6 +687,85 @@ fn no_folder_named(reg: &Registry) -> String {
 /// Said where a call needs a folder and there are none.
 const NO_FOLDERS_YET: &str = "There are no folders yet. The folders tool makes one, given create.";
 
+/// Opens the folder an address names.
+fn open_folder_by_id(reg: &Registry, folder: &str) -> Result<DatabaseManager, String> {
+    crate::open_resolved(|| {
+        reg.find(folder)
+            .map(geniuz::folders::Found::from)
+            // Only an ID that names no folder is said so: a folder that is there but
+            // can't be used (two copies of it in reach) says why, as open_for_call does.
+            .map_err(|e| if e.starts_with("No folder") { format!("No folder with the ID {}. The folders tool lists them.", folder) } else { e })
+    })
+}
+
+/// The most addresses one call opens.
+const OPEN_AT_MOST: usize = 50;
+
+/// `open`: several addresses, each read in full, in the order given. `None` means the
+/// call has no `open`. One address that can't be read says why in its place and the
+/// rest are still read; the call is an error only when none could be.
+/// What `open` holds: nothing (absent, null, or only blanks and separators: a client
+/// filling in every optional parameter), the addresses given, or something that isn't a
+/// list of them. Read the same way where the call is answered and where the search
+/// model is woken for it.
+enum OpenGiven {
+    Nothing,
+    Addresses(Vec<String>),
+    NotAList,
+}
+
+fn open_given(args: &Value) -> OpenGiven {
+    let split = |s: &str| s.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .map(str::trim).filter(|a| !a.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    let given: Vec<String> = match args.get("open") {
+        None | Some(Value::Null) => return OpenGiven::Nothing,
+        Some(Value::String(s)) => split(s),
+        Some(Value::Array(list)) if list.iter().all(Value::is_string) => list.iter().filter_map(|v| v.as_str()).flat_map(split).collect(),
+        Some(_) => return OpenGiven::NotAList,
+    };
+    if given.is_empty() { OpenGiven::Nothing } else { OpenGiven::Addresses(given) }
+}
+
+fn recall_open(reg: &Registry, args: &Value) -> Option<(String, bool)> {
+    let given = match open_given(args) {
+        OpenGiven::Nothing => return None,
+        OpenGiven::NotAList => return Some(("Error: open takes a list of addresses, like [\"13625F6B:3487B9B0\"].".to_string(), true)),
+        OpenGiven::Addresses(a) => a,
+    };
+    let mut wanted: Vec<String> = Vec::new();
+    for a in given.iter().map(|a| a.trim()).filter(|a| !a.is_empty()) {
+        if !wanted.iter().any(|w| w.eq_ignore_ascii_case(a)) {
+            wanted.push(a.to_string());
+        }
+    }
+    if wanted.len() > OPEN_AT_MOST {
+        return Some((format!("Error: open takes at most {} addresses; this call gave {}. Open them in parts.", OPEN_AT_MOST, wanted.len()), true));
+    }
+    let mut dbs: std::collections::HashMap<String, Result<DatabaseManager, String>> = std::collections::HashMap::new();
+    let (mut parts, mut opened) = (Vec::new(), 0);
+    for a in &wanted {
+        let Some((folder, memory)) = parse_address(a) else {
+            parts.push(format!("── {}: not an address. An address is a folder ID and a memory ID, like 13625F6B:3487B9B0.", a));
+            continue;
+        };
+        let address = format!("{}:{}", folder, memory);
+        let db = dbs.entry(folder.clone()).or_insert_with(|| open_folder_by_id(reg, &folder));
+        match db {
+            Err(e) => parts.push(format!("── {}: {}", address, e)),
+            Ok(db) => match db.get_by_uuid_prefix(&memory) {
+                Ok(Some(entry)) => {
+                    opened += 1;
+                    parts.push(format!("── {}\n{}", address, format_entries(&[entry], true, db)));
+                }
+                Ok(None) => parts.push(format!("── {}: no memory {} in folder {}.", address, memory, folder)),
+                Err(e) => parts.push(format!("── {}: {}", address, e)),
+            },
+        }
+    }
+    let head = format!("Opened {} of {}.\n\n", opened, wanted.len());
+    Some((head + &parts.join("\n"), opened == 0))
+}
+
 /// A query or thread given as an address names its own folder. `None` means
 /// the arguments hold no address.
 fn recall_by_address(reg: &Registry, args: &Value) -> Option<(String, bool)> {
@@ -613,16 +774,7 @@ fn recall_by_address(reg: &Registry, args: &Value) -> Option<(String, bool)> {
     let thread = field("thread");
     let (folder, _) = opened.as_ref().or(thread.as_ref())?;
     let folder = folder.clone();
-    let open = || -> Result<DatabaseManager, String> {
-        crate::open_resolved(|| {
-            reg.find(&folder)
-                .map(geniuz::folders::Found::from)
-                // Only an ID that names no folder is said so: a folder that is there but
-                // can't be used (two copies of it in reach) says why, as open_for_call does.
-                .map_err(|e| if e.starts_with("No folder") { format!("No folder with the ID {}. The folders tool lists them.", folder) } else { e })
-        })
-    };
-    let db = match open() {
+    let db = match open_folder_by_id(reg, &folder) {
         Ok(db) => db,
         Err(e) => return Some((format!("Error: {}", e), true)),
     };
@@ -876,13 +1028,26 @@ fn call_tool(
     name: &str,
     args: &Value,
 ) -> (String, bool) {
+    if let Some(refused) = unknown_parameters(name, args) {
+        return (refused, true);
+    }
     if name == "folders" {
         return execute_folders(reg, args);
+    }
+    if name == "story" {
+        return (story_text(args.get("topic").and_then(|t| t.as_str())), false);
+    }
+    if name == WELCOME {
+        return (format!("{}{}", WELCOME_STEPS, WELCOME_PAGE), false);
     }
     if !matches!(name, "keep" | "remember" | "recall" | "recall_recent") {
         return (format!("Unknown tool: {}", name), true);
     }
     if name == "recall" {
+        // A list of addresses is read in full, before anything else is asked.
+        if let Some(found) = recall_open(reg, args) {
+            return found;
+        }
         // An address names one memory, so it wins over searching everything.
         if let Some(found) = recall_by_address(reg, args) {
             return found;
@@ -1416,10 +1581,11 @@ mod tests {
     }
 
     #[test]
-    fn the_listed_tools_are_keep_recall_and_folders() {
+    fn the_listed_tools_are_keep_recall_folders_story_and_welcome() {
         let defs = tool_definitions();
         let names: Vec<_> = defs["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["keep", "recall", "folders"]);
+        assert_eq!(names, vec!["keep", "recall", "folders", "story", "welcome"]);
+        assert!(defs["tools"][4]["inputSchema"]["properties"]["folder"].is_null());
         assert!(defs["tools"][0]["inputSchema"]["properties"]["folder"].is_object());
         assert!(defs["tools"][2]["inputSchema"]["properties"]["folder"].is_null());
     }
@@ -1884,6 +2050,189 @@ mod tests {
     }
 
     #[test]
+    fn open_reads_several_addresses_across_folders_in_one_call() {
+        let (_tmp, reg, work) = registry_with_work();
+        let home = reg.create("Home", "", None).unwrap();
+        let wdb = DatabaseManager::new(&work.db_path.to_string_lossy()).unwrap();
+        let hdb = DatabaseManager::new(&home.db_path.to_string_lossy()).unwrap();
+        let w = wdb.keep("work body one", "w gist", None).unwrap().uuid;
+        let h = hdb.keep("home body two", "h gist", None).unwrap().uuid;
+        let wa = format!("{}:{}", work.short_id(), &w[..8]);
+        let ha = format!("{}:{}", home.short_id(), &h[..8]);
+
+        let (out, is_err) = call_tool(&reg, None, "recall", &json!({ "open": [wa, ha] }));
+        assert!(!is_err, "{out}");
+        assert!(out.starts_with("Opened 2 of 2."), "{out}");
+        assert!(out.contains("work body one") && out.contains("home body two"), "{out}");
+        assert!(out.find(&wa).unwrap() < out.find(&ha).unwrap(), "in the order given: {out}");
+
+        // One that can't be read says why in its place; the rest are still read.
+        let missing = format!("{}:00000000", work.short_id());
+        let (out, is_err) = call_tool(&reg, None, "recall", &json!({ "open": [wa, missing, "nonsense", wa] }));
+        assert!(!is_err, "{out}");
+        assert!(out.starts_with("Opened 1 of 3."), "a repeat is read once: {out}");
+        assert!(out.contains("no memory 00000000") && out.contains("nonsense: not an address"), "{out}");
+
+        // A string of addresses works too.
+        let (out, is_err) = call_tool(&reg, None, "recall", &json!({ "open": format!("{}, {}", wa, ha) }));
+        assert!(!is_err && out.starts_with("Opened 2 of 2."), "{out}");
+    }
+
+    #[test]
+    fn a_parameter_a_tool_does_not_take_is_refused_by_name() {
+        let (_tmp, reg, work) = registry_with_work();
+        DatabaseManager::new(&work.db_path.to_string_lossy()).unwrap().keep("body", "g", None).unwrap();
+        let (out, is_err) = call_tool(&reg, None, "recall", &json!({ "query": "body", "folders": "Work" }));
+        assert!(is_err && out.contains("doesn't take a parameter named folders"), "{out}");
+        assert!(out.contains("folder, full, grep"), "names what it takes: {out}");
+        let (out, is_err) = call_tool(&reg, None, "keep", &json!({ "folder": "Work", "content": "c", "gist": "g", "tags": ["x"], "date": "y" }));
+        assert!(is_err && out.contains("parameters named date, tags"), "{out}");
+        assert_eq!(DatabaseManager::new(&work.db_path.to_string_lossy()).unwrap().count().unwrap(), 1, "nothing kept");
+        let (out, is_err) = call_tool(&reg, None, "story", &json!({ "subject": "x" }));
+        assert!(is_err && out.contains("It takes: topic."), "{out}");
+        // Declared parameters, client keys and the older names still pass.
+        let (out, is_err) = call_tool(&reg, None, "recall", &json!({ "query": "body", "folder": "Work", "_meta": {} }));
+        assert!(!is_err && out.contains("g"), "{out}");
+        let (_, is_err) = call_tool(&reg, None, "recall_recent", &json!({ "folder": "Work", "anything": 1 }));
+        assert!(!is_err);
+    }
+
+    /// What the outside read found untested: absent-ish values, separators, case,
+    /// the cap after repeats, and open winning over the other ways to read.
+    #[test]
+    fn open_reads_as_absent_when_blank_and_wins_when_given() {
+        let (_tmp, reg, work) = registry_with_work();
+        let db = DatabaseManager::new(&work.db_path.to_string_lossy()).unwrap();
+        let id = db.keep("the searched body", "searched", None).unwrap().uuid;
+        let other = db.keep("the opened body", "opened", None).unwrap().uuid;
+        let a = format!("{}:{}", work.short_id(), &id[..8]);
+        let b = format!("{}:{}", work.short_id(), &other[..8]);
+        for blank in [json!(null), json!(""), json!("  "), json!([]), json!(["", " "])] {
+            let (out, is_err) = call_tool(&reg, None, "recall", &json!({ "folder": "Work", "query": "searched", "open": blank }));
+            assert!(!is_err && !out.starts_with("Opened") && out.contains("searched"), "{blank}: {out}");
+        }
+        for sep in ["\t", ";", "\r\n", ", ", "  "] {
+            let (out, is_err) = call_tool(&reg, None, "recall", &json!({ "open": format!("{a}{sep}{b}") }));
+            assert!(!is_err && out.starts_with("Opened 2 of 2."), "{sep:?}: {out}");
+        }
+        let (out, _) = call_tool(&reg, None, "recall", &json!({ "open": [a.to_lowercase(), a.clone()] }));
+        assert!(out.starts_with("Opened 1 of 1."), "case-blind repeats: {out}");
+        let many: Vec<String> = std::iter::repeat_n(a.clone(), 60).collect();
+        let (out, is_err) = call_tool(&reg, None, "recall", &json!({ "open": many }));
+        assert!(!is_err && out.starts_with("Opened 1 of 1."), "the cap counts after repeats: {out}");
+        for with in [json!({ "query": "searched" }), json!({ "thread": a.clone() }), json!({ "all": true }), json!({ "folder": "Work" })] {
+            let mut args = with.clone();
+            args["open"] = json!([b.clone()]);
+            let (out, _) = call_tool(&reg, None, "recall", &args);
+            assert!(out.starts_with("Opened 1 of 1.") && out.contains("the opened body"), "{with}: {out}");
+        }
+    }
+
+    #[test]
+    fn open_of_separators_only_is_nothing_and_of_numbers_is_refused() {
+        let (_tmp, reg, work) = registry_with_work();
+        DatabaseManager::new(&work.db_path.to_string_lossy()).unwrap().keep("searched body", "searched", None).unwrap();
+        for blank in [json!(","), json!(";"), json!([" , "])] {
+            let (out, is_err) = call_tool(&reg, None, "recall", &json!({ "folder": "Work", "query": "searched", "open": blank }));
+            assert!(!is_err && out.contains("searched") && !out.starts_with("Opened"), "{blank}: {out}");
+        }
+        let (out, is_err) = call_tool(&reg, None, "recall", &json!({ "open": [123] }));
+        assert!(is_err && out.contains("open takes a list"), "{out}");
+        let req = |args: Value| JsonRpcRequest { jsonrpc: "2.0".into(), id: None, method: "tools/call".into(), params: json!({ "name": "recall", "arguments": args }) };
+        assert!(needs_the_model(&req(json!({ "query": "x", "open": "," }))), "separators only: the search runs, with its model");
+    }
+
+    /// The welcome tool explains the same visit and carries the same page, every slot named.
+    #[test]
+    fn the_welcome_tool_carries_the_steps_and_the_page() {
+        let (_tmp, reg, _work) = registry_with_work();
+        let (out, is_err) = call_tool(&reg, None, "welcome", &json!({}));
+        assert!(!is_err);
+        assert!(out.starts_with("# A first visit to Geniuz") && out.trim_end().ends_with("</html>"), "{}", &out[..80]);
+        for slot in ["{{DATE}}", "{{FOLDERS}}", "{{FIRST_GIST}}", "{{FIRST_TEXT}}", "{{FIRST_ADDRESS}}", "{{FOUND_WITH}}"] {
+            assert_eq!(out.matches(slot).count(), 2, "{slot}");
+        }
+        assert!(out.contains("can't be changed or removed"), "the warning before the keep");
+        let (out, is_err) = call_tool(&reg, None, "welcome", &json!({ "folder": "Work" }));
+        assert!(is_err && out.contains("doesn't take a parameter named folder") && out.ends_with("It takes no parameters."), "{out}");
+    }
+
+    /// The prompt and the tool tell the same visit: the parts to fill in are word for
+    /// word the same (the person's own voice differs only in "I"/"they" and "we"/"was"),
+    /// and both say the warning, the escaping and that nothing is added.
+    #[test]
+    fn the_welcome_prompt_and_tool_agree() {
+        let slots = |t: &str| -> Vec<String> {
+            t.lines().filter(|l| l.starts_with("- {{")).map(|l| l
+                .replace("the note we kept", "the note that was kept").replace("I said", "they said")
+                .replace("we kept", "was kept").replace("you searched", "searched")).collect()
+        };
+        assert_eq!(slots(WELCOME_ASK), slots(WELCOME_STEPS));
+        assert_eq!(slots(WELCOME_ASK).len(), 6);
+        for t in [WELCOME_ASK, WELCOME_STEPS] {
+            assert!(t.contains("can't be changed or removed"), "the warning");
+            assert!(t.contains("&lt; &gt; &amp;"), "the escaping");
+            assert!(t.contains("At most five"), "the cap");
+        }
+        assert!(WELCOME_ASK.contains("don't add anything to it") && WELCOME_STEPS.contains("nothing added"));
+    }
+
+    /// The welcome prompt is listed, and getting it gives one message, the person's own,
+    /// holding the steps and the whole page with every slot the steps name.
+    #[test]
+    fn the_welcome_prompt_is_listed_and_carries_its_page() {
+        let (_tmp, reg, _work) = registry_with_work();
+        let call = |method: &str, params: Value| {
+            let req = JsonRpcRequest { jsonrpc: "2.0".into(), id: Some(json!(1)), method: method.into(), params };
+            serde_json::to_value(respond(&reg, None, &req).unwrap()).unwrap()
+        };
+        let init = call("initialize", json!({}));
+        assert!(init["result"]["capabilities"]["prompts"].is_object(), "{init}");
+        let list = call("prompts/list", json!({}));
+        assert_eq!(list["result"]["prompts"][0]["name"], "welcome", "{list}");
+        let got = call("prompts/get", json!({ "name": "welcome" }));
+        let msg = &got["result"]["messages"][0];
+        assert_eq!(msg["role"], "user");
+        let text = msg["content"]["text"].as_str().unwrap();
+        assert!(text.contains("<!DOCTYPE html>") && text.trim_end().ends_with("</html>"), "the whole page");
+        for slot in ["{{DATE}}", "{{FOLDERS}}", "{{FIRST_GIST}}", "{{FIRST_TEXT}}", "{{FIRST_ADDRESS}}", "{{FOUND_WITH}}"] {
+            assert_eq!(text.matches(slot).count(), 2, "{slot}: named in the steps and used once in the page");
+        }
+        let missing = call("prompts/get", json!({ "name": "nope" }));
+        assert_eq!(missing["error"]["code"], -32602, "{missing}");
+    }
+
+    /// The unknown-parameter check runs before the image path, which answers without
+    /// call_tool.
+    #[test]
+    fn an_unknown_parameter_is_refused_on_the_image_path_too() {
+        let (_tmp, reg, _work) = registry_with_work();
+        let req = JsonRpcRequest { jsonrpc: "2.0".into(), id: Some(json!(1)), method: "tools/call".into(),
+            params: json!({ "name": "recall", "arguments": { "image": "1B2C3D4E", "folders": "Work" } }) };
+        let out = serde_json::to_value(respond(&reg, None, &req).unwrap()).unwrap();
+        assert_eq!(out["result"]["isError"], true, "{out}");
+        assert!(out["result"]["content"][0]["text"].as_str().unwrap().contains("doesn't take a parameter named folders"), "{out}");
+    }
+
+    #[test]
+    fn open_does_not_wake_the_search_model() {
+        let req = |args: Value| JsonRpcRequest { jsonrpc: "2.0".into(), id: None, method: "tools/call".into(), params: json!({ "name": "recall", "arguments": args }) };
+        assert!(needs_the_model(&req(json!({ "query": "x" }))));
+        assert!(!needs_the_model(&req(json!({ "query": "x", "open": ["13625F6B:3487B9B0"] }))));
+        assert!(needs_the_model(&req(json!({ "query": "x", "open": null }))));
+    }
+
+    #[test]
+    fn open_with_nothing_readable_or_too_many_is_an_error() {
+        let (_tmp, reg, _work) = registry_with_work();
+        let (out, is_err) = call_tool(&reg, None, "recall", &json!({ "open": ["0BADF00D:ABCDEF12"] }));
+        assert!(is_err && out.contains("No folder with the ID 0BADF00D"), "{out}");
+        let many: Vec<String> = (0..51).map(|i| format!("0BADF00D:{:08X}", i)).collect();
+        let (out, is_err) = call_tool(&reg, None, "recall", &json!({ "open": many }));
+        assert!(is_err && out.contains("at most 50"), "{out}");
+    }
+
+    #[test]
     fn an_address_opens_even_when_all_is_set() {
         let (_tmp, reg, work) = registry_with_work();
         let db = DatabaseManager::new(&work.db_path.to_string_lossy()).unwrap();
@@ -2011,6 +2360,29 @@ mod tests {
         assert!(!needs_the_model(&request(json!({ "folder": "Work" }))));
     }
 
+    /// The story tool hands over the method written into Geniuz, for the topic given:
+    /// listed beside the others, with no folder to name, reading and keeping nothing.
+    #[test]
+    fn story_returns_the_method_for_the_topic() {
+        let tools = tool_definitions();
+        let story = tools["tools"].as_array().unwrap().iter().find(|t| t["name"] == "story").expect("listed");
+        assert!(story["inputSchema"]["properties"].get("folder").is_none(), "it reads no folder");
+        let (_tmp, reg, _work) = registry_with_work();
+        let (text, is_error) = call_tool(&reg, None, "story", &json!({ "topic": "the spring launch" }));
+        assert!(!is_error);
+        assert!(text.starts_with("The topic: the spring launch\n\n# The story of a topic"), "{text}");
+        assert!(text.contains("FOLDER:MEMORY") && text.contains("recall"), "{text}");
+        let (plain, _) = call_tool(&reg, None, "story", &json!({}));
+        assert!(plain.starts_with("# The story of a topic"), "{plain}");
+        // Explanation, not orders: no line of it tells the reader what to do.
+        for line in STORY.lines() {
+            let l = line.trim_start_matches(['-', ' ', '*']).to_lowercase();
+            for order in ["use ", "call ", "do ", "always ", "never ", "you must", "make sure"] {
+                assert!(!l.starts_with(order), "reads as an order: {line}");
+            }
+        }
+    }
+
     #[test]
     fn root_line_has_no_arrow() {
         let line = entry_line(&entry(None, None));
@@ -2127,7 +2499,10 @@ fn needs_the_model(request: &JsonRpcRequest) -> bool {
     }
     let tool_name = request.params.get("name").and_then(|n| n.as_str()).unwrap_or("");
     let arguments = request.params.get("arguments");
+    // open is read before query, so a call with both never searches.
+    let opens = arguments.is_some_and(|a| !matches!(open_given(a), OpenGiven::Nothing));
     let searches = tool_name == "recall"
+        && !opens
         && arguments.and_then(|a| a.get("query")).and_then(|q| q.as_str()).is_some_and(|q| !q.trim().is_empty());
     matches!(tool_name, "keep" | "remember") || searches
 }
@@ -2142,7 +2517,7 @@ fn respond(reg: &Registry, backend: Option<&dyn EmbeddingBackend>, request: &Jso
         "initialize" => {
             success(id, json!({
                 "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": {} },
+                "capabilities": { "tools": {}, "prompts": {} },
                 "serverInfo": {
                     "name": "Geniuz",
                     "version": env!("CARGO_PKG_VERSION")
@@ -2156,12 +2531,24 @@ fn respond(reg: &Registry, backend: Option<&dyn EmbeddingBackend>, request: &Jso
 
         "tools/list" => success(id, tool_definitions()),
 
+        // Prompts are chosen by the person (in Claude Desktop, from the + menu), and
+        // their text arrives as the person's own message.
+        "prompts/list" => success(id, prompt_definitions()),
+        "prompts/get" => match request.params.get("name").and_then(|n| n.as_str()) {
+            Some(WELCOME) => success(id, welcome_prompt()),
+            other => error_response(id, -32602, &format!("No prompt named {}. prompts/list lists them.", other.unwrap_or("(none)"))),
+        },
+
         "tools/call" => {
             let tool_name = request.params.get("name")
                 .and_then(|n| n.as_str()).unwrap_or("");
             let arguments = request.params.get("arguments")
                 .cloned().unwrap_or(json!({}));
 
+            // Checked before the image path too, which answers without call_tool.
+            if let Some(refused) = unknown_parameters(tool_name, &arguments) {
+                return Some(tool_result(id, &refused, true));
+            }
             // An image comes back as an image, which the text-only path can't carry.
             match (tool_name == "recall").then(|| recall_image(reg, &arguments)).flatten() {
                 Some(result) => success(id, result),
@@ -2359,7 +2746,7 @@ Drag Geniuz to Applications, open it from there, and run this again.".to_string(
     lines.push(format!("  Binary: {}", binary));
     lines.push(String::new());
     lines.push("  Restart Claude Desktop to activate.".to_string());
-    lines.push("  Your Claude will have: keep, recall, folders".to_string());
+    lines.push("  Your Claude will have: keep, recall, folders, story, welcome".to_string());
 
     if !errors.is_empty() {
         lines.push(String::new());

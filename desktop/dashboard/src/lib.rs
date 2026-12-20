@@ -441,7 +441,12 @@ fn keyword_search(query: String, limit: Option<u32>) -> Result<Vec<RecentMemory>
 
 /// Find, the dashboard's door to search: `mode` is "meaning" or "exact";
 /// `since` is any window the CLI takes (24h, 7d, a date), or none.
-#[tauri::command]
+///
+/// Off the main thread (`async`): a search across many folders, and its closing
+/// pointers looked for in every other folder, take long enough to freeze the window,
+/// and the Remember page asks as you type. Both callers drop an answer that arrives
+/// after a newer question.
+#[tauri::command(async)]
 fn find(
     query: String,
     mode: String,

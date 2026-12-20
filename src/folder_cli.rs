@@ -98,7 +98,8 @@ pub fn run(cmd: FolderCommand) -> Result<String, String> {
             let f = reg.set_pinned(&name, false)?;
             Ok(format!("Unpinned {}.", f.name))
         }
-        FolderCommand::MoveFirst { json } => move_first(&reg, json),
+        FolderCommand::MoveFirst { json, check: true } => Ok(first_move_check(&reg.first_move_check(geniuz::folders::SERVER_MOVES_UP_TO), json)),
+        FolderCommand::MoveFirst { json, check: false } => move_first(&reg, json),
         FolderCommand::Restore { name } => {
             let f = reg.restore(&name)?;
             Ok(format!("Restored {}.", f.name))
@@ -558,6 +559,28 @@ fn export_all(reg: &Registry, dir: &std::path::Path) -> Result<String, String> {
         }
     }
     let mut out = format!("Exported {} of {} to {} ({}).", done, plural(folders.len()), dir.display(), size(total));
+    // An archived folder still holds its memories ("Nothing was deleted"), so a backup
+    // of everything takes it too, apart in archived/, where it can't be taken for a
+    // folder in use.
+    let archived = reg.archived();
+    for (path, why) in reg.archived_unreadable() {
+        lines.push(format!("  {}: {}", path.display(), why));
+    }
+    if !archived.is_empty() {
+        let shelf = dir.join("archived");
+        let (mut kept, mut bytes) = (0, 0u64);
+        match std::fs::create_dir_all(&shelf) {
+            Err(e) => lines.push(format!("  {}: {}", shelf.display(), e)),
+            Ok(()) => for f in &archived {
+                match export_one(f, &shelf.join(export_name(f))) {
+                    Ok(b) => { kept += 1; bytes += b; }
+                    Err(e) => lines.push(format!("  {} ({}, archived): {}", f.name, f.short_id(), e)),
+                }
+            },
+        }
+        let noun = if archived.len() == 1 { "archived folder" } else { "archived folders" };
+        out.push_str(&format!("\nAnd {} of {} {} to {} ({}).", kept, archived.len(), noun, shelf.display(), size(bytes)));
+    }
     if lines.is_empty() {
         Ok(out)
     } else {
@@ -571,6 +594,18 @@ fn export_all(reg: &Registry, dir: &std::path::Path) -> Result<String, String> {
 #[cfg(test)]
 mod export_tests {
     use super::*;
+
+    /// The keys the Mac menu reads from `move-first --check --json`.
+    #[test]
+    fn the_checks_json_has_the_keys_the_menu_reads() {
+        use geniuz::folders::{FirstWait, InTheWay};
+        let v: serde_json::Value = serde_json::from_str(&first_move_check(&FirstWait::Programs(vec![InTheWay { pid: 42766, program: "geniuz mcp serve".into(), why: "older" }]), true)).unwrap();
+        assert_eq!(v, serde_json::json!({ "state": "waits_for_programs", "programs": [{ "pid": 42766, "program": "geniuz mcp serve", "why": "older" }] }));
+        let v: serde_json::Value = serde_json::from_str(&first_move_check(&FirstWait::Stays("full".into()), true)).unwrap();
+        assert_eq!(v, serde_json::json!({ "state": "stays", "why": "full" }));
+        assert_eq!(first_move_check(&FirstWait::Ready, true), r#"{"state":"ready"}"#);
+        assert_eq!(first_move_check(&FirstWait::Nothing, true), r#"{"state":"nothing"}"#);
+    }
 
     fn folder(name: &str, db: &std::path::Path) -> Folder {
         Folder {
@@ -668,6 +703,38 @@ mod export_tests {
 
     // What folder list names with a "?" and export can't write is said too, and fails
     // the export: a folder from before 4.0, and a move that can't be settled yet.
+    /// An archived folder is in the backup too, apart from the folders in use.
+    #[test]
+    fn export_all_takes_archived_folders_apart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = Registry::new(tmp.path().join("home"));
+        let work = reg.create("Work", "", None).unwrap();
+        let old = reg.create("Old", "", None).unwrap();
+        geniuz::db::DatabaseManager::open_existing(&old.db_path.to_string_lossy()).unwrap().keep("kept before archiving", "g", None).unwrap();
+        reg.archive("Old").unwrap();
+        let out = tmp.path().join("backup");
+        let said = export_all(&reg, &out).unwrap();
+        assert!(said.starts_with("Exported 1 of 1 folder"), "{said}");
+        assert!(said.contains("And 1 of 1 archived folder to"), "{said}");
+        assert!(out.join(export_name(&work)).exists());
+        let shelved = out.join("archived").join(format!("Old-{}.db", old.short_id()));
+        assert!(shelved.exists(), "{said}");
+        let copy = geniuz::db::DatabaseManager::open_existing(&shelved.to_string_lossy()).unwrap();
+        assert_eq!(copy.count().unwrap(), 1, "the archived folder's memories are in the copy");
+        // An archived folder that can't be read is named, and the run fails.
+        let broken = reg.create("Broken", "", None).unwrap();
+        let shelf = reg.archive("Broken").unwrap();
+        std::fs::write(shelf.join("memory.db"), b"not a database").unwrap();
+        let fresh = tmp.path().join("backup2");
+        let err = export_all(&reg, &fresh).unwrap_err();
+        assert!(err.contains("an archived folder whose file can't be read"), "{err}");
+        let _ = broken;
+        // Run again: the archived copy is there already, so it is named and the run fails.
+        std::fs::remove_file(out.join(export_name(&work))).unwrap();
+        let again = export_all(&reg, &out).unwrap_err();
+        assert!(again.contains("Old (") && again.contains("archived):"), "{again}");
+    }
+
     #[test]
     fn export_all_names_an_old_folder_and_an_unfinished_move_and_fails() {
         let tmp = tempfile::tempdir().unwrap();
@@ -983,6 +1050,39 @@ fn at_root_line(reg: &Registry, scan: &Scan) -> Option<String> {
 }
 
 /// `folder move-first`: what was done, in words or as data. Refused, it exits 1.
+/// `folder move-first --check`: what a move Claude's Geniuz makes by itself (up to
+/// its size) would do now. Read only. The menu reads the JSON before it offers to
+/// restart Claude; `state` is nothing, ready, waits_for_programs or stays.
+fn first_move_check(wait: &geniuz::folders::FirstWait, json: bool) -> String {
+    use geniuz::folders::FirstWait;
+    if json {
+        let v = match wait {
+            FirstWait::Nothing => serde_json::json!({ "state": "nothing" }),
+            FirstWait::Ready => serde_json::json!({ "state": "ready" }),
+            FirstWait::Programs(p) => serde_json::json!({
+                "state": "waits_for_programs",
+                "programs": p.iter().map(|r| serde_json::json!({ "pid": r.pid, "program": r.program, "why": r.why })).collect::<Vec<_>>(),
+            }),
+            FirstWait::Stays(why) => serde_json::json!({ "state": "stays", "why": why }),
+        };
+        return v.to_string();
+    }
+    match wait {
+        FirstWait::Nothing => "There is no first folder at the root to move.".to_string(),
+        FirstWait::Ready => "The first folder moves the next time a Geniuz starts.".to_string(),
+        FirstWait::Programs(p) => {
+            let mut lines = vec!["The first folder moves once these Geniuz programs have stopped or started again:".to_string()];
+            lines.extend(p.iter().map(|r| format!("  {} (process {}, {})", r.program, r.pid, match r.why {
+                "older" => "started before this Geniuz was updated",
+                "elsewhere" => "another installation of Geniuz",
+                _ => "not known to be current",
+            })));
+            lines.join("\n")
+        }
+        FirstWait::Stays(why) => format!("The first folder stays where it is for now: {}", why),
+    }
+}
+
 fn move_first(reg: &Registry, json: bool) -> Result<String, String> {
     let report = reg.move_first();
     let refused = matches!(report.outcome, FirstMove::Refused { .. });
