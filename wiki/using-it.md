@@ -33,10 +33,24 @@ On a Mac, the menubar tells you when a newer Geniuz is out, and **Download** ope
 | You use | Next step |
 |---|---|
 | Claude Code, Cursor, Windsurf | `geniuz skill` prints instructions to give your agent |
-| Claude Desktop | Connects by itself when Geniuz opens. Restart Claude Desktop once. To connect by hand: `geniuz mcp install`. It writes Geniuz's entry afresh, so if your notes are somewhere other than `~/.geniuz`, add `--env GENIUZ_HOME=<that folder, as a full path>` |
+| Claude Desktop | Connects by itself when Geniuz opens. Restart Claude Desktop once. To connect by hand: `geniuz mcp install`. It keeps a data folder the entry already names (before 5.3.5 it dropped it); `--env GENIUZ_HOME=<that folder, as a full path>` sets or changes it, `--env GENIUZ_HOME=` with nothing after it goes back to the default, and `geniuz mcp status` shows the folder Claude is given |
 | Your own agents | Call `geniuz keep` and `geniuz recall` from a shell, or run `geniuz mcp serve` |
 
 Then keep talking. Your AI saves what matters as you go. Tomorrow, in a new chat, ask it what you told it today.
+
+### The tools your AI gets
+
+Over MCP there are five tools. The server also explains to a connecting AI when each is useful.
+
+| Tool | What it does |
+|---|---|
+| `recall` | Finds memories by meaning and by their words. With no query it shows the newest. An address in the query opens that memory, and `open` takes up to 50 addresses and returns each memory in full, whichever folders they are in, in one call |
+| `keep` | Saves a memory. It names its folder, its gist and its content every time, and can name a thread and up to five images |
+| `folders` | Lists the folders with their descriptions. `name` reads one in full, and `create` makes a new one |
+| `story` | Returns the method for telling the story of a topic from the memories: what happened, in order, what was decided and why, what changed along the way, and what is still open, each fact traced to its memory. The AI then does the reading |
+| `welcome` | A short first visit, for a person who asks to be shown Geniuz: a few steps that keep one note of theirs and find it again, and a ready-made page. The same welcome is an MCP prompt, in apps that list prompts |
+
+A parameter a tool doesn't take is refused by name, and nothing is done. Before 5.3.3 it was ignored, so a misspelled `folder` could read the wrong place without a word.
 
 ## Commands
 
@@ -127,7 +141,7 @@ Reading is more forgiving. `recall` with no folder reads the database `GENIUZ_DB
 
 The memories view loads 100 at a time, newest or oldest first, and loads more as you scroll. Memories are numbered by age, so #1 is always the oldest, whichever way you sort.
 
-Editing a description keeps the old wording. Your first folder, "My memory", if you have one from before 5.3.1, starts out at the root of the data directory. Geniuz 5.3.2 or later gives it a directory of its own by itself, as it starts (on Windows the installer does, unless you clear its box), and `geniuz folder move-first` does it at once. There it can be renamed, but it can't be moved or archived, because other files live beside it. The command backs it up into `backups/` first, checks the backup, then gives it a directory of its own, like every other folder; after that it can be moved and archived like any folder, and it is still the one read when none is named. Run it when nothing else is using Geniuz if you can: it refuses while another program has the file open, and says which other Geniuz programs it found running. It is safe to run again.
+Editing a description keeps the old wording. Your first folder, "My memory", if you have one from before 5.3.1, starts out at the root of the data directory. Geniuz 5.3.2 or later gives it a directory of its own by itself, as it starts (on Windows the installer does, unless you clear its box), and `geniuz folder move-first` does it at once. `geniuz folder move-first --check` says whether the move Geniuz makes by itself as it starts would happen now, on a Mac or Linux, and what holds it back; it changes nothing. There it can be renamed, but it can't be moved or archived, because other files live beside it. The command backs it up into `backups/` first, checks the backup, then gives it a directory of its own, like every other folder; after that it can be moved and archived like any folder, and it is still the one read when none is named. Run it when nothing else is using Geniuz if you can: it refuses while another program has the file open, and says which other Geniuz programs it found running. It is safe to run again.
 
 ## Images
 

@@ -595,7 +595,7 @@ pub enum McpCommand {
 
     /// Install Geniuz into Claude Desktop config
     #[command(
-        after_help = "Adds Geniuz as an MCP server in Claude Desktop's config file.\nAfter running this, restart Claude Desktop to activate.\n\nYour Claude will have five new tools: keep, recall, folders, story, welcome.\n\nUse --env KEY=VALUE to embed environment variables in the MCP entry:\nthe Windows installer uses this to pass GENIUZ_HOME so the sandboxed\nClaude knows where the user's data directory lives."
+        after_help = "Adds Geniuz as an MCP server in Claude Desktop's config file.\nAfter running this, restart Claude Desktop to activate.\n\nYour Claude will have five new tools: keep, recall, folders, story, welcome.\n\nUse --env KEY=VALUE to embed environment variables in the MCP entry:\nthe Windows installer uses this to pass GENIUZ_HOME so the sandboxed\nClaude knows where the user's data directory lives.\n\nAn entry that is already there keeps what it hands Geniuz, so its data folder\nstays. A name given with --env replaces the one kept, and --env GENIUZ_HOME=\ngoes back to the default folder."
     )]
     Install {
         /// Embed an environment variable in the MCP server entry. Repeatable.

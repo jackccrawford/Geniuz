@@ -26,6 +26,8 @@
 | Recall | Searching your memories, by meaning and by their words together. With nothing to search for, it shows the newest. |
 | Short ID | The first 8 characters of a UUID. A folder's short ID works anywhere its name does. |
 | Station | The older name for a folder, from before Geniuz 4.0. |
+| Story | An MCP tool that returns the method for telling a topic's story from the memories, each fact traced to its memory. |
 | Thread | Memories linked by parent, such as a problem and its solution. |
 | Unavailable | What a memory says of an image that is no longer kept, usually because its owner withdrew it. The memory's words remain. |
+| Welcome | An MCP tool, and a prompt, for a person's first visit to Geniuz. |
 | Withdraw | Erasing an image from a folder at its owner's word. The one removal Geniuz allows. |
