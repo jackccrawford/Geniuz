@@ -22,6 +22,9 @@ enum MenuRecent {
     /// (`modified`, a look at a file's date and nothing more): a memory kept since the
     /// list was read is in one of them. A file can change with no memory kept, which
     /// is why this half only adds to the first and never stands in for it.
+    ///
+    /// Folders written in the same second as the last one taken are taken too: any of
+    /// them can hold a memory that belongs on the list.
     static func candidates(_ folders: [FolderOption], keep: Int, modified: (FolderOption) -> Date?) -> [FolderOption] {
         let k = max(keep, 1)
         let written = folders
@@ -30,14 +33,14 @@ enum MenuRecent {
                 let (x, y) = (a.lastWritten ?? "", b.lastWritten ?? "")
                 return x != y ? x > y : a.uuid < b.uuid
             }
-            .prefix(k)
+        let last = written.prefix(k).last?.lastWritten ?? ""
         let changed = folders
             .compactMap { f in modified(f).map { (folder: f, at: $0) } }
             .sorted { a, b in a.at != b.at ? a.at > b.at : a.folder.uuid < b.folder.uuid }
             .prefix(k)
             .map { $0.folder }
         var seen = Set<String>()
-        return (Array(written) + changed).filter { seen.insert($0.uuid).inserted }
+        return (written.prefix { ($0.lastWritten ?? "") >= last } + changed).filter { seen.insert($0.uuid).inserted }
     }
 
     /// One list from several folders' lists, newest first, the first `keep` of it.

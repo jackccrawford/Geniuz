@@ -675,7 +675,7 @@ button.find-next__chip { cursor: pointer; }
 button.find-next__chip:hover { border-color: var(--focus); }
 .find-next__chip--mono { font-family: var(--font-mono); font-size: var(--fs-micro); }
 .find-next__chip--elsewhere { color: var(--ink-3); border-style: dashed; }
-.find-scope {
+.find-scope:not(.find-folders) {
   margin-top: var(--s-3);
   font-family: var(--font-mono);
   font-size: var(--fs-micro);
@@ -1954,7 +1954,7 @@ button:active:not(:disabled),
 /* The folder a matching line came from is as wide as its name, no wider. */
 .find-row-folder { align-self: flex-start; }
 
-/* Lately's mosaic of days: the folder mosaic, writ large. The ground is dark in light and
+/* The mosaic of days, on Lately and on a folder's page: the folder mosaic, writ large. The ground is dark in light and
    in dark, as a face's is, so the light tiles can be seen. */
 .days {
   display: flex; align-items: center; gap: 26px; box-sizing: border-box; margin: 10px 0 6px; padding: 16px 20px;
@@ -1972,11 +1972,16 @@ button.days__tile { cursor: pointer; }
 .days__tile.is-2 { background: #3FA9BC; }
 .days__tile.is-3 { background: #F2EADA; }
 .days__tile.is-4 { background: #E0A43B; }
+/* In a folder's own colour. */
+.days.has-tint { background: radial-gradient(120% 160% at 20% 0%, color-mix(in srgb, var(--day-ground) 78%, var(--day-b)) 0%, var(--day-ground) 62%); }
+.days.has-tint .days__tile.is-1 { background: var(--day-b); }
+.days.has-tint .days__tile.is-2 { background: var(--day-a); }
+.days.has-tint .days__tile.is-4 { background: var(--day-most); }
 button.days__tile:hover { outline: 1.5px solid rgba(242, 234, 218, 0.75); outline-offset: 1px; }
 /* The busiest day is amber, unless it is today. */
-.days__tile.is-today { background: var(--s-today); }
+.days .days__tile.is-today { background: var(--s-today); }
 /* Nothing kept today yet: a ring, since what is filled holds something. */
-.days__tile.is-today.is-0 { background: transparent; box-shadow: inset 0 0 0 1.5px var(--s-today); }
+.days .days__tile.is-today.is-0 { background: transparent; box-shadow: inset 0 0 0 1.5px var(--s-today); }
 button.days__tile:focus-visible, .days__tile.is-chosen { outline: 2px solid #FFF8EC; outline-offset: 1px; }
 .days__tiles.is-lighting button.days__tile { animation: day-lit 420ms ease-out backwards; }
 @keyframes day-lit { from { opacity: 0; transform: scale(0.4); } }
@@ -1986,10 +1991,10 @@ button.days__tile:focus-visible, .days__tile.is-chosen { outline: 2px solid #FFF
 .days__small { font-size: 13px; line-height: 1.4; color: rgba(242, 234, 218, 0.78); max-width: 30ch; min-height: 2.8em; text-wrap: pretty; }
 @media (max-width: 820px) { .days { flex-direction: column; align-items: flex-start; gap: 12px; } .days__small { max-width: none; min-height: 1.4em; } }
 .lately-back { display: flex; align-items: baseline; gap: 12px; }
-.lately-page .main-header__sub[hidden] { display: none; }
+.main-header__sub[hidden] { display: none; }
 .lately-back__btn { font: inherit; line-height: inherit; font-weight: 600; padding: 0; border: 0; background: none; color: var(--s-deep); cursor: pointer; }
 .lately-back__btn:hover { text-decoration: underline; text-underline-offset: 3px; }
-.lately-page .is-leaving { opacity: 0.45; transition: opacity 160ms ease 120ms; }
+.is-leaving { opacity: 0.45; transition: opacity 160ms ease 120ms; }
 
 /* The first start, before there are any folders. */
 .welcome { max-width: 760px; margin: 0 auto; padding: 7vh 0 40px; }

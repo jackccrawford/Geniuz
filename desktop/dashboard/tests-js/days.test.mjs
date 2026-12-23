@@ -1,7 +1,7 @@
 // Run from the repository root:  node --test desktop/dashboard/tests-js/*.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mosaicOfDays, levels, endOfDay, nextKept, dayName, dayOf, weeksToShow, spanWords, monthsUnder } from '../frontend/src/days.js';
+import { mosaicOfDays, levels, beforeDay, endOfDay, nextKept, dayName, dayOf, weeksToShow, spanWords, monthsUnder } from '../frontend/src/days.js';
 
 const monday = new Date(2026, 11, 21, 17, 0); // a Monday
 
@@ -37,6 +37,12 @@ test('the end of a day is its last second here, in the time memories are stored 
   assert.equal(dayName(end), '2026-12-20');
   assert.equal(dayName(new Date(end.getTime() + 1000)), '2026-12-21');
   assert.equal(dayName(dayOf('2026-03-08')), '2026-03-08');
+  for (const day of ['2026-12-20', '2026-03-09', '2026-11-02']) {
+    const eve = new Date(beforeDay(day).replace(' ', 'T') + 'Z');
+    assert.equal(dayName(new Date(eve.getTime() + 1000)), day);
+    assert.notEqual(dayName(eve), day);
+  }
+  assert.equal(beforeDay('2026-12-21'), endOfDay('2026-12-20'));
 });
 
 test('the arrows go from one day that holds something to the next', () => {
@@ -77,4 +83,15 @@ test('the busiest day is singled out only among enough days to mean something', 
   const of = (n) => mosaicOfDays(Array.from({ length: n }, (_, i) => ({ date: `2026-12-${String(22 - i).padStart(2, '0')}`, count: i + 1 })), today).busiest;
   assert.deepEqual([0, 1, 2, 6].map(of), [null, null, null, null]);
   assert.deepEqual(of(7), { day: '2026-12-16', count: 7 });
+});
+
+test('the busiest day is one day, or none is singled out', () => {
+  const week = (counts) => new Map(counts.map((n, i) => [`2026-12-0${i + 1}`, n]));
+  const two = levels(week([1, 1, 2, 2, 3, 9, 9]));
+  assert.equal(two.get('2026-12-06'), two.get('2026-12-07'), 'as many, so as bright');
+  assert.ok(![...two.values()].includes(4));
+  assert.equal(levels(week([1, 1, 2, 2, 3, 8, 9])).get('2026-12-07'), 4);
+  assert.deepEqual([...new Set(levels(week([1, 1, 1, 1, 1, 1, 1])).values())], [1]);
+  const m = mosaicOfDays([...week([1, 1, 2, 2, 3, 9, 9])].map(([date, count]) => ({ date, count })), monday, 26);
+  assert.equal(m.busiest, null);
 });

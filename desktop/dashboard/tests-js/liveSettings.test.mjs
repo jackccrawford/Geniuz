@@ -104,3 +104,20 @@ test('the page is told while a save is still under way, and again when it is don
   await settle();
   assert.deepEqual(seen, [true, true, true, false], 'and told again once nothing is on its way');
 });
+
+test('the answer to a change made during a save comes when that change is stored', async () => {
+  const s = store(), p = page();
+  const live = liveSettings(START, s.save, p.onChange);
+  live.change({ launch_at_login: true });
+  let done = false;
+  live.change({ autocorrect: true }).then(() => { done = true; });
+  await settle();
+  assert.equal(done, false);
+  s.asked[0].done(s.asked[0].next);
+  await settle();
+  assert.equal(done, false, 'the first is stored, this one is not');
+  s.asked[1].done(s.asked[1].next);
+  await settle();
+  assert.equal(done, true);
+  assert.equal(live.stored().autocorrect, true);
+});

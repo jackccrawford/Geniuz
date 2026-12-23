@@ -57,6 +57,22 @@ fn data_dir_from(home: Option<String>) -> PathBuf {
         .unwrap_or_else(default_data_dir)
 }
 
+/// Put the file `from` in the place of `to`. Windows refuses while another program has
+/// `to` open, if only for a moment to look at it (a virus scanner, a reader), or while
+/// another save is taking its place: there it is tried again for up to a second.
+pub fn rename_over(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let began = std::time::Instant::now();
+    loop {
+        match std::fs::rename(from, to) {
+            // 32: in use by another program.
+            Err(e) if cfg!(windows)
+                && (e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32))
+                && began.elapsed() < std::time::Duration::from_secs(1) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            done => return done,
+        }
+    }
+}
+
 /// The data directory when GENIUZ_HOME isn't set: `~/.geniuz`.
 pub fn default_data_dir() -> PathBuf {
     home_dir().join(".geniuz")
@@ -84,17 +100,22 @@ pub fn data_dir_refused() -> Option<String> {
 /// configuration. The dashboard's Status surface reads this file to verify
 /// whether Geniuz is wired into Claude Desktop as an MCP server.
 ///
-/// Returns None on unsupported platforms (Linux has no Claude Desktop).
+/// The same place `geniuz mcp install` writes to. None where the system names no directory
+/// for settings.
 pub fn claude_desktop_config_path() -> Option<PathBuf> {
     let home = home_dir();
     #[cfg(target_os = "macos")]
     return Some(home.join("Library/Application Support/Claude/claude_desktop_config.json"));
     #[cfg(target_os = "windows")]
-    return Some(home.join("AppData").join("Roaming").join("Claude").join("claude_desktop_config.json"));
+    {
+        // As `geniuz mcp install` has it: the directory can have been moved elsewhere.
+        let config = dirs::config_dir().unwrap_or_else(|| home.join("AppData").join("Roaming"));
+        Some(config.join("Claude").join("claude_desktop_config.json"))
+    }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = home;
-        None
+        dirs::config_dir().map(|config| config.join("Claude").join("claude_desktop_config.json"))
     }
 }
 

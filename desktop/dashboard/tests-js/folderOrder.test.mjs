@@ -29,3 +29,9 @@ test('pressed once an order is taken, pressed again it is turned round', () => {
 test('an order chosen before is kept; nothing chosen, or nonsense, is the newest first', () => {
   assert.deepEqual(['za', null, '', 'constructor', 'size'].map(orderFrom), ['za', 'recent', 'recent', 'recent', 'recent']);
 });
+
+test('names that differ by an accent or a capital turn round with the rest', () => {
+  const names = (order) => ['\u00e9', 'e', 'E', 'd'].map((name) => ({ name, memories: 0 })).sort(ORDERS[order].by).map((f) => f.name);
+  assert.deepEqual(names('za'), names('az').reverse());
+  assert.equal(names('az')[0], 'd');
+});

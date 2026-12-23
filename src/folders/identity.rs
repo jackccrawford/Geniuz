@@ -77,13 +77,26 @@ pub(super) fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<(), 
 /// Change a value and keep the old one beside it, dated, so a description's
 /// history survives every edit.
 pub(super) fn replace_meta(db: &Path, key: &str, value: &str) -> Result<(), String> {
+    replace_all_meta(db, &[(key, value.to_string())])
+}
+
+/// [`replace_meta`] for several at once: all of them, or none.
+pub(super) fn replace_all_meta(db: &Path, changes: &[(&str, String)]) -> Result<(), String> {
+    let Some((first, _)) = changes.first() else { return Ok(()) };
     let mut conn = open_read_write(db)?;
     // Write-locked from the start: SQLite waits for another writer only before a
     // transaction's first statement, never when a read inside one turns into a write.
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| format!("Couldn't save {}: {}", key, e))?;
-    if let Some(old) = get_meta(&tx, key) {
+        .map_err(|e| format!("Couldn't save {}: {}", first, e))?;
+    for (key, value) in changes {
+        replace_one(&tx, key, value)?;
+    }
+    tx.commit().map_err(|e| format!("Couldn't save {}: {}", first, e))
+}
+
+fn replace_one(tx: &Connection, key: &str, value: &str) -> Result<(), String> {
+    if let Some(old) = get_meta(tx, key) {
         // The earlier wording is kept under key@time. Two changes in the same second
         // would share that key, so a later one is numbered (#2, #3) rather than lost.
         let stamp = format!("{}@{}", key, now());
@@ -99,8 +112,7 @@ pub(super) fn replace_meta(db: &Path, key: &str, value: &str) -> Result<(), Stri
             n += 1;
         }
     }
-    set_meta(&tx, key, value)?;
-    tx.commit().map_err(|e| format!("Couldn't save {}: {}", key, e))
+    set_meta(tx, key, value)
 }
 
 /// The folder whose database is at `db`, read without changing anything on disk.

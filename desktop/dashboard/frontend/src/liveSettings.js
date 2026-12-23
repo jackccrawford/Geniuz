@@ -21,11 +21,11 @@ export function liveSettings(loaded, save, onChange) {
   let stored = loaded;
   const waiting = []; // changes not yet stored, oldest first
   let saving = false;
+  let saved = Promise.resolve(); // done once nothing is waiting any more
 
   const shown = () => waiting.reduce((settings, patch) => ({ ...settings, ...patch }), stored);
 
   async function saveWaiting() {
-    if (saving) return;
     saving = true;
     while (waiting.length) {
       let error = null;
@@ -51,11 +51,11 @@ export function liveSettings(loaded, save, onChange) {
     stored: () => stored,
     /** Whether a change is still on its way to the store. */
     saving: () => saving,
-    /** Show a change now and save it. */
+    /** Show a change now and save it. The answer comes when it has been stored, or given up. */
     change(patch) {
       waiting.push(patch);
       // The save is started first, so the page is told of the change with `saving` true.
-      const saved = saveWaiting();
+      if (!saving) saved = saveWaiting();
       onChange(shown(), null);
       return saved;
     },

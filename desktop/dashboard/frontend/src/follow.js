@@ -60,6 +60,18 @@ export function pagesRemain({ got, pageSize, oldestFirst, served, total }) {
 }
 
 /**
+ * Where the next page starts, for a list that starts from a day: after the `skipped` that
+ * stand before its first, and the `held` that it holds. Counted from those and not from
+ * what was asked for: a memory kept meanwhile moves everything along, newest first, and
+ * the page after it brings one the list had. A page that brought nothing but those is
+ * passed by, or it would be asked for again without end. `askedAt` is where the page was
+ * asked for, and `got` how many it brought.
+ */
+export function nextFromDay({ skipped, held, heldBefore, askedAt, got }) {
+  return held > heldBefore || !got ? skipped + held : Math.max(skipped + held, askedAt + got);
+}
+
+/**
  * `loaded` is what the list holds, newest first, an unbroken run from the folder's
  * newest memory as it was when last read. `page` is the folder's newest page as it
  * is now, newest first.

@@ -75,6 +75,10 @@ export async function openMemory(uuid, { onClose, folder = null } = {}) {
         <h2 class="memory-modal__gist">${su.esc(m.gist || '(no gist)')}</h2>
       </div>
     </header>
+    ${m.newest_reply ? `<button type="button" class="memory-modal__answered">
+      <span class="memory-modal__answered-says">${Number(m.replies) > 1 ? `${Number(m.replies)} replies, the newest` : 'A reply'} from ${su.esc(su.timeFull(m.newest_reply.created_at))}</span>
+      <span class="memory-modal__answered-gist">${su.esc(m.newest_reply.gist || '(no gist)')}</span>
+    </button>` : ''}
     <div class="memory-modal__text">${text ? su.renderText(text) : ''}</div>
     ${(m.images || []).length ? `<div class="memory-modal__images">${m.images.map((i) => i.unavailable ? `
       <figure class="memory-modal__image memory-modal__image--withdrawn">
@@ -107,6 +111,8 @@ export async function openMemory(uuid, { onClose, folder = null } = {}) {
     closeDialog();
     replyTo({ uuid: m.uuid, folder: folderId, gist: m.gist });
   });
+  // A memory can't be changed, so what puts it right is a reply: named above its words.
+  d.querySelector('.memory-modal__answered')?.addEventListener('click', () => openMemory(m.newest_reply.uuid, { onClose, folder }));
   const idBtn = d.querySelector('.memory-modal__id');
   idBtn.addEventListener('click', async () => {
     try {

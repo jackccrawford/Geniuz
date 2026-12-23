@@ -755,7 +755,7 @@ fn recall_open(reg: &Registry, args: &Value) -> Option<(String, bool)> {
             Ok(db) => match db.get_by_uuid_prefix(&memory) {
                 Ok(Some(entry)) => {
                     opened += 1;
-                    parts.push(format!("── {}\n{}", address, format_entries(&[entry], true, db)));
+                    parts.push(format!("── {}\n{}", address, format_opened(entry, db)));
                 }
                 Ok(None) => parts.push(format!("── {}: no memory {} in folder {}.", address, memory, folder)),
                 Err(e) => parts.push(format!("── {}: {}", address, e)),
@@ -780,7 +780,7 @@ fn recall_by_address(reg: &Registry, args: &Value) -> Option<(String, bool)> {
     };
     if let Some((_, memory)) = opened {
         return Some(match db.get_by_uuid_prefix(&memory) {
-            Ok(Some(entry)) => (format_entries(&[entry], true, &db), false),
+            Ok(Some(entry)) => (format_opened(entry, &db), false),
             Ok(None) => (format!("Error: No memory {} in folder {}.", memory, folder), true),
             Err(e) => (format!("Error: {}", e), true),
         });
@@ -817,6 +817,8 @@ pub(crate) struct GrepAll {
     pub skipped: Vec<String>,
     pub not_searched: Vec<(String, String)>,
     pub window: String,
+    /// How many replies those of the hits that have been answered have, by address.
+    pub replies: std::collections::HashMap<String, usize>,
 }
 
 /// Exact words across every folder: the matching lines, newest first, each with
@@ -824,20 +826,26 @@ pub(crate) struct GrepAll {
 pub(crate) fn grep_all(reg: &Registry, terms: &geniuz::dig::Terms, window: &Window, limit: usize) -> GrepAll {
     let (mut hits, mut searched, mut skipped) = (Vec::new(), 0, Vec::new());
     let (mut lines, mut memories) = (0, 0);
+    let mut replies = std::collections::HashMap::new();
     let scan = reg.scan();
     // In the words folder export --all and backfill --all use; a folder from before
     // 4.0 in the words folder list uses.
     let not_searched = geniuz::folders::not_searched(&scan);
     for f in scan.folders {
         let found = DatabaseManager::open_existing(&f.db_path.to_string_lossy())
-            .and_then(|db| db.grep_in(terms, window, None, limit));
+            .and_then(|db| {
+                let dig = db.grep_in(terms, window, None, limit)?;
+                let answered = db.reply_counts(dig.hits.iter().map(|h| h.memory_uuid.as_str()));
+                Ok((dig, answered))
+            });
         match found {
-            Ok(dig) => {
+            Ok((dig, answered)) => {
                 searched += 1;
                 lines += dig.lines;
                 memories += dig.memories;
                 for h in dig.hits {
                     let address = format!("{}:{}", f.short_id(), h.memory_uuid.chars().take(8).collect::<String>().to_uppercase());
+                    if let Some(n) = answered.get(&h.memory_uuid) { replies.insert(address.clone(), *n); }
                     hits.push((h.created_at, address, f.name.clone(), h.line, h.memory_uuid));
                 }
             }
@@ -846,7 +854,7 @@ pub(crate) fn grep_all(reg: &Registry, terms: &geniuz::dig::Terms, window: &Wind
     }
     hits.sort_by(|a, b| b.0.cmp(&a.0));
     hits.truncate(limit);
-    GrepAll { hits, lines, memories, searched, skipped, not_searched, window: window.describe() }
+    GrepAll { hits, lines, memories, searched, skipped, not_searched, window: window.describe(), replies }
 }
 
 /// The closing line. A window is said, as one folder's line says it, so a listing
@@ -862,10 +870,14 @@ pub(crate) fn grep_all_scope(found: &GrepAll, grep: &[String]) -> String {
 
 /// `recall --all --grep --json`.
 pub(crate) fn grep_all_json(found: &GrepAll, grep: &[String]) -> Value {
-    let hits: Vec<Value> = found.hits.iter().map(|(at, address, folder, line, id)| json!({
-        "address": address, "folder": folder, "created_at": at, "line": line,
-        "memory_uuid": id, "created_utc": geniuz::window::utc_rfc3339(at),
-    })).collect();
+    let hits: Vec<Value> = found.hits.iter().map(|(at, address, folder, line, id)| {
+        let mut v = json!({
+            "address": address, "folder": folder, "created_at": at, "line": line,
+            "memory_uuid": id, "created_utc": geniuz::window::utc_rfc3339(at),
+        });
+        if let Some(n) = found.replies.get(address) { v["replies"] = json!(n); }
+        v
+    }).collect();
     json!({
         "ok": true, "action": "grep", "count": hits.len(), "hits": hits,
         "folders_searched": found.searched, "folders_unread": found.skipped,
@@ -882,6 +894,13 @@ pub(crate) fn grep_all_text(found: &GrepAll, grep: &[String]) -> String {
         .iter()
         .map(|(at, address, folder, line, _)| format!("{} | {} | {} | {}", address, folder, crate::shorten_ts(at), line))
         .collect();
+    let mut answered: Vec<(String, usize)> = Vec::new();
+    for (_, address, ..) in &found.hits {
+        if let Some(n) = found.replies.get(address).filter(|_| !answered.iter().any(|(a, _)| a == address)) {
+            answered.push((address.clone(), *n));
+        }
+    }
+    lines.extend(geniuz::dig::answered_line(&answered));
     if !found.skipped.is_empty() {
         lines.push(format!("Couldn't read: {}", found.skipped.join(", ")));
     }
@@ -941,7 +960,7 @@ fn execute_recall_all(reg: &Registry, backend: Option<&dyn EmbeddingBackend>, ar
         .iter()
         .map(|h| {
             let score = h.entry.score.map(|s| format!(" ({:.3})", s)).unwrap_or_default();
-            let line = format!("{} | {} | {} | {}{}{}", h.address(), h.folder.name, crate::shorten_ts(&h.entry.created_at), geniuz::gist::one_line(&h.entry.gist), score, if full { h.entry.image_mark_opened() } else { h.entry.image_mark() });
+            let line = format!("{} | {} | {} | {}{}{}", h.address(), h.folder.name, crate::shorten_ts(&h.entry.created_at), geniuz::gist::one_line(&h.entry.gist), score, h.entry.reply_mark() + &if full { h.entry.image_mark_opened() } else { h.entry.image_mark() });
             let content = full
                 .then(|| DatabaseManager::open_existing(&h.folder.db_path.to_string_lossy()).ok()?.get_full_content(&h.entry.memory_uuid).ok().flatten())
                 .flatten();
@@ -1187,6 +1206,7 @@ fn execute_grep(
     let found: Vec<&str> = dig.hits.iter().map(|h| h.line.as_str()).collect();
     let own: Vec<String> = dig.hits.iter().map(|h| h.memory_uuid.clone()).collect();
     lines.extend(geniuz::dig::Harvest::of(&found, &terms.describe(), &own).resolving(db).lines());
+    lines.extend(crate::answered_among(&own, &db.reply_counts(own.iter().map(String::as_str))));
     lines.push(scope);
     (lines.join("\n"), false)
 }
@@ -1207,7 +1227,9 @@ fn execute_thread(db: &DatabaseManager, id: &str, window: &Window, limit: usize,
     if t.entries.is_empty() {
         return (format!("No memories in that thread inside the window.\n{scope}"), false);
     }
-    let mut out = format_entries(&t.entries, full, db);
+    // A thread shows its replies itself, unless some of it is left out.
+    let part = t.entries.len() < t.total || !window.is_all();
+    let mut out = if part { format_entries(&t.entries, full, db) } else { format_marked(t.entries.clone(), full, db) };
     for line in db.harvest(&t.entries, "").lines() {
         out.push_str(&format!("\n{line}"));
     }
@@ -1225,6 +1247,22 @@ fn scope(db: &DatabaseManager, window: &Window, mode: &str) -> String {
 
 fn format_entries(entries: &[MemoryEntry], full: bool, db: &DatabaseManager) -> String {
     let mut entries = entries.to_vec();
+    db.mark_replies(&mut entries);
+    format_marked(entries, full, db)
+}
+
+/// One memory opened: its words, and the newest reply to it, where there is one.
+fn format_opened(entry: MemoryEntry, db: &DatabaseManager) -> String {
+    let reply = db.newest_reply(&entry.memory_uuid).ok().flatten();
+    let text = format_entries(&[entry], true, db);
+    match reply {
+        Some(r) => format!("{}{}\n", text, crate::newest_reply_line(db, &r)),
+        None => text,
+    }
+}
+
+/// [`format_entries`] without counting replies: a thread shows them.
+fn format_marked(mut entries: Vec<MemoryEntry>, full: bool, db: &DatabaseManager) -> String {
     db.mark_images(&mut entries);
     let mut lines = Vec::new();
     for e in &entries {
@@ -1259,7 +1297,7 @@ fn entry_line(e: &MemoryEntry) -> String {
     if let Some(s) = e.score {
         suffix.push_str(&format!(" ({:.3})", s));
     }
-    format!("{} | {} | {}{}{}", crate::short8(&e.memory_uuid), ts, geniuz::gist::one_line(&e.gist), suffix, e.image_mark())
+    format!("{} | {} | {}{}{}", crate::short8(&e.memory_uuid), ts, geniuz::gist::one_line(&e.gist), suffix, e.reply_mark() + &e.image_mark())
 }
 
 #[cfg(test)]
@@ -1299,7 +1337,7 @@ mod tests {
             content: None,
             score,
             images: Vec::new(),
-            images_unavailable: 0,
+            images_unavailable: 0, replies: 0,
         }
     }
 
@@ -1449,6 +1487,41 @@ mod tests {
         assert!(out.ends_with(&format!("searched: thread {reply} · root {root} · 2 memories · all time · oldest first")), "{out}");
         let (out, is_err) = execute_recall(&db, None, &json!({}));
         assert!(!is_err && out.contains("elsewhere"), "no query means recent: {out}");
+    }
+
+    /// Whoever finds a memory that has been answered is told so, and whoever opens it is
+    /// given the newest answer's address: a memory can't be put right any other way.
+    #[test]
+    fn a_memory_that_has_been_answered_says_so() {
+        let (_tmp, reg, work) = registry_with_work();
+        let db = DatabaseManager::open_existing(&work.db_path.to_string_lossy()).unwrap();
+        let root = keep_dated(&db, "the door is blue", "door", None, "2026-09-01 00:00:00");
+        keep_dated(&db, "it is green", "door: green, not blue", Some(&root), "2026-09-02 00:00:00");
+        let last = keep_dated(&db, "since May", "door: since when", Some(&root), "2026-09-03 00:00:00");
+        for args in [json!({"folder": "Work", "query": "blue"}), json!({"folder": "Work"}), json!({"all": true})] {
+            let (out, is_err) = call_tool(&reg, None, "recall", &args);
+            assert!(!is_err && out.lines().any(|l| l.contains("| door · 2 replies")), "{args}: {out}");
+            assert!(!out.contains("newest reply"), "{args}: {out}");
+        }
+        let address = format!("{}:{}", work.short_id(), root);
+        for args in [json!({"query": address}), json!({"open": [address]})] {
+            let (out, is_err) = call_tool(&reg, None, "recall", &args);
+            assert!(!is_err && out.lines().any(|l| l.starts_with(&format!("newest reply: {}:{} | ", work.short_id(), last)) && l.ends_with("| door: since when")), "{args}: {out}");
+        }
+        let (out, _) = call_tool(&reg, None, "recall", &json!({"open": [format!("{}:{}", work.short_id(), last)]}));
+        assert!(!out.contains("newest reply") && !out.contains("repl"), "{out}");
+        let (out, _) = call_tool(&reg, None, "recall", &json!({"folder": "Work", "thread": root}));
+        assert!(!out.contains("replies"), "a thread shows them: {out}");
+        let (out, _) = call_tool(&reg, None, "recall", &json!({"folder": "Work", "thread": root, "limit": 1}));
+        assert!(out.contains("| door · 2 replies"), "and one cut short doesn't: {out}");
+        let (out, _) = call_tool(&reg, None, "recall", &json!({"folder": "Work", "thread": root, "until": "2026-09-01"}));
+        assert!(out.contains("| door · 2 replies"), "nor one read in a window: {out}");
+        let (out, _) = call_tool(&reg, None, "recall", &json!({"folder": "Work", "grep": "blue"}));
+        assert!(out.lines().any(|l| l == format!("answered: {root} (2 replies)")), "{out}");
+        let (out, _) = call_tool(&reg, None, "recall", &json!({"all": true, "grep": "blue"}));
+        assert!(out.lines().any(|l| l == format!("answered: {address} (2 replies)")), "{out}");
+        let (out, _) = call_tool(&reg, None, "recall", &json!({"all": true, "grep": "since May"}));
+        assert!(!out.contains("answered"), "{out}");
     }
 
     /// An agent can be led to name any path as an image. The folder's own file, by any
@@ -2187,7 +2260,7 @@ mod tests {
 
         let said = not_written_lines(&left, &[]);
         assert_eq!(said.len(), 3, "{said:?}");
-        assert!(said[1].contains("Geniuz was NOT added") && said[1].contains("does not have Geniuz"), "{said:?}");
+        assert!(said[1].contains("Geniuz was NOT added") && said[1].contains("has only what it had before"), "{said:?}");
         assert_eq!(said[2], format!("    {}", left[0]));
         assert!(!said.iter().any(|l| l.contains("usually fine")), "{said:?}");
 
@@ -3258,7 +3331,7 @@ fn not_written_lines(not_added: &[String], not_made: &[String]) -> Vec<String> {
     let mut lines = Vec::new();
     if !not_added.is_empty() {
         lines.push(String::new());
-        lines.push("  Geniuz was NOT added to these. A Claude that reads one of them does not have Geniuz:".to_string());
+        lines.push("  Geniuz was NOT added to these, which are as they were. A Claude that reads one of them has only what it had before:".to_string());
         lines.extend(not_added.iter().map(|e| format!("    {}", e)));
     }
     if !not_made.is_empty() {

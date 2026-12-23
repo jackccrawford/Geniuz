@@ -18,17 +18,20 @@ const DAYS_ENOUGH = 7;
 
 /**
  * How bright each day is, among the days that hold something: 1 for the quieter half,
- * 2 for most of the rest, 3 for the busy few and 4 for the busiest day of all. A day's
+ * 2 for most of the rest, 3 for the busy few and 4 for the busiest day of all, where
+ * one day is that. A day's
  * place among the others, not its share of the most: one enormous day would otherwise
  * leave every other tile dark.
  */
 export function levels(counts) {
   const kept = [...counts].filter(([, n]) => n > 0).sort((a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : 1));
   const out = new Map();
-  kept.forEach(([day, n], i) => {
+  const most = kept.at(-1)?.[1];
+  const one = kept.length >= DAYS_ENOUGH && kept.at(-2)[1] < most;
+  kept.forEach(([day, n]) => {
     // Days with the same count are equally bright.
     const at = kept.findIndex(([, other]) => other === n) / kept.length;
-    out.set(day, i === kept.length - 1 && kept.length >= DAYS_ENOUGH ? 4 : at < 0.5 ? 1 : at < 0.85 ? 2 : 3);
+    out.set(day, one && n === most ? 4 : at < 0.5 ? 1 : at < 0.85 ? 2 : 3);
   });
   return out;
 }
@@ -67,6 +70,12 @@ export function endOfDay(name) {
   const d = dayOf(name);
   const end = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0).getTime() - 1000;
   return new Date(end).toISOString().slice(0, 19).replace('T', ' ');
+}
+
+/** The last second before a day begins on this computer, as the program stores times (UTC). */
+export function beforeDay(name) {
+  const d = dayOf(name);
+  return new Date(new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0).getTime() - 1000).toISOString().slice(0, 19).replace('T', ' ');
 }
 
 /** The next day that holds something, going `step` (1 or -1) from the one at `at`; `at` where there is none. */

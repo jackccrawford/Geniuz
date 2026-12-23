@@ -93,3 +93,13 @@ test('arrow keys with nothing, or from nowhere, do no harm', () => {
   assert.equal(nextCell([9], 8, 'ArrowRight', 9), 8);
   assert.equal(nextCell([9], 4, 'ArrowLeft', 9), 3);
 });
+
+test('words joined by a hyphen are found as they are written', () => {
+  const groups = [{ name: 'Work', choices: [{ emoji: '\u2705', tint: 'green', words: 'to-do list' }, { emoji: '\u{1F4DA}', tint: 'blue', words: 'books' }] }];
+  assert.deepEqual(searchFaces(groups, 'to-do').map((c) => c.emoji), ['\u2705']);
+  assert.deepEqual(searchFaces(groups, '-'), []);
+});
+test('only what the program would take as one emoji is offered', () => {
+  for (const one of ['\u{1F98A}', '\u{1F469}\u200D\u{1F4BB}', '\u{1F1EB}\u{1F1F7}', '1\uFE0F\u20E3', '\u270D\u{1F3FD}', '\u2764\uFE0F']) assert.ok(looksLikeEmoji(one), one);
+  for (const not of ['\u{1F98A}\u2B50', '\u{1F34B}\u202E', '\u202E\u{1F34B}', '\u{1F34B}\u200F']) assert.ok(!looksLikeEmoji(not), JSON.stringify(not));
+});

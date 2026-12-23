@@ -2157,6 +2157,13 @@ fn a_faces_colour_is_one_of_a_few_names_and_is_kept_in_the_folder() {
     assert!(reg.set_look("Work", Some("W"), Some("teal")).is_err());
     let after = reg.find("Work").unwrap();
     assert_eq!((after.face.as_str(), after.tint.as_str()), ("🌱", "slate"));
+    // So does one that can't be written.
+    Connection::open(&work.db_path).unwrap()
+        .execute_batch("CREATE TRIGGER no_tint BEFORE INSERT ON _meta WHEN NEW.key LIKE 'folder_tint%' BEGIN SELECT RAISE(ABORT, 'full'); END;")
+        .unwrap();
+    assert!(reg.set_look("Work", Some("🍋"), Some("teal")).is_err());
+    let after = reg.find("Work").unwrap();
+    assert_eq!((after.face.as_str(), after.tint.as_str()), ("🌱", "slate"));
     assert!(reg.set_tint("Nope", "teal").unwrap_err().starts_with("No folder called"));
 }
 
@@ -4772,7 +4779,7 @@ fn a_first_folder_in_use_waits_for_a_later_start() {
 #[cfg(unix)]
 #[test]
 fn servers_from_before_the_update_are_counted() {
-    use super::first::{count_servers, Running, Servers, Started};
+    use super::first::{count_servers, AppFound, AppServers, Running, Servers, Started};
     use std::time::{Duration, SystemTime};
     let tmp = tempfile::tempdir().unwrap();
     let app = tmp.path().join("Geniuz.app/Contents");
@@ -4792,6 +4799,7 @@ fn servers_from_before_the_update_are_counted() {
         1 | 6 | 9 => Started::At(after),
         2 | 3 | 4 | 7 => Started::At(before),
         5 => Started::AnotherPersons,
+        10 => Started::Unknown,
         _ => Started::Gone,
     };
     let file_of = |pid: u32| match pid {
@@ -4800,17 +4808,27 @@ fn servers_from_before_the_update_are_counted() {
         _ => Some(cli.clone()),
     };
     let own = canonical(&window);
-    let count = |programs: &[Running]| count_servers(&own, None, programs, &started, &file_of);
+    let count = |programs: &[Running]| {
+        let found = count_servers(&own, None, programs, &started, &file_of, &|_| None);
+        assert_eq!(found.apps.iter().map(|a| a.open).sum::<usize>(), found.running + found.unsure);
+        assert_eq!(found.apps.iter().map(|a| a.older).sum::<usize>(), found.older);
+        assert!(found.apps.iter().all(|a| a.name.is_none()));
+        Servers { apps: Vec::new(), ..found }
+    };
     let bare = |pid| Running { pid, program: "geniuz mcp serve".into() };
     assert_eq!(count(&[]), Servers::default());
-    assert_eq!(count(&[serve(1), serve(6)]), Servers { running: 2, older: 0, unsure: 0 });
-    assert_eq!(count(&[serve(1), serve(2)]), Servers { running: 2, older: 1, unsure: 0 }, "its old file was moved aside");
-    assert_eq!(count(&[serve(3)]), Servers { running: 1, older: 1, unsure: 0 }, "its old file is gone");
+    assert_eq!(count(&[serve(1), serve(6)]), Servers { running: 2, ..Servers::default() });
+    assert_eq!(count(&[serve(1), serve(2)]), Servers { running: 2, older: 1, ..Servers::default() }, "its old file was moved aside");
+    assert_eq!(count(&[serve(3)]), Servers { running: 1, older: 1, ..Servers::default() }, "its old file is gone");
     assert_eq!(count(&[bare(1)]), Servers { running: 1, ..Servers::default() }, "named without a path, its file in place");
-    assert_eq!(count(&[bare(7)]), Servers { running: 1, older: 1, unsure: 0 });
-    assert_eq!(count(&[bare(2), bare(3), serve(1)]), Servers { running: 1, older: 0, unsure: 2 }, "its old file moved aside, or gone");
+    assert_eq!(count(&[bare(7)]), Servers { running: 1, older: 1, ..Servers::default() });
+    assert_eq!(count(&[bare(2), bare(3), serve(1)]), Servers { running: 1, unsure: 2, ..Servers::default() }, "its old file moved aside, or gone");
     assert_eq!(count(&[bare(9)]), Servers::default(), "another installation's, started since");
     assert_eq!(count(&[by(4, &elsewhere)]), Servers::default(), "another installation");
+    let gone = tmp.path().join("Downloads/Geniuz.app/Contents/Resources/geniuz");
+    assert_eq!(count(&[by(4, &gone)]), Servers { unsure: 1, ..Servers::default() }, "started from a path that is no longer there");
+    assert_eq!(count(&[by(1, &gone)]), Servers::default(), "the same, started since");
+    assert_eq!(count(&[serve(10), by(10, &elsewhere)]), Servers { unsure: 1, ..Servers::default() }, "no telling when it started");
     assert_eq!(count(&[serve(5), serve(8)]), Servers::default(), "another person's, and one gone meanwhile");
     assert_eq!(count(&[Running { pid: 7, program: "geniuz watch".into() }]), Servers::default(), "not a server");
     // install.sh's command line, beside a window that is a package of its own (Linux).
@@ -4820,7 +4838,76 @@ fn servers_from_before_the_update_are_counted() {
     let bin = canonical(&bin);
     let there = [by(1, &bin.join("geniuz.bin")), by(2, &bin.join("geniuz.bin"))];
     assert_eq!(count(&there), Servers::default());
-    assert_eq!(count_servers(&own, Some(&bin), &there, &started, &file_of), Servers { running: 2, older: 1, unsure: 0 });
+    // Which program runs each: 1, 2 and 3 are connections of one, 4 and 9 others of its kind.
+    let code = |place: &str| Some(AppFound { name: "Claude Code", other: None, place: Some(place.into()) });
+    let named = |pid: u32| match pid {
+        1..=3 => Some((90, code("garden"))),
+        4 => Some((91, code("shed"))),
+        9 => Some((93, code("attic"))),
+        6 | 7 => Some((92, None)), // two connections of one that can't be named
+        _ => None,
+    };
+    let app = |name: Option<&str>, open, older, unsure, older_in: &[&str]| AppServers {
+        name: name.map(String::from), open, older, unsure, older_in: older_in.iter().map(|s| s.to_string()).collect(),
+    };
+    let found = count_servers(&own, Some(&bin), &there, &started, &file_of, &named);
+    assert_eq!(found, Servers { running: 2, older: 1, unsure: 0, apps: vec![app(Some("Claude Code"), 1, 1, 0, &["garden"])] });
+    let all = [serve(1), serve(2), serve(3), serve(4), serve(9), serve(6), bare(7), serve(10), bare(2)];
+    let found = count_servers(&own, None, &all, &started, &file_of, &named);
+    assert_eq!((found.running, found.older, found.unsure), (7, 4, 2));
+    assert_eq!(found.apps, [app(Some("Claude Code"), 3, 2, 0, &["garden", "shed"]), app(None, 2, 1, 1, &[])],
+        "a program counts once, as older where one of its connections is");
+}
+
+/// The app a server belongs to, as a person knows it.
+#[cfg(unix)]
+#[test]
+fn the_app_that_runs_a_server_is_named_as_a_person_knows_it() {
+    use super::first::{app_of, parent_of, working_dir, AppFound};
+    // Each program: itself, its parent, and its own name.
+    let all: &[(u32, u32, &str)] = &[
+        (10, 1, "/Applications/Claude.app/Contents/MacOS/Claude"), (11, 10, "/Applications/Claude.app/Contents/Helpers/disclaimer"), (12, 11, "geniuz"),
+        (20, 90, "claude"), (21, 20, "geniuz"), (22, 20, "/bin/sh"), (23, 22, "geniuz.bin"),
+        (30, 90, "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper (Plugin).app/Contents/MacOS/Cursor Helper (Plugin)"), (31, 30, "geniuz"),
+        (40, 90, "node"), (41, 40, "geniuz"), (50, 90, "codex"), (51, 50, "geniuz"),
+        (70, 90, "/Users/sam/.local/share/claude/versions/claude.app/Contents/MacOS/claude"), (71, 70, "geniuz"), (60, 1, "geniuz"),
+        (72, 90, "/home/sam/.local/share/claude/versions/2.1.50"), (73, 72, "geniuz"), (24, 20, "npm exec geniuz"), (25, 24, "geniuz"),
+        (80, 1, "systemd"), (81, 80, "geniuz"), (82, 1, "sshd"), (83, 82, "geniuz"), (84, 1, "tmux: server"), (85, 84, "geniuz"),
+        (86, 1, "MainThread"), (87, 86, "geniuz"), (88, 1, "login"), (89, 88, "geniuz"),
+        (92, 1, "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"), (93, 94, "geniuz"), (94, 92, "/bin/zsh"), (95, 90, "geniuz"),
+        (96, 90, "/opt/homebrew/Frameworks/Python.framework/Versions/3.15/Resources/Python.app/Contents/MacOS/Python"), (97, 96, "geniuz"),
+        (98, 1, "/Applications/WezTerm.app/Contents/MacOS/wezterm-gui"), (99, 98, "geniuz"),
+        (100, 1, "/Applications/Codex.app/Contents/MacOS/Codex"), (101, 100, "geniuz"),
+        // Claude Desktop on Linux: no bundle, a helper for each server, and programs of its own name.
+        (110, 105, "claude-desktop"), (111, 110, "disclaimer"), (112, 111, "geniuz.bin"), (113, 110, "claude-desktop"), (114, 113, "disclaimer"), (115, 114, "geniuz.bin"),
+        (105, 1, "systemd"),
+        (90, 1, "-zsh"),
+    ];
+    let up = |pid: u32| {
+        let parent = all.iter().find(|p| p.0 == pid)?.1;
+        Some((parent, all.iter().find(|p| p.0 == parent).map_or("launchd", |p| p.2).to_string()))
+    };
+    let app = |pid| app_of(pid, &up, &|pid| (pid == 20).then(|| PathBuf::from("/Users/sam/Dev/garden")));
+    let is = |program: u32, name: &'static str, place: Option<&str>| Some((program, Some(AppFound { name, other: None, place: place.map(String::from) })));
+    assert_eq!(app(12), is(10, "Claude Desktop", None));
+    assert_eq!(app(21), is(20, "Claude Code", Some("garden")));
+    assert_eq!(app(23), is(20, "Claude Code", Some("garden")), "through a launcher");
+    assert_eq!(app(25), is(20, "Claude Code", Some("garden")), "through a package's runner");
+    assert_eq!(app(31), Some((30, Some(AppFound { name: "", other: Some("Cursor".into()), place: None }))), "an app by its bundle");
+    assert_eq!(app(51), is(50, "Codex", None));
+    assert_eq!((app(112), app(115)), (is(110, "Claude Desktop", None), is(110, "Claude Desktop", None)), "on Linux, each server by a helper");
+    assert_eq!(app(101), is(100, "Codex app", None));
+    assert_eq!(app(71), is(70, "Claude Code", None));
+    assert_eq!(app(73), is(72, "Claude Code", None), "a version of it is a file named for its number");
+    // What a person can't quit, or mustn't on this account, is not named.
+    for pid in [41, 60, 81, 83, 85, 87, 89, 93, 95, 97, 99] {
+        assert_eq!(app(pid).and_then(|(_, name)| name), None, "{pid}");
+    }
+    assert_eq!(app(41), Some((40, None)), "but which program it is can be told, so that it counts once");
+    // The two looks at the system itself, at this program.
+    let me = std::process::id();
+    assert_eq!(parent_of(me).unwrap().0, std::os::unix::process::parent_id());
+    assert_eq!(working_dir(me).map(|d| canonical(&d)), Some(canonical(&std::env::current_dir().unwrap())));
 }
 
 /// Which running programs are the one installed now: from the same installation, of the

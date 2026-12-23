@@ -99,12 +99,13 @@ export function openingWords(body, gist) {
   for (const raw of String(body || '').split('\n')) {
     const l = raw.trim();
     const marks = l.match(/^(`{3,}|~{3,})(.*)$/);
-    if (!fenced && marks && !marks[2].includes(marks[1][0])) { fenced = marks[1]; continue; }
+    // (Words with a backtick in them after backticks are code in a line, not a fence.)
+    if (!fenced && marks && !(marks[1][0] === '`' && marks[2].includes('`'))) { fenced = marks[1]; continue; }
     // Closed by the same marks, as many or more, and nothing after them.
     if (fenced && marks && marks[1].startsWith(fenced) && !marks[2].trim()) { fenced = ''; continue; }
     if (!l) continue;
     if (fenced) lines.push(raw.trimEnd());
-    else if (!/^([-=_*])\1{2,}$/.test(l)) lines.push(l.replace(/^#{1,6}\s+/, ''));
+    else if (!/^([-=_*])(\s*\1){2,}$/.test(l)) lines.push(l.replace(/^#{1,6}\s+/, ''));
   }
   const said = new Set(wordsOf(gist));
   const first = wordsOf(lines[0]);

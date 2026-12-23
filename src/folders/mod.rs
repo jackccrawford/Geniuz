@@ -917,12 +917,10 @@ impl Registry {
         // under the write.
         self.with_registry_lock(|| {
             let folder = self.find_now(query)?;
-            if let Some(face) = face.filter(|f| *f != folder.face) {
-                replace_meta(&folder.db_path, KEY_FACE, &face)?;
-            }
-            if let Some(tint) = tint.filter(|t| *t != folder.tint) {
-                replace_meta(&folder.db_path, KEY_TINT, &tint)?;
-            }
+            let face = face.filter(|f| *f != folder.face).map(|f| (KEY_FACE, f));
+            let tint = tint.filter(|t| *t != folder.tint).map(|t| (KEY_TINT, t));
+            // Together, so that one which can't be written leaves the other as it was.
+            replace_all_meta(&folder.db_path, &face.into_iter().chain(tint).collect::<Vec<_>>())?;
             self.find_now(&folder.uuid)
         })
     }
@@ -1490,7 +1488,7 @@ fn write_atomic(path: &Path, body: &str) -> Result<(), String> {
             f.sync_all()
         })
         .map_err(|e| format!("Couldn't write {}: {}", tmp.display(), e))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("Couldn't write {}: {}", path.display(), e))?;
+    crate::rename_over(&tmp, path).map_err(|e| format!("Couldn't write {}: {}", path.display(), e))?;
     // The new name, on disk too.
     #[cfg(unix)]
     if let Some(dir) = path.parent().and_then(|p| std::fs::File::open(p).ok()) {
@@ -1512,7 +1510,7 @@ mod remembered;
 pub use across::*;
 pub use check::{check_file, guards, not_checked, Checked, MOST_PROBLEMS};
 pub use identity::identity_at;
-pub use first::{other_geniuz_programs, servers_running, Servers, say_moved, AtRoot, FirstMove, FirstWait, InTheWay, MoveFirstReport, Running, refused_as_in_use, SERVER_MOVES_UP_TO, BACKUP_DIR, MOVE_FIRST, OTHERS_RUNNING};
+pub use first::{other_geniuz_programs, servers_running, AppServers, Servers, say_moved, AtRoot, FirstMove, FirstWait, InTheWay, MoveFirstReport, Running, refused_as_in_use, SERVER_MOVES_UP_TO, BACKUP_DIR, MOVE_FIRST, OTHERS_RUNNING};
 pub use import::Imported;
 pub use moving::{backup_to, is_a_folders_own_file};
 pub use remembered::Remembered;

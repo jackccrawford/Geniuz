@@ -42,7 +42,11 @@ export function windowLook(session) {
   let resumed = null;
   try {
     const kept = JSON.parse(session.getItem(LOOK_KEY) || 'null');
-    if (kept && typeof kept.since === 'string' && Array.isArray(kept.opened)) { now = kept; resumed = kept; }
+    if (kept && typeof kept.since === 'string' && Array.isArray(kept.opened)) {
+      // Only what could be a folder and a time: anything else would stop the window from opening.
+      now = { ...kept, opened: kept.opened.filter((o) => Array.isArray(o) && typeof o[0] === 'string' && typeof o[1] === 'string') };
+      resumed = now;
+    }
   } catch { /* a look of its own */ }
   if (!now.since) now.since = readSeen().seen;
   const opened = new Map(now.opened);

@@ -54,7 +54,7 @@ fn write(v: &Value) -> Result<(), String> {
     let path = file();
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, v.to_string())
-        .and_then(|_| std::fs::rename(&tmp, &path))
+        .and_then(|_| crate::rename_over(&tmp, &path))
         .map_err(|e| format!("Couldn't save {}: {}", path.display(), e))
 }
 

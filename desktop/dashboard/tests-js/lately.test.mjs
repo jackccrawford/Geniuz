@@ -133,3 +133,9 @@ test('a preview never turns code round', () => {
   assert.equal(openingWords('~~~\n```\n# y\n~~~', 'x'), '```\n# y');
   assert.equal(openingWords('```npm test```\n# Heading', 'x'), '```npm test```\nHeading', 'a line that closes itself is no fence');
 });
+
+test('a fence of tildes can say anything after them, and a ruled line can be spaced', () => {
+  assert.equal(openingWords('~~~ c~d\n# not a heading\n~~~\nafter', 'x'), '# not a heading\nafter');
+  assert.equal(openingWords('```one``` line\n# Heading', 'x'), '```one``` line\nHeading');
+  assert.equal(openingWords('one\n- - -\n* * *\n_ _ _\ntwo\n- - a', 'x'), 'one\ntwo\n- - a');
+});

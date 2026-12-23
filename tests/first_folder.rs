@@ -251,7 +251,9 @@ fn folder_move_first_answers_as_data() {
 
 /// `folder move-first --check` says what a move by itself would do and changes nothing:
 /// the Mac menu runs it once a minute, so a check that moved would move behind the
-/// person's back. Its JSON is what the menu reads.
+/// person's back. Its JSON is what the menu reads. (On Windows the installer makes the
+/// move, and the check answers that.)
+#[cfg(unix)]
 #[test]
 fn folder_move_first_check_only_says() {
     let (_t, home) = fresh();

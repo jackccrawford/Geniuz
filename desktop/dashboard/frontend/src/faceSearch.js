@@ -10,7 +10,7 @@
  * @param {string} typed
  */
 export function searchFaces(groups, typed) {
-  const asked = String(typed || '').toLowerCase().split(/\s+/).filter(Boolean);
+  const asked = String(typed || '').toLowerCase().split(/[\s-]+/).filter(Boolean);
   if (!asked.length) return [];
   const out = [];
   for (const g of groups || []) {
@@ -23,7 +23,8 @@ export function searchFaces(groups, typed) {
 }
 
 /**
- * Whether what was typed could be one emoji: no letters or digits, no spaces, and no
+ * Whether what was typed could be one emoji: no letters or digits, no spaces, nothing
+ * that turns the direction of writing, one character as a person counts them, and no
  * longer than an emoji built from several parts. The program decides in the end
  * (`validate_face`); this only says whether to offer it.
  */
@@ -31,7 +32,9 @@ export function looksLikeEmoji(typed) {
   const t = String(typed || '').trim();
   if (!t || /\s/.test(t)) return false;
   const points = [...t];
-  if (points.length > 12) return false;
+  if (points.length > 12 || /[\p{Cc}\p{Bidi_Control}]/u.test(t)) return false;
+  // (Where the page can't count characters that way, the program still refuses two.)
+  if (typeof Intl.Segmenter === 'function' && [...new Intl.Segmenter().segment(t)].length > 1) return false;
   if (/[\p{L}\p{N}]/u.test(t.replace(/[0-9#*]\uFE0F?\u20E3/gu, ''))) return false;
   return /\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20E3/u.test(t);
 }

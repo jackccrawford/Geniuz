@@ -299,7 +299,8 @@ export async function mount(container) {
       `;
       row.classList.add('find-hit');
       if (several) {
-        const folder = allFolders.find((f) => f.uuid === m.folder) || { uuid: m.folder, name: m.folder_name };
+        // As it is now: its icon can have been changed since this page was opened.
+        const folder = (getState().folders?.folders || allFolders).find((f) => f.uuid === m.folder) || { uuid: m.folder, name: m.folder_name };
         row.prepend(faceTile(folder, 'find-hit__face'));
       }
       row.addEventListener('click', () => openMemory(m.uuid, { folder: m.folder }));

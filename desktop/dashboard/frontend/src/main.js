@@ -146,6 +146,8 @@ async function checkOutdated() {
     console.error('[geniuz] asking whether this window is outdated failed:', e);
   }
   if (!outdated) return;
+  // Said once, so it is kept as well: a page still being drawn isn't listening yet.
+  setState({ outdated: true });
   for (const n of document.querySelectorAll('.sidebar-notice')) n.hidden = false;
   document.dispatchEvent(new CustomEvent('geniuz:outdated'));
 }
@@ -261,6 +263,7 @@ document.addEventListener('geniuz:choose-face', (ev) => {
       const now = getState().folders;
       if (!now) return;
       setState({ folders: { ...now, folders: now.folders.map((f) => (f.uuid === kept.uuid ? { ...f, face: kept.face, tint: kept.tint } : f)) } });
+      document.dispatchEvent(new CustomEvent('geniuz:look', { detail: { uuid: kept.uuid, tint: kept.tint } }));
     },
   });
 });
@@ -427,6 +430,13 @@ async function refreshFolderCounts(list) {
   }
   // The sidebar re-sorts by count if that is the order the person chose.
   document.dispatchEvent(new CustomEvent('geniuz:folder-counts', { detail: fresh.folders || [] }));
+  // And here, for the pages drawn from now on. After the event: the sidebar tells what has
+  // changed from what it held, and holds the same folders until one's icon is changed.
+  const held = new Map((getState().folders?.folders || []).map((f) => [f.uuid, f]));
+  for (const { uuid, memories, last_written } of fresh.folders || []) {
+    const f = held.get(uuid);
+    if (f) Object.assign(f, { memories, last_written });
+  }
   return fresh;
 }
 

@@ -41,3 +41,8 @@ test('the page loaded again is the same look, once, and only if Lately is the fi
   session.setItem('geniuz.look', '{"since":4}');
   assert.equal(windowLook(session).since, '2026-12-22 08:00:00', 'what makes no sense is not followed');
 });
+
+test('a look kept in a shape it never had does not stop the window from opening', () => {
+  const session = { getItem: () => JSON.stringify({ since: '2026-12-01 00:00:00', looked: null, opened: [null, 3, ['a'], ['b', '2026-12-02 00:00:00']] }), setItem() {} };
+  assert.deepEqual([...windowLook(session).opened], [['b', '2026-12-02 00:00:00']]);
+});

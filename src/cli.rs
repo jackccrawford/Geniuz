@@ -541,7 +541,7 @@ pub enum FolderCommand {
         name: String,
     },
 
-    /// Put a folder first in `folder list`, and in what an AI is shown of a long list
+    /// Put a folder first in `folder list`, and among those an AI is shown of a long list
     Pin {
         /// Name or 8-character ID
         name: String,
