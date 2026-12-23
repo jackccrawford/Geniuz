@@ -86,7 +86,8 @@ A memory is dated the moment it's kept, and nobody chooses that time. Something 
 
 The two make one score, which is the number shown beside a result. A few details:
 
-- **Names come first.** Capitalized names in a query are matched exactly and put at the top, because searching by meaning alone tends to miss them.
+- **Names come first.** Capitalized names in a query are matched exactly and put at the top, because searching by meaning alone tends to miss them. "I" is always capitalized, so it is not taken for a name.
+- **An answered memory says so.** A result carries its number of replies, and one memory opened names its newest reply, since a correction is kept as a reply.
 - **Memories not yet embedded still count.** They are found by keyword and given a share of the results.
 - **Time windows.** `--since 7d` limits results to a period.
 

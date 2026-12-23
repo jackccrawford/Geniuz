@@ -67,5 +67,6 @@ runs SQLite's own integrity check, says whether every guard is there, and exits 
 | A folder's own facts | `geniuz folder show NAME --json` |
 | How much is searchable by meaning, and how many images | `geniuz status --json` |
 | How many threads and replies | `threads` in `geniuz status --json` |
+| Whether a memory has been answered | From 5.4.1: `replies`, how many answer it directly, on each memory `recall` or `recent` gives with `--json` and on each line `recall --grep --json` finds; left out where there are none, and in a thread shown whole, which holds them itself. One memory opened alone also has `newest_reply` |
 
 A search by meaning has no count: it ranks every memory, so there is nothing true to count. `--grep` counts the memories that hold the words.
