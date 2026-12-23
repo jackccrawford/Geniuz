@@ -59,7 +59,9 @@ test('an app that is opened once and left is asked for', () => {
   assert.equal(rows[0].says, 'Connected, on the older Geniuz until it is opened again');
   assert.match(needs[0].says, /^Claude Desktop is still using the older Geniuz\. Quit it and open it again when it suits you\. If its icon stays in the Dock/);
   assert.match(needs[1].says, /^Cursor may still be using the older Geniuz\./);
-  assert.ok(!/Dock/.test(ofApps({ apps: [app('Claude Desktop', 1, 1)] }, there).needs[0].says), 'the Dock is the Mac\u2019s');
+  const elsewhere = ofApps({ apps: [app('Claude Desktop', 1, 1)] }, there).needs[0].says;
+  assert.ok(!/Dock/.test(elsewhere), 'the Dock is the Mac\u2019s');
+  assert.match(elsewhere, /Closing its window can leave it running: quit it from its icon in the tray\.$/);
 });
 
 test('Claude Desktop is told from its settings, open or not', () => {

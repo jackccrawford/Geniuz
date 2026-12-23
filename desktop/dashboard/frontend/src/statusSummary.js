@@ -49,7 +49,10 @@ export function ofApps(servers, claude, isMac = false) {
   const apps = (servers?.apps || []).map((a) => (servers.command ? { ...a, older: 0, unsure: 0, older_in: [] } : a));
   const again = (name, older) => {
     // macOS can keep an app running after it is quit (macOS 27): these are its Dock's own words.
-    const dock = isMac ? ' If its icon stays in the Dock after you quit it, Control-click it and choose Stop Running in Background first.' : '';
+    // Elsewhere closing an app's window can leave it running in the tray, which looks the
+    // same as having quit it (Claude Desktop on Linux).
+    const dock = isMac ? ' If its icon stays in the Dock after you quit it, Control-click it and choose Stop Running in Background first.'
+      : ' Closing its window can leave it running: quit it from its icon in the tray.';
     needs.push({ state: 'warn', says: `${name} ${older ? 'is still' : 'may still be'} using the older Geniuz. Quit it and open it again when it suits you.${dock}` });
     return older ? 'on the older Geniuz until it is opened again' : 'maybe on the older Geniuz until it is opened again';
   };
