@@ -1060,7 +1060,7 @@ impl Registry {
             .create_new(true)
             .open(&tmp)
             .and_then(|mut f| f.write_all(format!("{}\n", uuid).as_bytes()).and_then(|_| f.sync_all()))
-            .and_then(|_| std::fs::rename(&tmp, &path));
+            .and_then(|_| crate::rename_over(&tmp, &path));
         if written.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -1470,15 +1470,43 @@ fn older_programs() -> Result<Vec<InTheWay>, String> {
 
 /// The MCP servers of this installation that this person's AI apps are running. None on
 /// Windows, where the installer closes what is running first.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Servers {
     pub running: usize,
     /// Of those, the ones started before it was last put in place: each goes on being the
     /// older Geniuz until the app that started it is opened again.
     pub older: usize,
-    /// Besides those, servers from before then that can't be placed: started by name
-    /// alone, their file since moved or gone. Most likely older ones.
+    /// Besides those, servers that can't be placed: from before then, their file since
+    /// moved or gone, or with no telling when they started. Most likely older ones.
     pub unsure: usize,
+    /// The apps that run them all, each kind of app once.
+    pub apps: Vec<AppServers>,
+}
+
+/// One kind of app, and how many of it have a server of this installation: programs, not
+/// connections, of which one can have two.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AppServers {
+    /// As a person knows it: "Claude Desktop", "Claude Code". None where it can't be told.
+    pub name: Option<String>,
+    pub open: usize,
+    /// Of those, the ones with a server from before the last update.
+    pub older: usize,
+    /// And the ones that may have one.
+    pub unsure: usize,
+    /// Where the older and unsure ones are, for an app that is opened in a directory:
+    /// that directory's name.
+    pub older_in: Vec<String>,
+}
+
+/// An app as [`app_of`] finds it.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct AppFound {
+    pub name: &'static str,
+    /// The name, where it is not one known here: an app bundle's own.
+    pub other: Option<String>,
+    pub place: Option<String>,
 }
 
 #[cfg(unix)]
@@ -1489,7 +1517,7 @@ pub fn servers_running() -> Result<Servers, String> {
     // whose command line was not updated with the window passes for current. On a Mac the
     // app brings its own command line, and one left there is another, older installation.
     let bin = if cfg!(target_os = "linux") { std::fs::canonicalize(crate::data_dir().join("bin")).ok() } else { None };
-    Ok(count_servers(&own, bin.as_deref(), &other_geniuz_programs()?, &owner_and_start, &program_of))
+    Ok(count_servers(&own, bin.as_deref(), &other_geniuz_programs()?, &owner_and_start, &program_of, &|pid| app_of(pid, &parent_of, &working_dir)))
 }
 
 #[cfg(not(unix))]
@@ -1505,29 +1533,171 @@ pub(super) fn count_servers(
     programs: &[Running],
     started: &dyn Fn(u32) -> Started,
     file_of: &dyn Fn(u32) -> Option<PathBuf>,
+    app: &dyn Fn(u32) -> Option<(u32, Option<AppFound>)>,
 ) -> Servers {
     let ours = |file: &Path| installation(file) == installation(own) || (bin.is_some() && file.parent() == bin);
     let mut found = Servers::default();
+    // How each is: 0 current, 1 it can't be told, 2 older. The app it belongs to, last.
+    let mut run_by: Vec<(u8, Option<(u32, Option<AppFound>)>)> = Vec::new();
     for r in programs {
         let Some(named) = r.program.trim_end().strip_suffix(" mcp serve").map(Path::new) else { continue };
-        let Started::At(when) = started(r.pid) else { continue };
+        let when = match started(r.pid) {
+            Started::At(when) => Some(when),
+            Started::Unknown => None,
+            Started::Gone | Started::AnotherPersons => continue,
+        };
+        let (running, older, unsure) = (found.running, found.older, found.unsure);
         // By the path it was started with, where that is one. A program whose file was
         // replaced is found by the system where the old file went (an app moved aside, the
         // Trash), or nowhere, and would pass for another installation's (measured).
         let file = if named.is_absolute() { Some(named.to_path_buf()) } else { file_of(r.pid) };
         match file.and_then(|f| std::fs::canonicalize(f).ok()) {
-            Some(file) if ours(&file) => {
-                found.running += 1;
+            Some(file) if ours(&file) => match when {
                 // Of its own installation, so that only its start is judged.
-                found.older += usize::from(!is_current(&file, &file, &r.program, when));
-            }
-            // By name alone, and not where this Geniuz is. One started since this was put
-            // in place is another installation's; before, it may have been this one's.
-            _ if !named.is_absolute() && !is_current(own, own, " mcp serve", when) => found.unsure += 1,
+                Some(when) => {
+                    found.running += 1;
+                    found.older += usize::from(!is_current(&file, &file, &r.program, when));
+                }
+                None => found.unsure += 1,
+            },
+            // By name alone and not where this Geniuz is, or by a path where there is
+            // nothing any more. One started since this was put in place is another
+            // installation's; before, it may have been this one's.
+            at if (at.is_none() || !named.is_absolute()) && when.is_none_or(|when| !is_current(own, own, " mcp serve", when)) => found.unsure += 1,
             _ => {}
         }
+        if (found.running, found.unsure) != (running, unsure) {
+            let how = if found.older > older { 2 } else if found.unsure > unsure { 1 } else { 0 };
+            run_by.push((how, app(r.pid)));
+        }
+    }
+    // The older ones first, so that a program with one of each is an older one.
+    run_by.sort_by_key(|(how, _)| std::cmp::Reverse(*how));
+    let mut seen = std::collections::HashSet::new();
+    for (how, program) in run_by {
+        if program.as_ref().is_some_and(|(pid, _)| !seen.insert(*pid)) {
+            continue; // another connection of the same one
+        }
+        let app = program.and_then(|(_, app)| app);
+        let name = app.as_ref().map(|a| a.other.clone().unwrap_or_else(|| a.name.to_string()));
+        let at = found.apps.iter().position(|a| a.name == name).unwrap_or_else(|| {
+            found.apps.push(AppServers { name, ..AppServers::default() });
+            found.apps.len() - 1
+        });
+        let kind = &mut found.apps[at];
+        kind.open += 1;
+        kind.older += usize::from(how == 2);
+        kind.unsure += usize::from(how == 1);
+        if how > 0 { kind.older_in.extend(app.and_then(|a| a.place)); }
     }
     found
+}
+
+/// The app that runs the program `pid`: which program that is, and its name as a person
+/// knows it, where it is an app that can be named. Found among the programs that started it, one above the other: `up` gives a
+/// program's parent and that parent's name or path, `place` the directory a program works
+/// in. Only an app that is known for one is named: anything else (what runs a login, a
+/// terminal, an interpreter, the system itself, which takes over what is left behind) has
+/// no name here, since the name is given to be quit.
+#[cfg(unix)]
+pub(super) fn app_of(pid: u32, up: &dyn Fn(u32) -> Option<(u32, String)>, place: &dyn Fn(u32) -> Option<PathBuf>) -> Option<(u32, Option<AppFound>)> {
+    // The outermost bundle a path is in: an app inside another's is opened with that one.
+    fn bundle_of(name: &str) -> Option<&Path> {
+        Path::new(name).ancestors().filter(|p| p.extension().is_some_and(|e| e == "app")).last()
+    }
+    const TERMINALS: [&str; 10] = ["Terminal", "iTerm", "iTerm2", "Ghostty", "Warp", "kitty", "Alacritty", "WezTerm", "Hyper", "Tabby"];
+    let mut at = pid;
+    for _ in 0..8 {
+        let (parent, name) = up(at)?;
+        if parent <= 1 {
+            return None;
+        }
+        let bundle = bundle_of(&name).and_then(Path::file_stem).map(|b| b.to_string_lossy());
+        // (Claude Code is in a bundle too, which it calls claude.app. One of its versions
+        // is a file named for its number.)
+        let base = Path::new(&name).file_name()?.to_string_lossy();
+        let claude_code = base == "claude" || bundle.as_deref() == Some("claude") || name.contains("/claude/versions/");
+        let named = |name: &'static str| Some(AppFound { name, other: None, place: None });
+        let known = match (bundle.as_deref(), &*base) {
+            // Many of these can be open at once, each in a directory of its own.
+            _ if claude_code => Some(AppFound {
+                name: "Claude Code",
+                other: None,
+                place: place(parent).and_then(|d| Some(d.file_name()?.to_string_lossy().into_owned())),
+            }),
+            (Some("Claude"), _) | (_, "claude-desktop") => named("Claude Desktop"),
+            // An app one opens and leaves, and not the command of that name.
+            (Some("Codex"), _) => named("Codex app"),
+            // A bundle inside a framework is a runtime (Python.app), not an app one opens.
+            (Some(app), _) if TERMINALS.contains(&app) || name.split(".app/").next().is_some_and(|before| before.contains(".framework/")) => return Some((parent, None)),
+            (Some(app), _) => Some(AppFound { name: "", other: Some(app.to_string()), place: None }),
+            (_, "codex") => named("Codex"),
+            (_, "cursor") => named("Cursor"),
+            (_, "windsurf") => named("Windsurf"),
+            (_, "opencode") => named("OpenCode"),
+            (_, "code") => named("Visual Studio Code"),
+            _ => None,
+        };
+        if let Some(app) = known {
+            // An app can start each server by a helper of its own: the app is the topmost
+            // of its programs.
+            let mut top = parent;
+            let same = |its: &str| match (bundle_of(its), bundle_of(&name)) {
+                (None, None) => Path::new(its).file_name() == Path::new(&name).file_name(),
+                (its, ours) => its == ours,
+            };
+            while let Some((above, its)) = up(top).filter(|(above, its)| *above > 1 && !claude_code && same(its)) {
+                (top, _) = (above, its);
+            }
+            return Some((top, Some(app)));
+        }
+        // What only passes a command on: a script, a package's own runner, or the helper
+        // Claude Desktop starts each server by. (A login shell is written -zsh, and is a
+        // person's.)
+        let passes_on = ["sh", "bash", "zsh", "dash", "fish", "env", "geniuz", "npx", "uv", "uvx", "disclaimer"].contains(&&*base) || base.starts_with("npm ");
+        if !passes_on {
+            return Some((parent, None));
+        }
+        at = parent;
+    }
+    None
+}
+
+/// A program's parent, and the name or path that one runs under, by `ps`.
+#[cfg(unix)]
+pub(super) fn parent_of(pid: u32) -> Option<(u32, String)> {
+    let ps = |what: &str, pid: u32| {
+        let out = std::process::Command::new("ps").args(["-o", what, "-p", &pid.to_string()]).output().ok()?;
+        let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!said.is_empty()).then_some(said)
+    };
+    let parent = ps("ppid=", pid)?.parse().ok()?;
+    Some((parent, ps("comm=", parent)?))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn working_dir(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn working_dir(pid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    // SAFETY: all zeroes is a valid value of it, the call is told its size, and it is
+    // read only where the whole of it was written.
+    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let got = unsafe { libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDVNODEPATHINFO, 0, (&raw mut info).cast(), size) };
+    if got != size {
+        return None;
+    }
+    let path: Vec<u8> = info.pvi_cdir.vip_path.iter().flatten().map(|c| *c as u8).take_while(|c| *c != 0).collect();
+    (!path.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(&path)))
+}
+
+#[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+pub(super) fn working_dir(_pid: u32) -> Option<PathBuf> {
+    None
 }
 
 /// Whether one program keeps a move from being made: the rule [`all_current`] applies.

@@ -13,7 +13,7 @@
 ; mkdir failure.
 
 #define MyAppName "Geniuz"
-#define MyAppVersion "5.4.0"
+#define MyAppVersion "5.4.1"
 #define MyAppPublisher "Managed Ventures LLC"
 #define MyAppURL "https://geniuz.life"
 #define MyAppExeName "geniuz.exe"
@@ -126,6 +126,10 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; \
 ; Users who quit the tray can re-launch from here.
 Name: "{userprograms}\Geniuz"; Filename: "{app}\{#MyAppTrayExeName}"; \
   IconFilename: "{app}\Geniuz.ico"; Comment: "{#MyAppDescription}"
+
+[UninstallDelete]
+; (The window's web data is cleared in CurUninstallStepChanged, which can wait for it.)
+Type: dirifempty; Name: "{app}"
 
 [Run]
 ; Grant ALL APPLICATION PACKAGES (S-1-15-2-1) read+write on the data dir.
@@ -409,7 +413,27 @@ var
   AppDir: string;
   NewPath: string;
   ResultCode: Integer;
+  WebData: string;
+  Tries: Integer;
 begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    // What the window's web view keeps for itself (its cache, and small choices such as
+    // the order of the sidebar), in a directory it makes and names itself. Only that one:
+    // the directory around it goes if nothing else is there, since a person can have put
+    // something in it, memories too, and those stay wherever they are. The web view's own programs end a moment after the window that was
+    // stopped above, and hold these files until then, so it is tried for a few seconds.
+    // They are not stopped by name, which other apps' go by too, nor with everything the
+    // window started (taskkill /T), which can be the person's browser.
+    WebData := ExpandConstant('{localappdata}\com.managedventures.geniuz\EBWebView');
+    Tries := 0;
+    while DirExists(WebData) and (Tries < 20) do
+    begin
+      if not DelTree(WebData, True, True, True) then Sleep(250);
+      Tries := Tries + 1;
+    end;
+    RemoveDir(ExpandConstant('{localappdata}\com.managedventures.geniuz'));
+  end;
   if CurUninstallStep = usUninstall then
   begin
     AppDir := ExpandConstant('{app}');

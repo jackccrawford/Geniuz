@@ -111,7 +111,7 @@ fn shape(v: &Value) -> BTreeMap<String, &'static str> {
 }
 
 /// Fields every memory object has gained since 5.2, wherever it is given.
-const ADDED: &[&str] = &["memory_uuid", "parent_uuid", "created_utc", "address"];
+const ADDED: &[&str] = &["memory_uuid", "parent_uuid", "created_utc", "address", "replies"];
 
 /// The memory objects of one output, by gist.
 fn by_gist(memories: &[Value]) -> BTreeMap<String, Value> {
@@ -157,6 +157,9 @@ fn a_memory_has_the_same_fields_it_had_in_every_json_output() {
         assert_shape(&site, &found["apple root"], ROOT);
         assert_shape(&site, &found["apple reply"], REPLY);
         assert_eq!(found["apple root"]["uuid"], short(&root), "{site}");
+        // Since 5.4.1, how many answer it, where any do; a thread shows them itself.
+        assert_eq!(found["apple root"].get("replies").and_then(Value::as_u64), (args[1] != "--thread").then_some(1), "{site}");
+        assert!(found["apple reply"].get("replies").is_none(), "{site}");
         assert_eq!(found["apple reply"]["parent"], short(&root), "{site}");
     }
 
@@ -175,6 +178,25 @@ fn a_memory_has_the_same_fields_it_had_in_every_json_output() {
         assert_eq!(opened["uuid"], short(&reply));
     }
 
+    // Opened alone, one that has been answered names its newest answer.
+    let root_opened = json(&home, &cwd, &["recall", &root[..8], "--json", "-f", "My memory"])["memories"][0].clone();
+    assert_eq!(root_opened["replies"], 1);
+    assert_eq!((&root_opened["newest_reply"]["address"], &root_opened["newest_reply"]["gist"]), (&Value::from(address.clone()), &Value::from("apple reply")));
+
+    // A list of lines says so too, beside each line, and for a person once for them all;
+    // and so does a thread that isn't shown whole.
+    let folder = &address[..8];
+    for (args, id) in [(&["recall", "--grep", "gate", "-f", "My memory"][..], root[..8].to_string()), (&["recall", "--grep", "gate", "--all"][..], format!("{folder}:{}", &root[..8]))] {
+        let hits = json(&home, &cwd, &[args, &["--json"]].concat())["hits"].clone();
+        assert_eq!((hits.as_array().unwrap().len(), &hits[0]["replies"]), (1, &Value::from(1)), "{args:?}");
+        let out = String::from_utf8(geniuz(&home, &cwd, args).stdout).unwrap();
+        assert!(out.lines().any(|l| l == format!("answered: {id} (1 reply)")), "{args:?}: {out}");
+    }
+    let unanswered = json(&home, &cwd, &["recall", "--grep", "cider", "-f", "My memory", "--json"]);
+    assert!(unanswered["hits"][0].get("replies").is_none(), "{unanswered}");
+    let cut = String::from_utf8(geniuz(&home, &cwd, &["recall", "--thread", &root[..8], "--limit", "1", "-f", "My memory"]).stdout).unwrap();
+    assert!(cut.contains("apple root · 1 reply"), "{cut}");
+
     // Every folder: the address and the folder's name, and no short ID or parent.
     for args in [&["recall", "--all", "--full", "--json"][..], &["recall", "apple", "--all", "--full", "--json"][..]] {
         let out = json(&home, &cwd, args);
@@ -186,6 +208,7 @@ fn a_memory_has_the_same_fields_it_had_in_every_json_output() {
         assert_shape(&site, &found["apple reply"], &with(&[]));
         assert_shape(&site, &found["apple other"], &with(&[("images_unavailable", "number")]));
         assert_eq!(found["apple reply"]["address"], address, "{site}");
+        assert_eq!(found["apple root"]["replies"], 1, "{site}");
     }
 
     // watch, one memory to a line.
@@ -362,7 +385,8 @@ fn one_memory_opened_for_a_person_says_when_it_was_kept_its_id_and_its_parent() 
     let out = text(&["recall", &root[..8], "-f", "My memory"]);
     let lines: Vec<&str> = out.lines().collect();
     let n = lines.len();
-    assert_eq!(lines[n - 3..n - 1], [format!("kept: {} UTC", kept_at(&root)), format!("id: {root}")], "{out}");
+    assert_eq!(lines[n - 4..n - 2], [format!("kept: {} UTC", kept_at(&root)), format!("id: {root}")], "{out}");
+    assert!(lines[n - 2].starts_with(&format!("newest reply: {folder}:{} | ", &reply[..8])) && lines[n - 2].ends_with(" | apple reply"), "{out}");
     assert!(!out.contains("reply to:"), "{out}");
 
     for args in [&["recall", "-f", "My memory"][..], &["recall", "--full", "-f", "My memory"][..], &["recall", "--thread", &root[..8], "-f", "My memory"][..]] {

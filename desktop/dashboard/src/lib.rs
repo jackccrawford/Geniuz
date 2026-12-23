@@ -192,6 +192,16 @@ struct MemoryDetail {
     parent_uuid: Option<String>,
     /// The images it shows, in order. Their bytes are asked for one at a time.
     images: Vec<ImageRef>,
+    /// How many memories answer it directly, and the newest of them.
+    replies: usize,
+    newest_reply: Option<ReplyRef>,
+}
+
+#[derive(Serialize)]
+struct ReplyRef {
+    uuid: String,
+    gist: String,
+    created_at: String,
 }
 
 #[derive(Serialize)]
@@ -636,11 +646,37 @@ fn kept_by_day(days: Option<u32>) -> KeptByDay {
         let mut kept = REMEMBERED.lock().unwrap_or_else(|e| e.into_inner());
         geniuz::folders::last_written(&Registry::from_env(), kept.get_or_insert_with(Remembered::default))
     };
-    // From the start of a day, so that what was read holds until the next.
-    let since = (chrono::Utc::now() - chrono::Duration::days(days.unwrap_or(183).clamp(1, 1100) as i64)).format("%Y-%m-%d 00:00:00").to_string();
+    let since = days_back(days);
     let mut seen = DAYS.lock().unwrap_or_else(|e| e.into_inner());
     let (by_day, unread) = geniuz::folders::kept_by_day(&written, &since, seen.get_or_insert_with(Default::default));
     KeptByDay { days: by_day.into_iter().map(|(date, n)| DailyCount { date, count: n as usize }).collect(), unread }
+}
+
+/// From the start of a day, so that what was read holds until the next.
+fn days_back(days: Option<u32>) -> String {
+    (chrono::Utc::now() - chrono::Duration::days(days.unwrap_or(183).clamp(1, 1100) as i64)).format("%Y-%m-%d 00:00:00").to_string()
+}
+
+/// How many memories were kept in one folder on each of the last `days` days, by this
+/// computer's own days; a day with none is left out.
+#[tauri::command(async)]
+fn kept_by_day_in(folder: Option<String>, days: Option<u32>) -> Result<Vec<DailyCount>, String> {
+    let kept = open_found(|| named_or_shown(folder.as_deref()))?.kept_by_local_day(&days_back(days))?;
+    Ok(kept.into_iter().map(|(date, n)| DailyCount { date, count: n as usize }).collect())
+}
+
+#[derive(Serialize)]
+struct Place {
+    after: i64,
+    total: usize,
+}
+
+/// Where a time falls among a folder's memories: how many were kept after it, of how many.
+/// That is where its list starts, when it is to start from a day.
+#[tauri::command(async)]
+fn place_in_folder(folder: Option<String>, at: String) -> Result<Place, String> {
+    let db = open_found(|| named_or_shown(folder.as_deref()))?;
+    Ok(Place { after: db.kept_after(&at)?, total: db.count()? })
 }
 
 /// How many memories have been kept after `at` (a stored time), in every folder together.
@@ -892,8 +928,12 @@ fn get_memory_detail(uuid: String, folder: Option<String>) -> Result<Option<Memo
         Some(id) => open_folder(&id)?,
         None => open_db()?,
     };
-    let entry = db.get_by_uuid_prefix(&uuid)?;
-    Ok(entry.map(|e| {
+    let mut entry: Vec<MemoryEntry> = db.get_by_uuid_prefix(&uuid)?.into_iter().collect();
+    db.mark_replies(&mut entry);
+    Ok(entry.pop().map(|e| {
+        let replies = e.replies;
+        let newest_reply = db.newest_reply(&e.memory_uuid).ok().flatten()
+            .map(|r| ReplyRef { uuid: r.memory_uuid, gist: r.gist, created_at: r.created_at });
         let images = db
             .images_of(&e.memory_uuid)
             .unwrap_or_default()
@@ -903,7 +943,7 @@ fn get_memory_detail(uuid: String, folder: Option<String>) -> Result<Option<Memo
                 unavailable: i.unavailable, replaced_at: i.replaced_at,
             })
             .collect();
-        MemoryDetail { images, ..map_detail(e) }
+        MemoryDetail { images, replies, newest_reply, ..map_detail(e) }
     }))
 }
 
@@ -972,6 +1012,16 @@ fn said_within(command: &std::path::Path, limit: std::time::Duration) -> Option<
         .spawn()
         .ok()?;
     let end = std::time::Instant::now() + limit;
+    // Read beside the wait, and only the line: a program left behind can hold the output
+    // open for as long as it runs, whether or not anything was said.
+    let out = child.stdout.take();
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut said = String::new();
+        let read = out.map(|o| std::io::BufReader::new(o.take(4096)).read_line(&mut said));
+        let _ = tell.send(matches!(read, Some(Ok(_))).then_some(said));
+    });
+    let said = told.recv_timeout(limit).ok().flatten();
     while child.try_wait().ok()?.is_none() {
         if std::time::Instant::now() >= end {
             let _ = child.kill();
@@ -980,11 +1030,7 @@ fn said_within(command: &std::path::Path, limit: std::time::Duration) -> Option<
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    // A line, far less than a pipe holds, so it ended without anyone reading. Only the line:
-    // the end of the output would be waited for, were a program left behind holding it.
-    let mut said = String::new();
-    std::io::BufReader::new(child.stdout.take()?.take(4096)).read_line(&mut said).ok()?;
-    Some(said)
+    said
 }
 
 /// "geniuz 5.3.0", as `geniuz --version` says it, where that is older than `window`.
@@ -1573,6 +1619,8 @@ fn map_detail(e: MemoryEntry) -> MemoryDetail {
         created_at: e.created_at,
         parent_uuid: e.parent_uuid,
         images: Vec::new(),
+        replies: 0,
+        newest_reply: None,
     }
 }
 
@@ -1634,7 +1682,7 @@ fn build_menu(app: &tauri::AppHandle, shortcuts: bool) -> tauri::Result<Menu<tau
         file_menu.append(&MenuItem::with_id(app, "menu_quit", "Quit Geniuz", true, None::<&str>)?)?;
     }
 
-    // Folders: the same order as the sidebar, with the first nine a keystroke away.
+    // Folders: by name, as the menu app has them, with the first nine a keystroke away.
     let list = list_folders();
     let folders_menu = Submenu::new(app, "Folders", true)?;
     folders_menu.append(&item("menu_new_folder", "New Folder…")?)?;
@@ -1827,6 +1875,8 @@ pub fn run() {
             servers_running,
             reopen_window,
             kept_by_day,
+            kept_by_day_in,
+            place_in_folder,
             kept_after,
             get_image,
             get_app_version,
@@ -2610,7 +2660,7 @@ mod tests {
         };
         let entry = |id: &str, score: Option<f32>, at: &str| MemoryEntry {
             memory_uuid: id.into(), gist: id.into(), created_at: at.into(), parent_uuid: None,
-            content: None, score, images: Vec::new(), images_unavailable: 0,
+            content: None, score, images: Vec::new(), images_unavailable: 0, replies: 0,
         };
         let ids = |v: &[(MemoryEntry, &Folder)]| v.iter().map(|(e, _)| e.memory_uuid.clone()).collect::<Vec<_>>();
         let (a, b) = (folder("A"), folder("B"));
@@ -3068,6 +3118,10 @@ mod tests {
             assert!(began.elapsed() < std::time::Duration::from_secs(10));
             assert_eq!(within(&program("leaves", "sleep 30 &\necho geniuz 5.3.0"), 5000).as_deref(), Some("geniuz 5.3.0\n"));
             assert!(began.elapsed() < std::time::Duration::from_secs(20), "what it left behind was waited for");
+            // Left behind with nothing said: as long as the limit, and no longer.
+            let began = std::time::Instant::now();
+            assert_eq!(within(&program("silent", "sleep 15 &"), 300), None);
+            assert!(began.elapsed() < std::time::Duration::from_secs(10), "what it left behind was waited for");
             assert_eq!(within(&dir.join("none"), 200), None);
             let _ = std::fs::remove_dir_all(&dir);
         }

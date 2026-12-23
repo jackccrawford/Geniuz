@@ -129,13 +129,26 @@ jobs:
         with:
           merge-multiple: true
 
+      # Notes a person has written stay: they were once replaced by a list of commits here.
+      - name: See whether the release has notes already
+        id: notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [ -n "$(gh release view "$GITHUB_REF_NAME" --json body --jq .body 2>/dev/null)" ]; then
+            echo "write=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "write=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Create release
         uses: softprops/action-gh-release@v3
         with:
           files: |
             geniuz-*.tar.gz
             geniuz-*.tar.gz.sha256
-          generate_release_notes: true
+          generate_release_notes: ${{ steps.notes.outputs.write }}
           # A tag like v5.0.0-rc.1 is a pre-release: "latest" and every download link stay put.
           prerelease: ${{ contains(github.ref_name, '-') }}
           make_latest: ${{ !contains(github.ref_name, '-') }}

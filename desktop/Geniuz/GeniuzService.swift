@@ -153,6 +153,8 @@ class GeniuzService: ObservableObject {
     @Published var foldersKnown: Bool = false
     private var foldersListed = false
     @Published var memoryCount: Int = 0
+    /// Whether some folder's memories couldn't be counted, so that there are more than that.
+    @Published var memoryCountIsPart = false
     /// True when the menu shows every folder's newest memories, not one folder's
     /// (`MenuRecent.showsAll`). From the folders and the pick as they are now, so the
     /// menu says what was just picked at once; the rows follow when they have been read.
@@ -202,7 +204,7 @@ class GeniuzService: ObservableObject {
     /// intentionally excluded — it lives in the popover.
     func tooltipText() -> String {
         let mem = memoryCount == 1 ? "1 memory" : "\(memoryCount) memories"
-        let head = "Geniuz · \(mem)"
+        let head = memoryCountIsPart ? "Geniuz · at least \(mem)" : "Geniuz · \(mem)"
         guard let g = recentGists.first, !g.isEmpty else { return head }
         let truncated = g.count > 100 ? String(g.prefix(100)) + "…" : g
         return "\(head)\n\(truncated)"
@@ -447,6 +449,7 @@ class GeniuzService: ObservableObject {
                 guard shown == self.shownFolderID else { return }
                 self.folderExists = folder.exists
                 self.memoryCount = folder.memories
+                self.memoryCountIsPart = folder.memoriesArePart
                 self.recentMemories = folder.recentMemories
                 self.recentGists = folder.recentGists
                 self.settleClaudeConnection(entry)
@@ -847,6 +850,7 @@ class GeniuzService: ObservableObject {
     private struct FolderInfo {
         var exists: Bool = false
         var memories: Int = 0
+        var memoriesArePart = false
         var recentMemories: [RecentMemory] = []
         var recentGists: [String] = []  // legacy, kept so existing call sites compile
     }
@@ -959,6 +963,7 @@ class GeniuzService: ObservableObject {
         var info = FolderInfo()
         info.exists = true
         info.memories = folders.reduce(0) { $0 + ($1.memories ?? 0) }
+        info.memoriesArePart = folders.contains { $0.memories == nil }
 
         let picked = MenuRecent.candidates(folders, keep: keep) { self.lastChanged($0.path) }
         let stamp = "\(keep)|" + picked.map { f in

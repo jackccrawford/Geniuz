@@ -12,7 +12,10 @@ test('a memory under another day than its own says which day it is from', () => 
   assert.equal(timeUnder(at(noon), dayKey(at(noon))), timeShort(at(noon)));
   const said = timeUnder(at(before), dayKey(at(noon)));
   assert.ok(said.endsWith(`, ${timeShort(at(before))}`), said);
-  assert.ok(said.includes(String(before.getDate())), said);
-  assert.match(timeUnder('2019-03-04 12:00:00', dayKey(at(noon))), /2019/, 'the year, where it is another');
+  // In the words and digits of whoever runs this.
+  const part = (d, of) => d.toLocaleDateString(undefined, of).match(/\p{N}+/u)[0];
+  assert.ok(said.includes(part(before, { day: 'numeric' })), said);
+  const old = new Date(now.getFullYear() - 7, 2, 4, 12);
+  assert.ok(timeUnder(at(old), dayKey(at(noon))).includes(part(old, { year: 'numeric' })), 'the year, where it is another');
   assert.equal(timeUnder('not a time', dayKey(at(noon))), '');
 });

@@ -7,44 +7,84 @@ const COUNTS = ['', 'One thing needs', 'Two things need', 'Three things need', '
 const folders = (n) => (n === 1 ? 'One folder is' : `${n} folders are`);
 /** What the list of folders says isn't well: copies it refuses, and folders it can't reach. */
 export const ofFolders = (list) => [
-  list?.blocked > 0 && { state: 'warn', says: `${folders(list.blocked)} not shown: a copy of one that is here.` },
+  list?.blocked > 0 && { state: 'warn', says: `${folders(list.blocked)} not shown: ${list.blocked === 1 ? 'a copy of one that is here' : 'copies of ones that are here'}.` },
   list?.unavailable > 0 && { state: 'warn', says: `${folders(list.unavailable)} out of reach just now.` },
   list?.unusable > 0 && { state: 'bad', says: `${folders(list.unusable)} here and can\u2019t be opened. \u201cgeniuz folder list\u201d in a terminal says why.` },
 ];
 
 /**
- * What is said of AI apps still running the Geniuz from before the last update: the
- * one at the top of the page, and the row's own words. No row where none is running.
- * Where the command itself is the older one (Linux), opening the app again changes nothing.
- * @param {{ running: number, older: number, unsure?: number, command?: string } | null} servers  null where it couldn't be read
+ * Whether two paths name the same directory, however each ends. Windows takes either
+ * slash and any capitals; a path that begins with a drive or a share is one of its.
  */
-export function ofServers(servers, isMac = false) {
-  if (!servers) return { need: null, row: { state: 'plain', says: '\u2014' } };
-  const { running, older, unsure = 0, command } = servers;
-  const all = running + unsure;
-  if (command) {
-    return {
-      need: { state: 'warn', says: `The geniuz command is ${command}, older than this window. AI apps set up with it run that one. Run the install script again to update it, then open them again.` },
-      row: all ? { state: 'warn', says: `${all === 1 ? 'One' : all}, ${unsure ? 'which may be running' : 'running'} Geniuz ${command} or older` } : null,
-    };
-  }
-  if (!all) return { need: null, row: null };
-  if (!older && !unsure) return { need: null, row: { state: 'ok', says: running === 1 ? 'One, running the installed Geniuz' : `${running}, all running the installed Geniuz` } };
-  const many = older + unsure > 1;
-  // Connections are what is counted, and one app can have two.
-  const who = many ? 'One or more AI apps that were open during the last update' : 'An AI app that was open during the last update';
-  const again = `Quit ${many ? 'each' : 'it'} and open it again when it suits you: Claude Desktop, or a Claude Code session.${
-    // macOS can keep an app running after it is quit (macOS 27): these are its Dock's own words.
-    isMac ? ' If an app\u2019s icon stays in the Dock after you quit it, Control-click it and choose Stop Running in Background first.' : ''}`;
-  const count = all === 1 ? 'One' : all;
-  const how = older === all ? `${all > 1 ? `${count}, all` : 'One,'} running the older Geniuz`
-    : unsure === all ? `${count}, which may be running the older Geniuz`
-      : older ? `${older} of ${all} ${older === 1 ? 'is' : 'are'} running the older Geniuz${unsure ? `, ${unsure} more may be` : ''}`
-        : `${unsure} of ${all} may be running the older Geniuz`;
-  return {
-    need: { state: 'warn', says: `${who} ${older ? (many ? 'are' : 'is') : 'may be'} still using the older Geniuz. ${again}` },
-    row: { state: 'warn', says: how },
+export function samePath(a, b) {
+  const windows = /^([a-z]:[\\/]|[\\/]{2})/i;
+  const tidy = (p) => {
+    const s = String(p);
+    return windows.test(s) ? s.replace(/[\\/]+/g, '\\').replace(/\\$/, '').toLowerCase() : s.replace(/\/+$/, '');
   };
+  return tidy(a) === tidy(b);
+}
+
+/** Opened again many times a day, or left open for days on purpose: never asked for. */
+const COME_AND_GO = ['Claude Code', 'Codex', 'OpenCode'];
+
+/**
+ * What is said of the AI apps that Geniuz serves: a row for each kind, and what needs
+ * doing. An app goes on running the Geniuz it was opened with, and that one goes on
+ * working. So one opened once and left (Claude Desktop, an editor) is asked for again,
+ * and a session of Claude Code, of which there can be a dozen, is not: each has the
+ * newer one when it is next opened.
+ *
+ * Claude Desktop has its row whether or not it is open, from its settings.
+ *
+ * @param {{ apps?: { name: string | null, open: number, older: number, unsure: number, older_in: string[] }[], command?: string } | null} servers  null where it couldn't be read
+ * @param {{ configured?: boolean | null, hasGeniuz?: boolean }} claude  what Claude Desktop's settings say
+ * @returns {{ needs: { state: 'warn', says: string }[], rows: { label: string, says: string, state: string, title?: string }[] }}
+ */
+export function ofApps(servers, claude, isMac = false) {
+  const needs = [];
+  const rows = [];
+  // On Linux the command and the window are installed each by itself. Where the command is
+  // the older one, opening an app again changes nothing, so no row says that it would.
+  const apps = (servers?.apps || []).map((a) => (servers.command ? { ...a, older: 0, unsure: 0, older_in: [] } : a));
+  const again = (name, older) => {
+    // macOS can keep an app running after it is quit (macOS 27): these are its Dock's own words.
+    const dock = isMac ? ' If its icon stays in the Dock after you quit it, Control-click it and choose Stop Running in Background first.' : '';
+    needs.push({ state: 'warn', says: `${name} ${older ? 'is still' : 'may still be'} using the older Geniuz. Quit it and open it again when it suits you.${dock}` });
+    return older ? 'on the older Geniuz until it is opened again' : 'maybe on the older Geniuz until it is opened again';
+  };
+
+  const desktop = apps.find((a) => a.name === 'Claude Desktop');
+  const connected = !!(claude.configured && claude.hasGeniuz);
+  if (claude.configured === null || claude.configured === undefined) rows.push({ label: 'Claude Desktop', says: '\u2014', state: 'plain' });
+  else if (connected || desktop) {
+    const late = desktop && (desktop.older || desktop.unsure) ? again('Claude Desktop', desktop.older > 0) : '';
+    rows.push({ label: 'Claude Desktop', says: late ? `Connected, ${late}` : 'Connected', state: late ? 'warn' : 'ok' });
+  } else rows.push({ label: 'Claude Desktop', says: claude.configured ? 'Not connected: Geniuz is not in its settings' : 'No Claude Desktop settings found', state: claude.configured ? 'warn' : 'none' });
+
+  // Those that come and go, then the rest by name, then what couldn't be named.
+  const place = (a) => (COME_AND_GO.includes(a.name) ? COME_AND_GO.indexOf(a.name) : a.name ? 10 : 20);
+  for (const a of apps.filter((x) => x !== desktop).sort((x, y) => place(x) - place(y) || (x.name || '').localeCompare(y.name || ''))) {
+    const late = a.older + a.unsure;
+    const calm = !a.name || COME_AND_GO.includes(a.name);
+    if (!calm) {
+      const says = late ? again(a.name, a.older > 0) : '';
+      rows.push({ label: a.name, says: says ? `Connected, ${says}` : 'Connected', state: says ? 'warn' : 'ok' });
+      continue;
+    }
+    const many = a.name ? `${a.open} open ${a.open === 1 ? 'session' : 'sessions'}` : `${a.open} connected`;
+    const next = `${a.open === 1 ? 'gets' : late === a.open ? 'each gets' : late === 1 ? '1 gets' : `${late} get`} the new version when next opened`;
+    rows.push({
+      label: a.name || 'Other AI apps', state: 'ok', says: late ? `${many} \u00b7 ${next}` : many,
+      title: a.older_in?.length ? `Opened before the last update: ${a.older_in.join(', ')}` : undefined,
+    });
+  }
+
+  if (servers?.command) {
+    needs.push({ state: 'warn', says: `The geniuz command is ${servers.command}, older than this window. AI apps set up with it run that one. Run the install script again to update it, then open them again.` });
+    rows.push({ label: 'The geniuz command', says: `${servers.command}, older than this window`, state: 'warn' });
+  }
+  return { needs, rows };
 }
 
 /**

@@ -56,6 +56,7 @@ pub fn search_across(reg: &Registry, search: &Search, window: &Window, limit: us
                     .or_else(|_| db.keyword_search_in(q, window, limit)),
             }?;
             db.mark_images(&mut entries);
+            db.mark_replies(&mut entries);
             Ok((entries, db.count_in(window)?))
         });
         match found {

@@ -1,7 +1,7 @@
 // Run from the repository root:  node --test desktop/dashboard/tests-js/*.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ofFolders, ofServers, statusSummary } from '../frontend/src/statusSummary.js';
+import { ofApps, ofFolders, samePath, statusSummary } from '../frontend/src/statusSummary.js';
 
 test('all is well only when nothing needs a look', () => {
   assert.deepEqual(statusSummary([false, null, undefined, 0, '']), { state: 'ok', head: 'Nothing needs your attention', says: [] });
@@ -16,26 +16,7 @@ test('folders the window refuses or can\'t reach are named', () => {
   assert.equal(statusSummary(ofFolders({ blocked: 0, unavailable: 0 })).state, 'ok');
   assert.equal(statusSummary(ofFolders(null)).state, 'ok');
   assert.deepEqual(statusSummary(ofFolders({ blocked: 1, unavailable: 2 })).says, ['One folder is not shown: a copy of one that is here.', '2 folders are out of reach just now.']);
-});
-
-test('AI apps still running the Geniuz from before the last update are said, and nothing else is', () => {
-  assert.deepEqual(ofServers({ running: 0, older: 0, unsure: 0 }), { need: null, row: null });
-  assert.equal(ofServers(null).row.says, '\u2014', 'what could not be read is not passed over');
-  assert.deepEqual(ofServers({ running: 3, older: 0, unsure: 0 }), { need: null, row: { state: 'ok', says: '3, all running the installed Geniuz' } });
-  assert.equal(ofServers({ running: 1, older: 0 }).row.says, 'One, running the installed Geniuz');
-  const some = ofServers({ running: 8, older: 2, unsure: 0 });
-  assert.equal(some.row.says, '2 of 8 are running the older Geniuz');
-  assert.equal(statusSummary([some.need]).head, 'One thing needs your attention');
-  assert.match(some.need.says, /^One or more AI apps .* are still using .*Quit each and open it again/);
-  assert.match(ofServers({ running: 3, older: 1, unsure: 0 }).need.says, /^An AI app .* is still using .*Quit it and open it again/);
-  const maybe = ofServers({ running: 1, older: 0, unsure: 1 });
-  assert.equal(maybe.row.state, 'warn', 'no tick while one could not be told');
-  assert.equal(maybe.row.says, '1 of 2 may be running the older Geniuz');
-  assert.match(maybe.need.says, / may be still using /);
-  assert.equal(ofServers({ running: 2, older: 1, unsure: 1 }).row.says, '1 of 3 is running the older Geniuz, 1 more may be');
-  assert.equal(ofServers({ running: 1, older: 1, unsure: 0 }).row.says, 'One, running the older Geniuz');
-  assert.equal(ofServers({ running: 2, older: 2, unsure: 0 }).row.says, '2, all running the older Geniuz');
-  assert.equal(ofServers({ running: 0, older: 0, unsure: 1 }).row.says, 'One, which may be running the older Geniuz');
+  assert.deepEqual(statusSummary(ofFolders({ blocked: 2 })).says, ['2 folders are not shown: copies of ones that are here.']);
 });
 
 test('a folder that is here and cannot be opened is said, as something wrong', () => {
@@ -44,17 +25,55 @@ test('a folder that is here and cannot be opened is said, as something wrong', (
   assert.match(says[0], /^One folder is here and can\u2019t be opened/);
 });
 
-test('a geniuz command older than the window is said, with what helps', () => {
-  const none = ofServers({ running: 0, older: 0, unsure: 0, command: '5.3.0' });
-  assert.match(none.need.says, /command is 5\.3\.0, older than this window.*install script/);
-  assert.equal(none.row, null, 'no app is running it now');
-  const one = ofServers({ running: 1, older: 0, unsure: 0, command: '5.3.0' });
-  assert.deepEqual(one.row, { state: 'warn', says: 'One, running Geniuz 5.3.0 or older' });
-  assert.equal(ofServers({ running: 1, older: 0, unsure: 0, command: null }).need, null);
+test('two spellings of one directory are the same, and two directories are not', () => {
+  assert.ok(samePath('/Users/a/.geniuz/', '/Users/a/.geniuz'));
+  assert.ok(!samePath('/Users/a/.geniuz', '/Users/A/.geniuz'), 'capitals can tell two apart here');
+  assert.ok(!samePath('/a\\b', '/a/b'), 'a backslash is a letter here');
+  assert.ok(samePath('C:\\Users\\a\\.geniuz', 'c:/users/A/.geniuz/'));
+  assert.ok(samePath('\\\\server\\share\\g', '//SERVER/share/g\\'));
+  assert.ok(!samePath('C:\\Users\\a\\.geniuz', 'D:\\Users\\a\\.geniuz'));
 });
 
-test('on a Mac, the way to end an app that stays in the background is said, in the Dock\u2019s words', () => {
-  const old = { running: 2, older: 1, unsure: 0 };
-  assert.match(ofServers(old, true).need.says, /Control-click it and choose Stop Running in Background first\.$/);
-  assert.doesNotMatch(ofServers(old).need.says, /Dock/);
+const app = (name, open, older = 0, unsure = 0, older_in = []) => ({ name, open, older, unsure, older_in });
+const there = { configured: true, hasGeniuz: true };
+
+test('each kind of AI app has a row, and nothing needs doing when all is well', () => {
+  assert.deepEqual(ofApps({ apps: [] }, there), { needs: [], rows: [{ label: 'Claude Desktop', says: 'Connected', state: 'ok' }] });
+  const { needs, rows } = ofApps({ apps: [app(null, 1), app('Cursor', 1), app('Claude Code', 7), app('Claude Desktop', 1), app('Codex', 1)] }, there);
+  assert.deepEqual(needs, []);
+  assert.deepEqual(rows.map((r) => `${r.label}: ${r.says} [${r.state}]`),
+    ['Claude Desktop: Connected [ok]', 'Claude Code: 7 open sessions [ok]', 'Codex: 1 open session [ok]', 'Cursor: Connected [ok]', 'Other AI apps: 1 connected [ok]']);
+});
+
+test('sessions of Claude Code are not asked for again', () => {
+  const says = (...a) => { const { needs, rows } = ofApps({ apps: [app('Claude Code', ...a)] }, there); assert.deepEqual(needs, []); assert.equal(rows[1].state, 'ok'); return rows[1]; };
+  assert.equal(says(7, 6).says, '7 open sessions \u00b7 6 get the new version when next opened');
+  assert.equal(says(6, 6).says, '6 open sessions \u00b7 each gets the new version when next opened');
+  assert.equal(says(1, 1).says, '1 open session \u00b7 gets the new version when next opened');
+  assert.equal(says(3, 0, 1, ['garden']).title, 'Opened before the last update: garden');
+});
+
+test('an app that is opened once and left is asked for', () => {
+  const { needs, rows } = ofApps({ apps: [app('Claude Desktop', 1, 1), app('Cursor', 1, 0, 1)] }, there, true);
+  assert.deepEqual(rows.map((r) => r.state), ['warn', 'warn']);
+  assert.equal(rows[0].says, 'Connected, on the older Geniuz until it is opened again');
+  assert.match(needs[0].says, /^Claude Desktop is still using the older Geniuz\. Quit it and open it again when it suits you\. If its icon stays in the Dock/);
+  assert.match(needs[1].says, /^Cursor may still be using the older Geniuz\./);
+  assert.ok(!/Dock/.test(ofApps({ apps: [app('Claude Desktop', 1, 1)] }, there).needs[0].says), 'the Dock is the Mac\u2019s');
+});
+
+test('Claude Desktop is told from its settings, open or not', () => {
+  const row = (claude, servers = { apps: [] }) => { const r = ofApps(servers, claude).rows[0]; return `${r.says} [${r.state}]`; };
+  assert.equal(row({ configured: true, hasGeniuz: false }), 'Not connected: Geniuz is not in its settings [warn]');
+  assert.equal(row({ configured: false }), 'No Claude Desktop settings found [none]');
+  assert.equal(row({ configured: null }), '\u2014 [plain]');
+  assert.equal(row(there, null), 'Connected [ok]', 'where the programs running can\u2019t be read');
+});
+
+test('where the command itself is older, that is what is said', () => {
+  const { needs, rows } = ofApps({ apps: [app('Claude Desktop', 1, 1), app('Claude Code', 2, 2)], command: '5.3.0' }, there);
+  assert.equal(needs.length, 1);
+  assert.deepEqual(rows.map((r) => r.says), ['Connected', '2 open sessions', '5.3.0, older than this window'], 'opening them again would change nothing');
+  assert.match(needs[0].says, /^The geniuz command is 5\.3\.0, older than this window\..*install script/);
+  assert.equal(rows.at(-1).state, 'warn');
 });

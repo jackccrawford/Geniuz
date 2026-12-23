@@ -50,6 +50,8 @@ function gistHtml(gist) {
  */
 export function replyTo({ uuid, folder, gist }) {
   writeDraft({ ...readDraft(), folder, replyTo: { uuid, folder, gist }, asReply: true });
+  // A reply goes where the memory is, whatever folder was asked for before it.
+  askedFolder = null;
   // Keep may be the page underneath, which going to it doesn't draw again.
   takeReply?.({ uuid, folder, gist });
   navigate('remember');
@@ -572,8 +574,9 @@ export async function mount(container) {
   // Unless a folder was just chosen for it from that folder's own menu: the words of
   // the draft stay, and the folder they go to is the one asked for.
   takeAsked = () => {
-    // A page no longer on screen leaves what was asked to the one drawn next.
-    if (!form.isConnected) return;
+    // A page no longer on screen leaves what was asked to the one drawn next. While a keep
+    // has these words, the folder it was pressed for stands, and what was asked waits.
+    if (!form.isConnected || keeping) return;
     const to = askedFolder;
     askedFolder = null;
     if (!to || !folderSelect || !folders.some((f) => f.uuid === to)) return;
@@ -679,6 +682,7 @@ export async function mount(container) {
       contentInput.readOnly = false;
       submitBtn.textContent = 'Keep';
       cancelBtn.disabled = false;
+      takeAsked(); // a folder asked for meanwhile
     };
     try {
       const chosen = chosenFolder();
@@ -723,8 +727,9 @@ export async function mount(container) {
       clearDraft();
       // The folder on screen now: another can have been shown since this page opened.
       const onScreen = (getState().folders?.folders || []).find((f) => f.current)?.uuid || shown?.uuid;
-      if (chosen && chosen !== onScreen) {
-        // It went elsewhere, so the list here won't show it. Say so, and stay.
+      if ((chosen && chosen !== onScreen) || askedFolder) {
+        // It went elsewhere, so the list here won't show it; or Keep was asked for again,
+        // for another folder, while this was being kept. Say so, and stay.
         const name = folders.find((f) => f.uuid === chosen)?.name || 'that folder';
         sayDone(status, `Kept in ${name} · ${shortUuid}${answered}`);
         gistInput.value = '';

@@ -1,7 +1,8 @@
 // status.js — Status surface in Tool register.
 //
-// Four sections, each saying what it is about: all the folders together, the one
-// last open, Claude Desktop, and this copy of Geniuz.
+// What can be well or unwell comes first, so that it is seen without scrolling: the AI
+// apps that use Geniuz, a line for each kind, and this copy of it. Then the facts: all
+// the folders together, the one last open, and where Claude Desktop's settings are.
 // Each section uses .status-section / .status-row primitives from styles.css.
 // A dot is a judgement (ok/warn/bad), so only a row that can be well or unwell has
 // one: a count, a size or a path is a fact and has none. The one action here is
@@ -12,7 +13,7 @@ import * as fmt from '../format.js';
 import { getState } from '../store.js';
 import { noFoldersPage } from '../components/noFolders.js';
 import { OUTDATED, outdatedAdvice } from '../outdated.js';
-import { ofFolders, ofServers, statusSummary } from '../statusSummary.js';
+import { ofApps, ofFolders, samePath, statusSummary } from '../statusSummary.js';
 
 // How often the page looks again whether an AI app still runs the older Geniuz: it is
 // what is kept open while that is put right.
@@ -128,31 +129,6 @@ export async function mount(container, { over = null } = {}) {
     ...(only ? where : [row('Size on disk', size(folderBytes), 'plain')]),
   ]));
 
-  // ---- Claude Desktop --------------------------------------------------------------
-  // No settings file is not a fault: Claude Desktop may not be on this computer.
-  const connected = cdConfigured && cdHasGeniuz;
-  const claudeRows = [
-    row('Geniuz in Claude Desktop',
-      cdConfigured === null || cdConfigured === undefined ? '—'
-        : connected ? 'Connected'
-        : cdConfigured ? 'Not connected: Geniuz is not in its settings'
-        : 'No Claude Desktop settings found',
-      connected ? 'ok' : cdConfigured ? 'warn' : 'none'),
-  ];
-  // The entry can name a data directory of its own. Claude's Geniuz then keeps and
-  // finds there, and when that is not the directory this window shows, what Claude
-  // keeps will not appear here: say so, since nothing else would.
-  if (connected && cdHome) {
-    const same = dataDir && samePath(cdHome, dataDir);
-    claudeRows.push(row(
-      'Data location Claude is given',
-      same ? escapeHtml(cdHome) : `${escapeHtml(cdHome)} · not the one this window shows`,
-      same ? 'plain' : 'warn',
-    ));
-  }
-  claudeRows.push(row('Settings file', cdPath ? mono(cdPath) : '—', 'plain'));
-  body.appendChild(section('Claude Desktop', claudeRows));
-
   // ---- Version section -----------------------------------------------------
   // The menu-bar app checks for releases; this shows its last answer. The one
   // action on this page: a newer release opens in the browser.
@@ -161,13 +137,15 @@ export async function mount(container, { over = null } = {}) {
     api.getUpdate().catch(() => null),
     api.serversRunning().catch(() => null),
   ]);
-  const apps = ofServers(servers, /Mac/.test(navigator.platform));
+  const connected = cdConfigured && cdHasGeniuz;
+  const apps = ofApps(servers, { configured: cdConfigured, hasGeniuz: cdHasGeniuz }, /Mac/.test(navigator.platform));
+  const appsSection = section('AI apps', apps.rows.map((a) => row(a.label, a.title ? `<span title="${escapeHtml(a.title)}">${escapeHtml(a.says)}</span>` : escapeHtml(a.says), a.state)));
   const update = checked?.newer || null;
   const when = checked?.checked_at ? new Date(checked.checked_at) : null;
   const lastCheck = when && !isNaN(when) ? when.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : null;
   // A newer Geniuz installed while this window was open: the window is still the
   // older one, and would otherwise call itself up to date.
-  const stale = !!status?.replaced_since_start;
+  const stale = !!status?.replaced_since_start || !!getState().outdated;
   const versionSection = section('This copy of Geniuz', [
     row('Version',
       stale
@@ -177,26 +155,34 @@ export async function mount(container, { over = null } = {}) {
     update
       ? row('Update available', `${escapeHtml(update.version)} · <button type="button" class="status-row__link" data-update>Download</button>`, 'warn')
       : row('Updates', lastCheck ? `Up to date (checked ${escapeHtml(lastCheck)})` : document.documentElement.classList.contains('os-mac') ? 'Not checked yet · the menu bar app checks' : 'Not checked yet', lastCheck ? 'ok' : 'none'),
-    apps.row && row('Connections from AI apps', escapeHtml(apps.row.says), apps.row.state),
-  ].filter(Boolean));
+  ]);
   versionSection.querySelector('[data-update]')?.addEventListener('click', () => {
     api.openUpdate().catch((e) => console.error('[geniuz] opening the update failed:', e));
   });
-  body.appendChild(versionSection);
+  body.prepend(appsSection, versionSection);
+
+  // The entry can name a data directory of its own. Claude's Geniuz then keeps and
+  // finds there, and when that is not the directory this window shows, what Claude
+  // keeps will not appear here: say so, since nothing else would.
+  const same = dataDir && cdHome && samePath(cdHome, dataDir);
+  body.appendChild(section('Claude Desktop\u2019s settings', [
+    row('Settings file', cdPath ? mono(cdPath) : '\u2014', 'plain'),
+    connected && cdHome && row('Data location it is given', same ? escapeHtml(cdHome) : `${escapeHtml(cdHome)} · not the one this window shows`, same ? 'plain' : 'warn'),
+  ].filter(Boolean)));
 
   // ---- The page in one line -------------------------------------------------
-  const unread = [memCount, embCount, dataBytes, only ? 0 : folderBytes, folders].some((x) => x === null || x === undefined);
+  const unread = [memCount, embCount, dataBytes, only ? 0 : folderBytes, folders, servers].some((x) => x === null || x === undefined);
   const { state, head, says } = statusSummary([
     (indexedDot === 'warn' || indexedDot === 'bad') && {
       state: indexedDot,
       says: `${fmt.number(wait)} ${wait === 1 ? 'memory' : 'memories'} in ${folder?.name || 'this folder'} can't be found by meaning yet, only by words.`,
     },
     !embedModel && !!embCount && { state: 'warn', says: 'The model that finds by meaning isn\u2019t known.' },
-    cdConfigured && !cdHasGeniuz && { state: 'warn', says: 'Claude Desktop is here, and Geniuz isn\u2019t in its settings.' },
+    cdConfigured && !cdHasGeniuz && !apps.rows.some((a) => a.label === 'Claude Desktop' && a.state === 'ok') && { state: 'warn', says: 'Claude Desktop is here, and Geniuz isn\u2019t in its settings.' },
     connected && cdHome && !(dataDir && samePath(cdHome, dataDir)) && { state: 'warn', says: 'Claude Desktop is given another data location than the one this window shows.' },
     stale ? { state: 'warn', says: `${OUTDATED} ${outdatedAdvice(/Mac/.test(navigator.platform))}` }
       : update && { state: 'warn', says: `Geniuz ${update.version} is available.` },
-    apps.need,
+    ...apps.needs,
     ...ofFolders(getState().folders),
     unread && { state: 'warn', says: 'Some of what is below couldn\u2019t be read just now.' },
   ]);
@@ -221,12 +207,18 @@ export async function mount(container, { over = null } = {}) {
     if (read === false) known = ''; // so that the next look asks again
     if (root.isConnected) start();
   }); };
-  const live = (f) => () => { if (root.isConnected) f(); else stop(); };
+  const live = (f) => (ev) => { if (root.isConnected) f(ev); else stop(); };
   const onOutdated = live(again);
   const onFocus = live(again);
+  // The counts the sidebar follows: the totals here are of the same folders.
+  const onCounts = live((ev) => {
+    const now = (ev.detail || []).reduce((sum, f) => sum + (Number(f.memories) || 0), 0);
+    if (allMemories !== null && now !== allMemories) again();
+  });
   let timer = null;
   const start = () => {
     if (!stale) document.addEventListener('geniuz:outdated', onOutdated);
+    document.addEventListener('geniuz:folder-counts', onCounts);
     window.addEventListener('focus', onFocus);
     timer = setInterval(live(async () => {
       if (document.hidden || looking) return;
@@ -241,6 +233,7 @@ export async function mount(container, { over = null } = {}) {
   };
   const stop = () => {
     document.removeEventListener('geniuz:outdated', onOutdated);
+    document.removeEventListener('geniuz:folder-counts', onCounts);
     window.removeEventListener('focus', onFocus);
     clearInterval(timer);
     timer = null;
@@ -280,12 +273,6 @@ function row(label, valueHtml, dotState) {
       <span class="${dotClass}"${said ? ` role="img" aria-label="${said}"` : ''}></span>
     </div>
   `;
-}
-
-/** Two paths that name the same directory, however each ends. */
-function samePath(a, b) {
-  const tidy = (p) => String(p).replace(/[\\/]+$/, '');
-  return tidy(a) === tidy(b);
 }
 
 function escapeHtml(s) {

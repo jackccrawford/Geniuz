@@ -101,6 +101,16 @@ export function keptByDay(days = 372) {
   return invoke('kept_by_day', { days });
 }
 
+/** The same for one folder: [{ date, count }]. */
+export function keptByDayIn(folder, days = 372) {
+  return invoke('kept_by_day_in', { folder, days });
+}
+
+/** How many memories a folder holds that were kept after `at` (a stored time), and how many in all: { after, total }. */
+export function placeInFolder(folder, at) {
+  return invoke('place_in_folder', { folder, at });
+}
+
 /** How many memories have been kept after `at` (a memory's `created_at`), in every folder together. */
 export function keptAfter(at) {
   return invoke('kept_after', { at });

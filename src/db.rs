@@ -68,6 +68,9 @@ const WORD_SHARE: f32 = 0.5;
 /// found by its words meanwhile, and made again by backfill.
 const VECTOR_BYTES: usize = crate::embedding::EMBEDDING_DIM * 4;
 
+/// How many memories are asked about in one query: SQLite takes 32,766 values at most.
+const AT_ONCE: usize = 10_000;
+
 /// The most time one search spends making gist vectors for older memories.
 const GIST_FILL_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
 
@@ -85,7 +88,7 @@ const GIST_FILL_BUDGET: std::time::Duration = std::time::Duration::from_millis(1
 /// Lower case alone is not the whole of it. A few letters have no capital of their own
 /// and are written with two: "straße" is "STRASSE" in capitals, so the sharp s folds to
 /// "ss". The Turkish capital İ folds to a plain i, which is what "istanbul" is typed
-/// with. And the joined letters a page set in type can hold (ﬁ, ﬂ and their kin) fold
+/// with. The long s (ſ) of old print is an s. And the joined letters a page set in type can hold (ﬁ, ﬂ and their kin) fold
 /// to the letters they join.
 ///
 /// What it does not do: an accent is part of a letter here, so "elan" does not find
@@ -105,6 +108,7 @@ pub(crate) fn fold(text: &str) -> String {
         }
         match c {
             'ς' => out.push('σ'),
+            'ſ' => out.push('s'),
             'ß' | 'ẞ' => out.push_str("ss"),
             'İ' => out.push('i'),
             'ﬀ' => out.push_str("ff"),
@@ -127,11 +131,11 @@ fn holds_any_sql(text: &str, terms: usize) -> String {
     format!("holds_any({text}, {})", words.join(", "))
 }
 
-/// The words of a text as word search compares them: lower case, split at anything
+/// The words of a text as word search compares them: folded (see [`fold`]), split at anything
 /// that isn't a letter or digit (so `belief_loop_attack` is three words), single
 /// characters dropped.
 fn words_of(text: &str) -> Vec<String> {
-    text.to_lowercase()
+    fold(text)
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.chars().count() > 1)
         .map(String::from)
@@ -632,7 +636,7 @@ impl DatabaseManager {
                 memory_uuid: uuid, gist: row.get(1)?, created_at: row.get(2)?,
                 parent_uuid: display_parent, content: None, score: None,
                 images: Vec::new(),
-                images_unavailable: 0,
+                images_unavailable: 0, replies: 0,
             })
         }).map_err(|e| format!("Query failed: {}", e))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
@@ -660,7 +664,7 @@ impl DatabaseManager {
                 memory_uuid: uuid, gist: row.get(1)?, created_at: row.get(2)?,
                 parent_uuid: display_parent, content: None, score: None,
                 images: Vec::new(),
-                images_unavailable: 0,
+                images_unavailable: 0, replies: 0,
             })
         }).map_err(|e| format!("Query failed: {}", e))?;
 
@@ -686,7 +690,7 @@ impl DatabaseManager {
                 memory_uuid: uuid, gist: row.get(1)?, created_at: row.get(2)?,
                 parent_uuid: display_parent, content: row.get(4)?, score: None,
                 images: Vec::new(),
-                images_unavailable: 0,
+                images_unavailable: 0, replies: 0,
             })
         }).map_err(|e| format!("Query failed: {}", e))?;
 
@@ -760,7 +764,7 @@ impl DatabaseManager {
                 memory_uuid: uuid.clone(), gist: row.get(1)?, created_at,
                 parent_uuid: parent.filter(|p| p != &uuid), content: row.get(4)?, score: None,
                 images: Vec::new(),
-                images_unavailable: 0,
+                images_unavailable: 0, replies: 0,
             }))
         }).map_err(|e| format!("Query failed: {}", e))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
@@ -798,7 +802,7 @@ impl DatabaseManager {
                 content: row.get(4).map_err(|e| e.to_string())?,
                 score: None,
                 images: Vec::new(),
-                images_unavailable: 0,
+                images_unavailable: 0, replies: 0,
             }))
         } else {
             Ok(None)
@@ -900,7 +904,7 @@ impl DatabaseManager {
                 memory_uuid: uuid, gist: row.get(1)?, created_at: row.get(2)?,
                 parent_uuid: display_parent, content: None, score: None,
                 images: Vec::new(),
-                images_unavailable: 0,
+                images_unavailable: 0, replies: 0,
             })
         }).map_err(|e| format!("Query failed: {}", e))?;
 
@@ -997,7 +1001,7 @@ impl DatabaseManager {
                 memory_uuid: r.memory_uuid, gist: r.gist, created_at: r.created_at,
                 parent_uuid: None, content: None, score: Some(r.score),
                 images: Vec::new(),
-                images_unavailable: 0,
+                images_unavailable: 0, replies: 0,
             }).collect();
 
         // The embedding cache carries no lineage, so semantic hits came back
@@ -1272,7 +1276,7 @@ impl DatabaseManager {
                 created_at: row.get(2).map_err(|e| e.to_string())?,
                 parent_uuid: display_parent, content: None, score: None,
                 images: Vec::new(),
-                images_unavailable: 0,
+                images_unavailable: 0, replies: 0,
             }, n));
         }
         // All of them: the caller orders them by names held, then by meaning, and
@@ -1323,7 +1327,7 @@ impl DatabaseManager {
                 memory_uuid: uuid, gist: row.get(1)?, created_at: row.get(2)?,
                 parent_uuid: display_parent, content: None, score: None,
                 images: Vec::new(),
-                images_unavailable: 0,
+                images_unavailable: 0, replies: 0,
             })
         }).map_err(|e| format!("Query failed: {}", e))?;
 
@@ -1352,7 +1356,7 @@ impl DatabaseManager {
                     memory_uuid: uuid, gist: row.get(1)?, created_at: row.get(2)?,
                     parent_uuid: display_parent, content: None, score: None,
                     images: Vec::new(),
-                    images_unavailable: 0,
+                    images_unavailable: 0, replies: 0,
                 })
             },
         ).optional().map_err(|e| format!("Query failed: {}", e))?;
@@ -1374,7 +1378,8 @@ impl DatabaseManager {
         let conn = self.conn()?;
         // One character more than is shown, so that a cut can be told from the whole.
         let mut stmt = conn.prepare(&format!(
-            "SELECT memory_uuid, {gist} AS gist, created_at, parent_uuid, substr({content}, 1, ?2)
+            "SELECT CAST(memory_uuid AS TEXT), {gist} AS gist, COALESCE(CAST(created_at AS TEXT), ''),
+                    CAST(parent_uuid AS TEXT), substr({content}, 1, ?2)
              FROM memories
              WHERE (?3 IS NULL OR created_at <= ?3) AND (?4 IS NULL OR created_at >= ?4)
              ORDER BY created_at DESC, rowid DESC LIMIT ?1"
@@ -1387,7 +1392,7 @@ impl DatabaseManager {
                 parent_uuid: parent.filter(|p| p != &uuid),
                 memory_uuid: uuid, gist: row.get(1)?, created_at: row.get(2)?,
                 content: text.map(|t| if t.chars().count() > words { t.chars().take(words).collect::<String>() + "…" } else { t }),
-                score: None, images: Vec::new(), images_unavailable: 0,
+                score: None, images: Vec::new(), images_unavailable: 0, replies: 0,
             })
         }).map_err(|e| format!("Query failed: {}", e))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
@@ -1566,7 +1571,7 @@ impl DatabaseManager {
                 content: row.get(4)?,
                 score: None,
                 images: Vec::new(),
-                images_unavailable: 0,
+                images_unavailable: 0, replies: 0,
             })
         }).map_err(|e| format!("Query failed: {}", e))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
@@ -1619,7 +1624,7 @@ impl DatabaseManager {
                 memory_uuid: uuid, gist: row.get(1)?, created_at: row.get(2)?,
                 parent_uuid: display_parent, content: None, score: None,
                 images: Vec::new(),
-                images_unavailable: 0,
+                images_unavailable: 0, replies: 0,
             })
         }).map_err(|e| format!("Query failed: {}", e))?
             .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
@@ -2034,6 +2039,11 @@ impl MemoryEntry {
         format!("{}{}", self.image_mark(), self.unavailable_note())
     }
 
+    /// " · 2 replies", or nothing.
+    pub fn reply_mark(&self) -> String {
+        if self.replies == 0 { String::new() } else { format!(" · {}", crate::dig::count(self.replies, "reply", "replies")) }
+    }
+
     /// " · 1 image unavailable", or nothing.
     pub fn unavailable_note(&self) -> String {
         match self.images_unavailable {
@@ -2081,9 +2091,12 @@ impl DatabaseManager {
     /// Fill in `images` for these memories: one query for the lot. A folder
     /// with no image tables (opened read-only by an older file) leaves them empty.
     pub fn mark_images(&self, entries: &mut [MemoryEntry]) {
-        if entries.is_empty() {
-            return;
+        for some in entries.chunks_mut(AT_ONCE) {
+            self.mark_images_of(some);
         }
+    }
+
+    fn mark_images_of(&self, entries: &mut [MemoryEntry]) {
         // A file with no image tables has no images: quiet. Anything else that goes
         // wrong is said, so attachments are never hidden without a word.
         let complain = |what: &dyn std::fmt::Display| {
@@ -2112,6 +2125,64 @@ impl DatabaseManager {
         for e in entries.iter_mut() {
             (e.images, e.images_unavailable) = by.remove(&e.memory_uuid).unwrap_or_default();
         }
+    }
+
+    /// Fill in `replies` for these memories.
+    pub fn mark_replies(&self, entries: &mut [MemoryEntry]) {
+        let by = self.reply_counts(entries.iter().map(|e| e.memory_uuid.as_str()));
+        for e in entries.iter_mut() {
+            e.replies = by.get(&e.memory_uuid).copied().unwrap_or(0);
+        }
+    }
+
+    /// How many memories answer each of these directly, by full ID; one with none is left
+    /// out. Where it can't be read, that is said and nothing is counted.
+    pub fn reply_counts<'a>(&self, ids: impl Iterator<Item = &'a str>) -> std::collections::HashMap<String, usize> {
+        let mut ids: Vec<&str> = ids.collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut by = std::collections::HashMap::new();
+        for some in ids.chunks(AT_ONCE) {
+            let read = || -> Result<Vec<(String, usize)>, String> {
+                let conn = self.conn()?;
+                let marks = vec!["?"; some.len()].join(",");
+                // (A root can be stored as its own parent; that is no reply.)
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT parent_uuid, COUNT(*) FROM memories \
+                     WHERE parent_uuid IN ({marks}) AND memory_uuid <> parent_uuid GROUP BY parent_uuid"
+                )).map_err(|e| e.to_string())?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(some), |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))
+                    .map_err(|e| e.to_string())?;
+                Ok(rows.flatten().collect())
+            };
+            match read() {
+                Ok(some) => by.extend(some),
+                Err(e) => { eprintln!("[geniuz] Couldn't read which memories have replies: {}", e); break; }
+            }
+        }
+        by
+    }
+
+    /// The newest memory that answers this one directly, by its full ID. It may have been
+    /// answered in turn, and says so.
+    pub fn newest_reply(&self, memory_uuid: &str) -> Result<Option<MemoryEntry>, String> {
+        let gist = gist_sql("payload", 200);
+        let found = self.conn()?.query_row(
+            &format!("SELECT CAST(memory_uuid AS TEXT), {gist}, COALESCE(CAST(created_at AS TEXT), '') FROM memories
+                       WHERE parent_uuid = ?1 AND memory_uuid <> ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1"),
+            [memory_uuid],
+            |row| Ok(MemoryEntry {
+                memory_uuid: row.get(0)?, gist: row.get(1)?, created_at: row.get(2)?,
+                parent_uuid: Some(memory_uuid.to_string()), content: None, score: None,
+                images: Vec::new(), images_unavailable: 0, replies: 0,
+            }),
+        ).optional().map_err(|e| format!("Query failed: {}", e))?;
+        Ok(found.map(|r| {
+            let mut one = [r];
+            self.mark_replies(&mut one);
+            let [r] = one;
+            r
+        }))
     }
 
     /// The images a memory shows, in order, without their bytes.
@@ -2293,6 +2364,10 @@ pub struct MemoryEntry {
     /// How many images it showed that are no longer kept. Left out of list lines;
     /// said, without more, where the memory itself is opened.
     pub images_unavailable: u32,
+    /// How many memories answer it directly. Filled by `mark_replies`, for lists that
+    /// don't show the thread itself: a memory can't be changed, so what puts it right is
+    /// a reply, and whoever finds the old one has to be told there is one.
+    pub replies: usize,
 }
 
 /// One memory's row as it is stored: see [`DatabaseManager::stored`].
@@ -3005,6 +3080,57 @@ mod tests {
         assert_eq!(found("élan"), 0, "that one has its vector, and is found by meaning");
     }
 
+    /// A memory says how many answer it, and which answered last; a root stored as its own
+    /// parent has not answered itself, and an answer to an answer is not one to the first.
+    #[test]
+    fn a_memory_says_what_answers_it() {
+        let (db, _dir) = fresh_db();
+        let first = insert(&db, "the door is blue", Some("door"), None);
+        let one = insert(&db, "it is green", Some("a correction"), Some(&first));
+        let two = insert(&db, "since May", Some("since when"), Some(&first));
+        insert(&db, "why May", Some("why"), Some(&two));
+        let whole = |short: &str| db.get_by_uuid_prefix(short).unwrap().unwrap();
+        let mut all = vec![whole(&first), whole(&one), whole(&two)];
+        db.mark_replies(&mut all);
+        assert_eq!(all.iter().map(|e| e.replies).collect::<Vec<_>>(), [2, 0, 1]);
+        assert_eq!((all[0].reply_mark(), all[1].reply_mark(), all[2].reply_mark()), (" · 2 replies".into(), String::new(), " · 1 reply".into()));
+        // Kept in one second, the one kept last is the newest.
+        assert_eq!(db.newest_reply(&all[0].memory_uuid).unwrap().unwrap().memory_uuid, all[2].memory_uuid);
+        assert!(db.newest_reply(&all[1].memory_uuid).unwrap().is_none());
+        assert_eq!(db.newest_reply(&whole(&first).memory_uuid).unwrap().unwrap().replies, 1, "the newest has been answered itself");
+        // A root is stored as its own parent, and is not its own answer.
+        let alone = whole(&insert(&db, "nobody answered", Some("alone"), None));
+        assert_eq!(db.stored(&alone.memory_uuid).unwrap().unwrap().parent_uuid.as_deref(), Some(alone.memory_uuid.as_str()));
+        assert!(db.newest_reply(&alone.memory_uuid).unwrap().is_none());
+        // More of them than one query takes.
+        let mut many = vec![alone; 2 * AT_ONCE + 1];
+        many.push(whole(&first));
+        for (i, e) in many.iter_mut().enumerate().take(2 * AT_ONCE + 1) { e.memory_uuid = format!("{i:036}"); }
+        db.mark_replies(&mut many);
+        db.mark_images(&mut many);
+        assert_eq!((many[0].replies, many.last().unwrap().replies), (0, 2));
+        db.mark_replies(&mut []);
+        // An answer whose time some other program stored as bytes is still an answer.
+        db.conn().unwrap().execute(
+            "INSERT INTO memories (memory_uuid, payload, created_at, parent_uuid) VALUES ('B17E5000-0000-4000-8000-000000000002', '{\"gist\":\"odd\",\"content\":\"o\"}', CAST('2999-01-01 00:00:00' AS BLOB), ?1)",
+            [&all[1].memory_uuid]).unwrap();
+        assert_eq!(db.newest_reply(&all[1].memory_uuid).unwrap().unwrap().gist, "odd");
+    }
+
+    /// One row whose ID or time was stored as bytes by some other program must not take
+    /// the folder's newest from a list.
+    #[test]
+    fn the_newest_are_read_past_a_row_stored_as_bytes() {
+        let (db, _dir) = fresh_db();
+        insert(&db, "plain words", Some("plain"), None);
+        db.conn().unwrap().execute(
+            "INSERT INTO memories (memory_uuid, payload, created_at) VALUES (CAST('B17E5000-0000-4000-8000-000000000001' AS BLOB), '{\"gist\":\"bytes\",\"content\":\"b\"}', CAST('2026-01-01 00:00:00' AS BLOB))", [],
+        ).unwrap();
+        let all = db.newest_with_words(10, None, None, 100).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().any(|m| m.memory_uuid.starts_with("B17E5000") && m.created_at == "2026-01-01 00:00:00"));
+    }
+
     #[test]
     fn folding_is_the_same_wherever_a_word_stands() {
         assert_eq!(fold("Über ÉLAN Москва"), "über élan москва");
@@ -3025,6 +3151,7 @@ mod tests {
         assert_eq!(fold("Straße"), fold("STRASSE"));
         assert_eq!(fold("STRAẞE"), "strasse");
         assert_eq!(fold("İstanbul"), "istanbul");
+        assert_eq!(fold("Congreſs"), "congress");
         assert_eq!(fold("the ﬁrst ﬂoor oﬃce"), "the first floor office");
         // And what it leaves alone, so nobody takes it for more than it is: an accent is
         // part of the letter, and a letter in two characters is not the one in one.
@@ -3989,6 +4116,9 @@ mod tests {
         assert!(*held > 0.0 && *held < 1.0, "{held}");
         assert_eq!(db.word_cover("tailscale", &Window::all()).unwrap().values().next().copied(), Some(1.0));
         assert!(db.word_cover("zebra", &Window::all()).unwrap().is_empty());
+        // In whichever capitals, as word search has it.
+        db.keep_with_backend("the road is closed", "Hauptstraße", None, Some(&MockBackend)).unwrap();
+        assert_eq!(db.word_cover("HAUPTSTRASSE", &Window::all()).unwrap().len(), 1);
     }
 
     #[test]

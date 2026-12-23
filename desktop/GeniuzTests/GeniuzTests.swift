@@ -380,6 +380,13 @@ struct MenuRecentTests {
         #expect(ids(MenuRecent.candidates(folders, keep: 9, modified: never)) == ["B", "D", "C", "A"])
     }
 
+    @Test func foldersWrittenInTheLastOnesSecondAreTakenToo() {
+        let folders = [folder("A", written: "2026-12-20 10:00:00"), folder("B", written: "2026-12-19 10:00:00"),
+                       folder("C", written: "2026-12-19 10:00:00"), folder("D", written: "2026-12-18 10:00:00")]
+        #expect(ids(MenuRecent.candidates(folders, keep: 2, modified: never)) == ["A", "B", "C"])
+        #expect(ids(MenuRecent.candidates(folders, keep: 1, modified: never)) == ["A"])
+    }
+
     @Test func aFolderWhoseFileChangedSinceTheListIsTakenToo() {
         // The list says A and B were written last; C's file has changed since the list was read.
         let folders = [folder("A", written: "2026-12-20 10:00:00"), folder("B", written: "2026-12-19 10:00:00"),

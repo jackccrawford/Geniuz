@@ -188,9 +188,17 @@ export async function openFacePicker(folder, anchor, { opener = anchor, onChange
 
   // ---- Keeping -----------------------------------------------------------------
   let keeping = 0;
-  /** Keep a face, a colour, or both (null leaves one as it is), then show what the folder holds. */
-  async function keep(face, tint, from) {
+  let before = Promise.resolve();
+  /**
+   * Keep a face, a colour, or both (null leaves one as it is), then show what the folder
+   * holds. One at a time, in the order they were chosen: the last chosen is the one kept.
+   */
+  function keep(face, tint, from) {
     const mine = (keeping += 1);
+    before = before.then(() => keepNow(mine, face, tint, from));
+    return before;
+  }
+  async function keepNow(mine, face, tint, from) {
     say('');
     try {
       const list = await api.setFolderLook(now.uuid, face, tint);

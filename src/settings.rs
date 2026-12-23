@@ -189,7 +189,7 @@ impl Settings {
         };
         let saved = write(f)
             .map_err(|e| format!("write {}: {}", tmp.display(), e))
-            .and_then(|()| fs::rename(&tmp, path).map_err(|e| format!("rename {} -> {}: {}", tmp.display(), path.display(), e)));
+            .and_then(|()| crate::rename_over(&tmp, path).map_err(|e| format!("rename {} -> {}: {}", tmp.display(), path.display(), e)));
         if saved.is_err() {
             let _ = fs::remove_file(&tmp);
         }
@@ -343,6 +343,33 @@ mod tests {
             }
         });
         Settings::load_strict_from(&path).expect("the file the saves left");
+    }
+
+    /// On Windows a file another program has open can't be replaced: a save waits for it
+    /// to be let go, and says so where it isn't.
+    #[test]
+    fn a_save_waits_for_a_program_that_has_the_file_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        Settings::default().save_to(&path).unwrap();
+        let changed = Settings { recent_memories_count: 9, ..Settings::default() };
+        let hold = |for_ms: u64| {
+            #[allow(unused_mut)]
+            let mut how = std::fs::OpenOptions::new();
+            how.read(true);
+            #[cfg(windows)]
+            std::os::windows::fs::OpenOptionsExt::share_mode(&mut how, 1); // others may read
+            let open = how.open(&path).unwrap();
+            std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(for_ms)); drop(open); })
+        };
+        let held = hold(300);
+        changed.save_to(&path).unwrap();
+        held.join().unwrap();
+        assert_eq!(Settings::load_strict_from(&path).unwrap().recent_memories_count, 9);
+        let held = hold(2500);
+        assert_eq!(Settings::default().save_to(&path).is_err(), cfg!(windows));
+        held.join().unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "a temporary file was left");
     }
 
     #[test]

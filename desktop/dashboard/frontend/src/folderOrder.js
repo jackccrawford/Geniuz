@@ -2,8 +2,11 @@
 // it can be tested alone (desktop/dashboard/tests-js).
 
 // Names compare the way a person reads them: without regard to case, and "Finn 2"
-// before "Finn 10".
-export const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true });
+// before "Finn 10". Names that read the same but for an accent or a capital still have an
+// order, or the list turned round would leave them as they were.
+export const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true })
+  || a.name.localeCompare(b.name, undefined, { numeric: true })
+  || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 // A folder with nothing in it is last, whichever way round: it has no time to go by.
 const byTime = (way) => (a, b) => {
   const [x, y] = [a.last_written || '', b.last_written || ''];

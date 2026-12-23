@@ -400,6 +400,7 @@ fn recall_grep(
     thread: Option<&str>, limit: usize, json: bool,
 ) -> Result<String, String> {
     let dig = db.grep_in(terms, window, thread, limit)?;
+    let replies = db.reply_counts(dig.hits.iter().map(|h| h.memory_uuid.as_str()));
     // The pool the dig drew from: the thread, or the whole store.
     let (pool, count) = match thread {
         Some(id) => {
@@ -416,12 +417,16 @@ fn recall_grep(
     if json {
         // Since 5.3 a line also carries its memory's full ID, address and universal time.
         let folder = folder_id(db);
-        let hits: Vec<serde_json::Value> = dig.hits.iter().map(|h| serde_json::json!({
+        let hits: Vec<serde_json::Value> = dig.hits.iter().map(|h| {
+            let mut v = serde_json::json!({
             "uuid": short8(&h.memory_uuid), "created_at": h.created_at, "line": h.line,
             "memory_uuid": h.memory_uuid,
             "created_utc": geniuz::window::utc_rfc3339(&h.created_at),
             "address": folder.as_deref().map(|f| format!("{}:{}", f, short8(&h.memory_uuid).to_uppercase())),
-        })).collect();
+            });
+            if let Some(n) = replies.get(&h.memory_uuid) { v["replies"] = serde_json::json!(n); }
+            v
+        }).collect();
         return Ok(serde_json::to_string_pretty(&serde_json::json!({
             "ok": true, "action": "grep", "lines": dig.lines, "memories": dig.memories,
             "count": hits.len(), "hits": hits, "searched": scope,
@@ -436,8 +441,19 @@ fn recall_grep(
     let found: Vec<&str> = dig.hits.iter().map(|h| h.line.as_str()).collect();
     let own: Vec<String> = dig.hits.iter().map(|h| h.memory_uuid.clone()).collect();
     lines.extend(geniuz::dig::Harvest::of(&found, &terms.describe(), &own).resolving(db).lines());
+    lines.extend(answered_among(&own, &replies).map(|l| on_screen(&l)));
     lines.push(on_screen(&scope));
     Ok(lines.join("\n"))
+}
+
+/// Which of the memories the lines came from have been answered, each once.
+fn answered_among(ids: &[String], replies: &std::collections::HashMap<String, usize>) -> Option<String> {
+    let mut said: Vec<(String, usize)> = Vec::new();
+    for id in ids {
+        let short = short8(id).to_uppercase();
+        if let Some(n) = replies.get(id).filter(|_| !said.iter().any(|(s, _)| *s == short)) { said.push((short, *n)); }
+    }
+    geniuz::dig::answered_line(&said)
 }
 
 /// `recall --thread ID` (search feature 6): the whole thread, oldest first,
@@ -453,6 +469,10 @@ fn recall_thread(
         }
     }
     db.mark_images(&mut thread.entries);
+    // A thread shows its replies itself, unless some of it is left out.
+    if thread.entries.len() < thread.total || !window.is_all() {
+        db.mark_replies(&mut thread.entries);
+    }
     let label = format!("thread {} · root {}", id.trim().to_uppercase(), short8(&thread.root));
     let shown = if thread.entries.len() < thread.total {
         format!("oldest {} shown", thread.entries.len())
@@ -480,7 +500,7 @@ fn recall_thread(
         let parent = e.parent_uuid.as_deref()
             .map(|p| format!(" <- {}", short8(p))).unwrap_or_default();
         let mark = if e.content.is_some() { e.image_mark_opened() } else { e.image_mark() };
-        lines.push(on_screen(&format!("{} | {} | {}{}{}", short8(&e.memory_uuid), shorten_ts(&e.created_at), geniuz::gist::one_line(&e.gist), parent, mark)));
+        lines.push(on_screen(&format!("{} | {} | {}{}{}", short8(&e.memory_uuid), shorten_ts(&e.created_at), geniuz::gist::one_line(&e.gist), parent, e.reply_mark() + &mark)));
         if let Some(ref content) = e.content {
             for line in content.lines() {
                 lines.push(format!("           {}", on_screen(line)));
@@ -505,7 +525,7 @@ fn scope_text(db: &db::DatabaseManager, window: &geniuz::window::Window, mode: &
 
 /// One memory as every `--json` output gives it. `folder` is its folder's 8-character
 /// ID, when known. A field is there only when it has something to say: `parent` for a
-/// reply, `images` when it shows some, `score` from a search by meaning, `content`
+/// reply, `replies` when others answer it, `images` when it shows some, `score` from a search by meaning, `content`
 /// when its words were asked for, and `images_unavailable` beside its words when an
 /// image it showed is gone. The fields added in 5.3 are always there, null when there
 /// is nothing: the full IDs, the time in universal time, and the address.
@@ -522,8 +542,17 @@ fn memory_json(e: &db::MemoryEntry, folder: Option<&str>) -> serde_json::Value {
     if !e.images.is_empty() { v["images"] = serde_json::json!(e.images); }
     if let Some(s) = e.score { v["score"] = serde_json::json!(format!("{:.3}", s)); }
     if let Some(ref c) = e.content { v["content"] = serde_json::json!(c); }
+    if e.replies > 0 { v["replies"] = serde_json::json!(e.replies); }
     if e.images_unavailable > 0 && e.content.is_some() { v["images_unavailable"] = serde_json::json!(e.images_unavailable); }
     v
+}
+
+/// What stands under a memory that has been answered, where it is opened alone: the
+/// newest answer, by its address. It may put the memory right, and the memory can't say so.
+fn newest_reply_line(db: &db::DatabaseManager, r: &db::MemoryEntry) -> String {
+    let id = short8(&r.memory_uuid).to_uppercase();
+    let address = folder_id(db).map_or(id.clone(), |f| format!("{}:{}", f, id));
+    format!("newest reply: {} | {} | {}{}", address, shorten_ts(&r.created_at), geniuz::gist::one_line(&r.gist), r.reply_mark())
 }
 
 /// The 8-character ID of the folder `db` is, which starts each of its addresses. None
@@ -596,7 +625,7 @@ fn recall_all(
         let score = h.entry.score.map(|s| format!(" ({:.3})", s)).unwrap_or_default();
         let words = content(h);
         let mark = if words.is_some() { h.entry.image_mark_opened() } else { h.entry.image_mark() };
-        lines.push(on_screen(&format!("{} | {} | {} | {}{}{}", h.address(), h.folder.name, shorten_ts(&h.entry.created_at), geniuz::gist::one_line(&h.entry.gist), score, mark)));
+        lines.push(on_screen(&format!("{} | {} | {} | {}{}{}", h.address(), h.folder.name, shorten_ts(&h.entry.created_at), geniuz::gist::one_line(&h.entry.gist), score, h.entry.reply_mark() + &mark)));
         if let Some(c) = words {
             lines.extend(c.lines().map(|l| format!("           {}", on_screen(l))));
             lines.push(String::new());
@@ -1747,6 +1776,7 @@ fn run_command(cli: Cli) -> Result<String, String> {
                 }
             };
             db.mark_images(&mut entries);
+            db.mark_replies(&mut entries);
 
             if full {
                 for entry in &mut entries {
@@ -1767,6 +1797,9 @@ fn run_command(cli: Cli) -> Result<String, String> {
                             "created_at": st.created_at, "payload": st.payload,
                         });
                         v["embedded"] = serde_json::json!({ "words": st.words_embedded, "gist": st.gist_embedded });
+                    }
+                    if let Some(r) = db.newest_reply(&e.memory_uuid).ok().flatten() {
+                        v["newest_reply"] = memory_json(&r, folder.as_deref());
                     }
                 }
                 let mut out = serde_json::json!({
@@ -1805,7 +1838,7 @@ fn run_command(cli: Cli) -> Result<String, String> {
                 }
                 // Read with its words, a memory also says when an image it showed is unavailable.
                 let mark = if e.content.is_some() { e.image_mark_opened() } else { e.image_mark() };
-                lines.push(on_screen(&format!("{} | {} | {}{}{}", uuid_short, ts, geniuz::gist::one_line(&e.gist), suffix, mark)));
+                lines.push(on_screen(&format!("{} | {} | {}{}{}", uuid_short, ts, geniuz::gist::one_line(&e.gist), suffix, e.reply_mark() + &mark)));
                 if let Some(ref content) = e.content {
                     for line in content.lines() {
                         lines.push(format!("           {}", on_screen(line)));
@@ -1839,6 +1872,9 @@ fn run_command(cli: Cli) -> Result<String, String> {
                 if let Some(p) = e.parent_uuid.as_deref().filter(|p| !p.eq_ignore_ascii_case(&e.memory_uuid)) {
                     lines.push(on_screen(&format!("reply to: {}", p)));
                 }
+                if let Some(r) = db.newest_reply(&e.memory_uuid).ok().flatten() {
+                    lines.push(on_screen(&newest_reply_line(&db, &r)));
+                }
             }
             lines.push(scope);
             Ok(lines.join("\n"))
@@ -1854,6 +1890,7 @@ fn run_command(cli: Cli) -> Result<String, String> {
             };
             let mut entries = db.recent_in(&window, limit)?;
             db.mark_images(&mut entries);
+            db.mark_replies(&mut entries);
 
             if full {
                 for entry in &mut entries {
@@ -1896,7 +1933,7 @@ fn run_command(cli: Cli) -> Result<String, String> {
                 }
                 // Read with its words, a memory also says when an image it showed is unavailable.
                 let mark = if e.content.is_some() { e.image_mark_opened() } else { e.image_mark() };
-                lines.push(on_screen(&format!("{} | {} | {}{}{}", uuid_short, ts, geniuz::gist::one_line(&e.gist), suffix, mark)));
+                lines.push(on_screen(&format!("{} | {} | {}{}{}", uuid_short, ts, geniuz::gist::one_line(&e.gist), suffix, e.reply_mark() + &mark)));
                 if let Some(ref content) = e.content {
                     for line in content.lines() {
                         lines.push(format!("           {}", on_screen(line)));
@@ -2319,7 +2356,7 @@ mod memory_json_tests {
     fn entry(uuid: &str, parent: Option<&str>) -> geniuz::db::MemoryEntry {
         geniuz::db::MemoryEntry {
             memory_uuid: uuid.into(), gist: "g".into(), created_at: "2026-12-09 03:14:07".into(),
-            parent_uuid: parent.map(Into::into), content: None, score: None, images: Vec::new(), images_unavailable: 0,
+            parent_uuid: parent.map(Into::into), content: None, score: None, images: Vec::new(), images_unavailable: 0, replies: 0,
         }
     }
 
@@ -2724,7 +2761,7 @@ mod watch_exec_tests {
             content: Some(content.into()),
             score: None,
             images: Vec::new(),
-            images_unavailable: 0,
+            images_unavailable: 0, replies: 0,
         };
         let (cmd, vars) = watch_exec_command(template, &e).unwrap();
         let out = std::process::Command::new("sh").arg("-c").arg(&cmd).envs(vars).output().unwrap();
@@ -2766,7 +2803,7 @@ mod watch_exec_tests {
             content: None,
             score: None,
             images: Vec::new(),
-            images_unavailable: 0,
+            images_unavailable: 0, replies: 0,
         };
         for template in ["echo {uuid} {gist}", "echo {parent}", "echo {created_at}", "printf %s \"{created_at}\"", "printf %s \"{json}\""] {
             let (cmd, vars) = watch_exec_command(template, &e).unwrap();
@@ -2791,7 +2828,7 @@ mod watch_exec_tests {
             content: None,
             score: None,
             images: Vec::new(),
-            images_unavailable: 0,
+            images_unavailable: 0, replies: 0,
         };
         for (t, want) in [
             ("echo \"{uuid}\" \"{gist}\"", "echo \"${GENIUZ_UUID}\" \"${GENIUZ_GIST}\""),
@@ -2819,7 +2856,7 @@ mod watch_exec_tests {
             content: None,
             score: None,
             images: Vec::new(),
-            images_unavailable: 0,
+            images_unavailable: 0, replies: 0,
         };
         for (t, want) in [
             ("# don't forget\necho \"{uuid}\"", "# don't forget\necho \"${GENIUZ_UUID}\""),
@@ -2862,7 +2899,7 @@ mod watch_exec_tests {
             content: Some("the content".into()),
             score: None,
             images: Vec::new(),
-            images_unavailable: 0,
+            images_unavailable: 0, replies: 0,
         };
         let json = r#"{"content":"the content","created_at":"2026-11-02 00:00:00","gist":"the gist","parent":"12345678","uuid":"ABCDEF12"}"#;
         for (template, want) in [
@@ -2915,7 +2952,7 @@ mod watch_exec_tests {
             content: Some(hostile.into()),
             score: None,
             images: Vec::new(),
-            images_unavailable: 0,
+            images_unavailable: 0, replies: 0,
         };
         for (template, want) in [
             ("printf %s '[{gist}]'", "[${GENIUZ_GIST}]".to_string()),
@@ -2961,7 +2998,7 @@ mod watch_exec_tests {
             content: Some(hostile.into()),
             score: None,
             images: Vec::new(),
-            images_unavailable: 0,
+            images_unavailable: 0, replies: 0,
         };
         for template in [
             "sh -c 'printf %s {gist}'",
@@ -2996,7 +3033,7 @@ mod watch_exec_tests {
             content: None,
             score: None,
             images: Vec::new(),
-            images_unavailable: 0,
+            images_unavailable: 0, replies: 0,
         };
         for template in ["touch ran; echo '{uuid}", "touch ran; echo it's {gist}", "touch ran; echo \"{uuid}"] {
             let (out, ok) = run_entry(template, &e, dir.path());
@@ -3018,7 +3055,7 @@ mod watch_exec_tests {
             content: None,
             score: None,
             images: Vec::new(),
-            images_unavailable: 0,
+            images_unavailable: 0, replies: 0,
         };
         let (cmd, vars) = watch_exec_command("printf '%s %s' \"{uuid}\" \"{parent}\"", &e).unwrap();
         let out = std::process::Command::new("sh").arg("-c").arg(&cmd).envs(vars).output().unwrap();
@@ -3041,7 +3078,7 @@ mod watch_exec_tests {
             content: Some("x".repeat(2 * 1024 * 1024)),
             score: None,
             images: Vec::new(),
-            images_unavailable: 0,
+            images_unavailable: 0, replies: 0,
         };
         let r = super::run_watch_exec(&format!("printf %s \"{{uuid}} {{gist}}\" > \"{}\"", got.display()), &e);
         assert!(r.as_ref().is_ok_and(|s| s.success()), "the command did not run: {r:?}");
@@ -3065,7 +3102,7 @@ mod watch_exec_tests {
             content: Some("x".repeat(2 * 1024 * 1024)),
             score: None,
             images: Vec::new(),
-            images_unavailable: 0,
+            images_unavailable: 0, replies: 0,
         };
         let r = super::run_watch_exec(&format!("env > \"{}\"", got.display()), &e);
         assert!(r.as_ref().is_ok_and(|s| s.success()), "the command did not run: {r:?}");
@@ -3093,7 +3130,7 @@ mod watch_exec_tests {
             content: None,
             score: None,
             images: Vec::new(),
-            images_unavailable: 0,
+            images_unavailable: 0, replies: 0,
         };
         let r = super::run_watch_exec(&format!("touch \"{}\"", ran.display()), &e);
         assert!(r.is_err() && !ran.exists(), "ran without its variables: {r:?}");
@@ -3117,7 +3154,7 @@ mod watch_exec_tests {
             content: None,
             score: None,
             images: Vec::new(),
-            images_unavailable: 0,
+            images_unavailable: 0, replies: 0,
         };
         assert!(super::run_watch_exec(&format!("umask > \"{}\"", got.display()), &e).unwrap().success());
         assert_eq!(std::fs::read_to_string(&got).unwrap().trim(), "0022");

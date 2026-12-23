@@ -95,6 +95,7 @@ pub fn split_terms(input: &str) -> Vec<String> {
 /// term", and every word that starts with a capital letter but is not the
 /// query's first word. A deliberately simple rule, so it can be steered:
 /// quote a term to make it a name; lowercase a word to make it a meaning.
+/// "I" is always written with a capital, so it is no name unless it is quoted.
 /// Plain lowercase queries have no names and rank exactly as before.
 pub fn names(query: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -119,11 +120,16 @@ pub fn names(query: &str) -> Vec<String> {
         let w = word.trim_matches(|c: char| !c.is_alphanumeric());
         let capital = w.chars().next().is_some_and(|c| c.is_uppercase());
         let is_first = i == 0 && w == first_word && !query.trim_start().starts_with('"');
-        if capital && !is_first && !out.iter().any(|n| n == w) {
+        if capital && !is_first && !is_i(w) && !out.iter().any(|n| n == w) {
             out.push(w.to_string());
         }
     }
     out
+}
+
+/// "I", alone or joined to its verb (I'm, I've, I'll, I'd), with either apostrophe.
+fn is_i(w: &str) -> bool {
+    w == "I" || w.strip_prefix("I'").or_else(|| w.strip_prefix("I\u{2019}")).is_some_and(|rest| matches!(rest, "m" | "ve" | "ll" | "d"))
 }
 
 /// A search's mode for its scope line: `search "q"`, plus
@@ -135,6 +141,13 @@ pub fn semantic_mode(query: &str) -> String {
     } else {
         format!("search \"{query}\" · names first: {}", n.join(", "))
     }
+}
+
+/// "answered: 84A04827 (2 replies), 1B2C3D4E (1 reply)", for a list of lines, which has
+/// no room beside each to say so; nothing where none has been.
+pub fn answered_line(answered: &[(String, usize)]) -> Option<String> {
+    let each: Vec<String> = answered.iter().map(|(id, n)| format!("{} ({})", id, count(*n, "reply", "replies"))).collect();
+    (!each.is_empty()).then(|| format!("answered: {}", each.join(", ")))
 }
 
 /// How many of `names` appear in `text` verbatim (case kept).
@@ -538,6 +551,8 @@ mod tests {
         assert_eq!(names("reviews from Cubic last week"), ["Cubic"]);
         assert!(names("Cubic reviews").is_empty(), "the first word is capitalised by grammar");
         assert_eq!(names("what did \"cubic\" say"), ["cubic"]);
+        assert!(names("what stayed the same when I moved, and I'm glad I\u{2019}ve kept what I'll need; I'd say").is_empty(), "I is no name");
+        assert_eq!(names("what did \"I\" mean to Ivan, I.e. the I/O and I'Anson"), ["I", "Ivan", "I.e", "I/O", "I'Anson"]);
         assert_eq!(names("\"Cubic\" and Devin, on PR-123?"), ["Cubic", "Devin", "PR-123"]);
         assert_eq!(names_in(&names("from Cubic and Devin"), "Cubic said so; cubic is a shape"), 1);
     }

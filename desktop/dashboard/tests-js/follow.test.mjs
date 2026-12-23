@@ -5,7 +5,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { takeNewest, newLabel, steadyRead, onCount, pagesRemain } from '../frontend/src/follow.js';
+import { takeNewest, newLabel, steadyRead, onCount, pagesRemain, nextFromDay } from '../frontend/src/follow.js';
 
 // A folder as the store returns it, newest first: memory n is the n-th ever kept.
 const folder = (count) => Array.from({ length: count }, (_, i) => ({ uuid: `m${count - i}` }));
@@ -174,4 +174,34 @@ test('a folder written to without pause: given up on with the count from before 
   // after it: nothing is counted that is not on the page.
   assert.equal(read.page[0].uuid, 'm252');
   assert.equal(read.stats.total_memories, 252);
+});
+
+test('a list that starts from a day misses none and numbers them right, whenever a memory is kept', () => {
+  const PAGE = 100;
+  // The page's own arithmetic (surfaces/recent.js), over a folder kept in while it is read:
+  // `kept` memories arrive before page `keepBefore`; it is heard of before page
+  // `hearBefore`, or while that page is on its way (`during`).
+  const walk = (keepBefore, hearBefore, during, kept = 1) => {
+    let folder = Array.from({ length: 500 }, (_, i) => 500 - i); // newest first, by number
+    let [total, skipped] = [500, 50];
+    let loaded = folder.slice(skipped, skipped + PAGE);
+    let served = skipped + PAGE;
+    const hear = () => { skipped = folder.indexOf(450); total = folder.length; served = skipped + loaded.length; };
+    for (let page = 1; page < 12; page += 1) {
+      if (page === keepBefore) folder = [...Array.from({ length: kept }, (_, i) => 500 + kept - i), ...folder];
+      if (page === hearBefore && !during) hear();
+      const askedAt = served;
+      const next = folder.slice(askedAt, askedAt + PAGE);
+      if (page === hearBefore && during) hear();
+      const heldBefore = loaded.length;
+      loaded = loaded.concat(next.filter((n) => !loaded.includes(n)));
+      served = nextFromDay({ skipped, held: loaded.length, heldBefore, askedAt, got: next.length });
+    }
+    return loaded.every((n, i) => n === total - skipped - i) && loaded.length === 450;
+  };
+  for (const during of [false, true]) {
+    for (const [keep, heard] of [[1, 1], [1, 2], [2, 3], [2, 4], [3, 3]]) {
+      for (const many of [1, 30, 100]) assert.ok(walk(keep, heard, during, many), `${many} kept before page ${keep}, heard ${during ? 'during' : 'before'} ${heard}`);
+    }
+  }
 });

@@ -191,7 +191,7 @@ struct GeniuzMenu: View {
         let version = "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0")"
         guard service.folderExists else { return version }
         if service.showsAllFolders {
-            return "\(formattedCount(service.memoryCount)) in \(formattedCount(service.folders.count)) folders · \(version)"
+            return "\(service.memoryCountIsPart ? "At least " : "")\(formattedCount(service.memoryCount)) in \(formattedCount(service.folders.count)) folders · \(version)"
         }
         return "\(formattedCount(service.memoryCount)) in \(currentFolderName) · \(version)"
     }
