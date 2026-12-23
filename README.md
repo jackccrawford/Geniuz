@@ -48,7 +48,7 @@ On a computer that used Geniuz before 5.3.1, the first folder, My memory, is a s
 
 | The AI | How |
 |---|---|
-| Claude Desktop | Connects by itself when Geniuz opens. Restart Claude Desktop once. `geniuz mcp status` shows whether it is set and, from 5.3.5, which data folder the entry gives Claude. By hand: `geniuz mcp install`. From 5.3.5 it keeps a data folder the entry already names. Before that it dropped it, so where the notes are somewhere other than `~/.geniuz` (on Windows, a data folder chosen at install), add `--env GENIUZ_HOME=<that folder, as a full path>`, or Claude will read the default folder and the notes will seem to be gone |
+| Claude Desktop | Connects by itself when Geniuz opens. Restart Claude Desktop once. If its icon stays in the Dock after you quit it (macOS 27), Control-click it and choose **Stop Running in Background**, then open it again. `geniuz mcp status` shows whether it is set and, from 5.3.5, which data folder the entry gives Claude. By hand: `geniuz mcp install`. From 5.3.5 it keeps a data folder the entry already names. Before that it dropped it, so where the notes are somewhere other than `~/.geniuz` (on Windows, a data folder chosen at install), add `--env GENIUZ_HOME=<that folder, as a full path>`, or Claude will read the default folder and the notes will seem to be gone |
 | Anything else that speaks MCP | Add `geniuz mcp serve` as a stdio server |
 | An agent with a shell (Claude Code, Cursor, Windsurf, Aider, your own) | `geniuz skill` prints the full guide. The commands below are enough to start |
 

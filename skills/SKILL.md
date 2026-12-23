@@ -10,7 +10,7 @@ Your next session starts cold. No memory of what you built, what broke, what you
 
 Works with any framework — Claude Code, Cursor, Windsurf, Aider, or anything with shell access.
 
-AI tools use the CLI commands below: `geniuz keep` writes, `geniuz recall` reads. The terminal UI (`geniuz tui`) and the dashboard are for people to browse their memories. The TUI starts only when both its input and its output are a terminal: otherwise it says why and exits with code 1, as any failed command does, so a subprocess whose output is captured, as an AI tool's is, locks nothing up.
+AI tools use the CLI commands below: `geniuz keep` writes, `geniuz recall` reads. The dashboard (`geniuz dashboard`) is for people to browse their memories. The terminal UI, `geniuz tui`, was removed in 5.4.0: the command now says so and exits with code 1.
 
 ## Why this matters
 

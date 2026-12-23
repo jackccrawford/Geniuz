@@ -1,6 +1,6 @@
 [package]
 name = "geniuz-dashboard"
-version = "5.3.5"
+version = "5.4.0"
 edition = "2021"
 description = "Geniuz dashboard — native Tauri app for Windows + Mac"
 license = "MIT"

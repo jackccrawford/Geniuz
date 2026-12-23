@@ -208,9 +208,28 @@ impl Registry {
         if plan == Tidy::Nothing {
             return;
         }
+        // A scan made inside a change to the folders: this thread holds their lock, and a
+        // second holder in the same program is refused. The tidy is left to a scan made
+        // outside the change, as it always was. Asking would be refused, and with the
+        // second try below would also hold the change up a tenth of a second each time.
+        if self.holds_folders_lock() {
+            return;
+        }
         // One file under two names is finished before anything opens either name: a
         // moment's wait for the lock, which the move holds for microseconds there.
-        let tries = if plan == Tidy::FinishTwoNames { 20 } else { 1 };
+        //
+        // Everything else gets a second try, a tenth of a second on. A refusal doesn't
+        // always mean another program is changing the folders: a program being started
+        // holds a copy of every file its parent has open until it is under way, the lock
+        // file among them, so a lock this program let go a moment ago can still be held
+        // for an instant by a child another thread is starting. With one try the tidy
+        // was then skipped until the next scan, and the link stayed, or stayed away, that
+        // long. Measured on a Mac: beside four threads starting programs, a try made
+        // straight after letting go was refused about once in two hundred, and never with
+        // no thread starting any; this module's test of the link and its guards, run 300
+        // times beside those threads, failed 211 and 228 times with one try and not once
+        // with two.
+        let tries = if plan == Tidy::FinishTwoNames { 20 } else { 2 };
         let Some(lock) = self.folders_lock(tries) else { return };
         // Looked at again under the lock: another program may have done it meanwhile.
         match self.root_plan() {
@@ -337,6 +356,12 @@ impl Registry {
             if let Some(l) = self.try_folders_lock() {
                 return Some(l);
             }
+            #[cfg(test)]
+            WHEN_REFUSED.with(|told| {
+                if let Some(tell) = told.borrow_mut().as_mut() {
+                    tell();
+                }
+            });
             if n + 1 < tries {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
@@ -1151,6 +1176,14 @@ fn clear_stopped_probes(home: &Path) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Called, in tests only, each time a try for the folders' lock is refused. A test
+    /// that holds the lock lets go here, at a point it knows, where a clock would decide
+    /// the order differently on a busy computer.
+    pub(super) static WHEN_REFUSED: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// What the link for older versions is called while it is made: `.memory.db.link-<process ID>`.
 #[cfg(unix)]
 const LINK_TMP: &str = ".link-";
@@ -1433,6 +1466,68 @@ fn older_programs() -> Result<Vec<InTheWay>, String> {
 #[cfg(not(unix))]
 fn older_programs() -> Result<Vec<InTheWay>, String> {
     Err("the installer does it on Windows.".to_string())
+}
+
+/// The MCP servers of this installation that this person's AI apps are running. None on
+/// Windows, where the installer closes what is running first.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct Servers {
+    pub running: usize,
+    /// Of those, the ones started before it was last put in place: each goes on being the
+    /// older Geniuz until the app that started it is opened again.
+    pub older: usize,
+    /// Besides those, servers from before then that can't be placed: started by name
+    /// alone, their file since moved or gone. Most likely older ones.
+    pub unsure: usize,
+}
+
+#[cfg(unix)]
+pub fn servers_running() -> Result<Servers, String> {
+    let own = std::env::current_exe().and_then(std::fs::canonicalize).map_err(|e| format!("this program's own file can't be found: {}.", e))?;
+    // Where install.sh puts the command line. On Linux the window is a package of its own,
+    // somewhere else, and those are its servers; each is judged by its own file, so one
+    // whose command line was not updated with the window passes for current. On a Mac the
+    // app brings its own command line, and one left there is another, older installation.
+    let bin = if cfg!(target_os = "linux") { std::fs::canonicalize(crate::data_dir().join("bin")).ok() } else { None };
+    Ok(count_servers(&own, bin.as_deref(), &other_geniuz_programs()?, &owner_and_start, &program_of))
+}
+
+#[cfg(not(unix))]
+pub fn servers_running() -> Result<Servers, String> {
+    Ok(Servers::default())
+}
+
+/// [`servers_running`], with the programs and the looks at each of them given.
+#[cfg(unix)]
+pub(super) fn count_servers(
+    own: &Path,
+    bin: Option<&Path>,
+    programs: &[Running],
+    started: &dyn Fn(u32) -> Started,
+    file_of: &dyn Fn(u32) -> Option<PathBuf>,
+) -> Servers {
+    let ours = |file: &Path| installation(file) == installation(own) || (bin.is_some() && file.parent() == bin);
+    let mut found = Servers::default();
+    for r in programs {
+        let Some(named) = r.program.trim_end().strip_suffix(" mcp serve").map(Path::new) else { continue };
+        let Started::At(when) = started(r.pid) else { continue };
+        // By the path it was started with, where that is one. A program whose file was
+        // replaced is found by the system where the old file went (an app moved aside, the
+        // Trash), or nowhere, and would pass for another installation's (measured).
+        let file = if named.is_absolute() { Some(named.to_path_buf()) } else { file_of(r.pid) };
+        match file.and_then(|f| std::fs::canonicalize(f).ok()) {
+            Some(file) if ours(&file) => {
+                found.running += 1;
+                // Of its own installation, so that only its start is judged.
+                found.older += usize::from(!is_current(&file, &file, &r.program, when));
+            }
+            // By name alone, and not where this Geniuz is. One started since this was put
+            // in place is another installation's; before, it may have been this one's.
+            _ if !named.is_absolute() && !is_current(own, own, " mcp serve", when) => found.unsure += 1,
+            _ => {}
+        }
+    }
+    found
 }
 
 /// Whether one program keeps a move from being made: the rule [`all_current`] applies.

@@ -47,3 +47,11 @@ export function showError(el, msg) {
     if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); copy(); }
   };
 }
+
+/** Say in `el` that something was done, with the green dot: it worked. */
+export function sayDone(el, text) {
+  const dot = document.createElement('span');
+  dot.className = 'done-dot';
+  dot.setAttribute('aria-hidden', 'true');
+  el.replaceChildren(dot, text);
+}

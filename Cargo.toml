@@ -1,6 +1,6 @@
 [package]
 name = "geniuz"
-version = "5.3.5"
+version = "5.4.0"
 edition = "2021"
 description = "Your AI remembers now — persistent memory for AI agents"
 license = "MIT"
@@ -42,7 +42,7 @@ winresource = "0.1"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-rusqlite = { version = "=0.43.0", features = ["bundled", "fallible_uint", "backup"] }  # "backup": SQLite's own online backup, for the copy `folder move-first` makes before it moves anything. Pinned exactly: the bundled SQLite (3.54) is part of what is tested. Moved from 0.32.1 (SQLite 3.46) for RUSTSEC-2026-0459. The old pin kept Geniuz on the engine it shared with relay, Team and kith; relay was retired on 12 Nov 2026 and Team is research, and files were checked in both directions with a 3.46 build (5.1.4). Its other reason, 3.45 shifting datetime('now','utc'), no longer applies: every write uses db::NOW_UTC
+rusqlite = { version = "=0.43.0", features = ["bundled", "fallible_uint", "backup", "functions"] }  # "functions": lets word search hand SQLite a way to fold case in every alphabet (db::fold). "backup": SQLite's own online backup, for the copy `folder move-first` makes before it moves anything. Pinned exactly: the bundled SQLite (3.54) is part of what is tested. Moved from 0.32.1 (SQLite 3.46) for RUSTSEC-2026-0459. The old pin kept Geniuz on the engine it shared with relay, Team and kith; relay was retired on 12 Nov 2026 and Team is research, and files were checked in both directions with a 3.46 build (5.1.4). Its other reason, 3.45 shifting datetime('now','utc'), no longer applies: every write uses db::NOW_UTC
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 uuid = { version = "1", features = ["v4", "v5"] }
@@ -57,12 +57,6 @@ ureq = { version = "3", features = ["json"] }
 # At least 2.4.2: in 2.4.0 a read or write that Windows refuses to start (the helper has
 # already closed its end, say) ended the whole program (found in a reviewer's pass on Windows, 10 Dec 2026).
 interprocess = "2.4.2"
-
-# TUI: ratatui + crossterm for `geniuz tui`. The feature gives Paragraph::line_count,
-# the height of wrapped text, so a memory taller than its pane can be scrolled.
-ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
-crossterm = "0.28"
-anyhow = "1"
 
 # Images kept with memories: `image` reads what comes in and downscales it; `webp`
 # (Google's libwebp, compiled in as SQLite is) writes lossy WebP, which the

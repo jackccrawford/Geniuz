@@ -1,9 +1,8 @@
 // remember.js — author a new memory.
 //
-// Two-field form: Gist (single line) + Content (multi-line). Matches the TUI's
-// two-field compose. Both are required: the gist is the headline every list and
+// Two-field form: Gist (single line) + Content (multi-line). Both are required: the gist is the headline every list and
 // search shows, written by whoever keeps it. Submit calls `remember_memory` which
-// wraps `db::keep()` — same write path as the CLI and TUI.
+// wraps `db::keep()` — same write path as the CLI.
 //
 // Reply to: optional, the memory this one threads to. Empty
 // starts a new thread, as before. Pick a memory by searching the chosen folder,
@@ -12,6 +11,8 @@
 // answers, so changing the folder lets go of the choice.
 
 import * as su from '../stream-ui.js';
+import { byName } from '../folderOrder.js';
+import { sayDone } from '../feedback.js';
 import * as api from '../api.js';
 import { dateTime } from '../format.js';
 import { getState, navigate } from '../store.js';
@@ -48,7 +49,9 @@ function gistHtml(gist) {
  * is already typed stays; only what it answers changes.
  */
 export function replyTo({ uuid, folder, gist }) {
-  writeDraft({ ...readDraft(), folder, replyTo: { uuid, folder, gist } });
+  writeDraft({ ...readDraft(), folder, replyTo: { uuid, folder, gist }, asReply: true });
+  // Keep may be the page underneath, which going to it doesn't draw again.
+  takeReply?.({ uuid, folder, gist });
   navigate('remember');
 }
 
@@ -63,6 +66,21 @@ let mounts = 0;
 // as being prepared for keeping means something only while such a keep is alive:
 // a reload ends the keep before anything was sent, and its words are a draft again.
 let unsettled = 0;
+
+// A folder Keep was asked to open on, from that folder's menu in the sidebar. The page
+// takes it as it opens; if it is already open, it takes it at once.
+let askedFolder = null;
+let takeAsked = null;
+let takeReply = null;
+export function keepIn(uuid) {
+  askedFolder = uuid;
+  if (takeAsked) takeAsked();
+}
+
+/** Whether Keep holds what can't be put aside: images chosen, or a keep under way. */
+export function holdsMore() {
+  return unsettled > 0 || !!document.querySelector('.remember-image');
+}
 
 export async function mount(container) {
   if (releasePreviews) { releasePreviews(); releasePreviews = null; }
@@ -85,22 +103,23 @@ export async function mount(container) {
   header.className = 'main-header';
   header.innerHTML = `
     <h1 class="main-header__title">Keep</h1>
-    <p class="main-header__sub">Whoever reads this next, you or an agent, decides from the gist whether it's for them. The content is the rest.</p>
+    <p class="main-header__sub">Something to keep for later, for you or for an AI that reads this folder. The gist is the short line it will be found by; the content is the rest.</p>
   `;
   root.appendChild(header);
 
   const body = document.createElement('div');
   body.className = 'main-body';
-  body.style.cssText = 'max-width:720px;';
   root.appendChild(body);
 
   const form = document.createElement('form');
   form.className = 'remember-form';
+  // The form keeps its measure, not the box around it: that is what scrolls, at the window's edge.
+  form.style.maxWidth = '656px';
   const folderField = folders.length > 1
     ? `<label class="remember-field">
       <span class="remember-field__label">Folder</span>
       <select class="remember-field__input remember-field__select" name="folder">
-        ${folders.map((f) => `<option value="${su.esc(f.uuid)}"${f.current ? ' selected' : ''}>${su.esc(f.name)}</option>`).join('')}
+        ${[...folders].sort(byName).map((f) => `<option value="${su.esc(f.uuid)}"${f.current ? ' selected' : ''}>${su.esc(f.name)}</option>`).join('')}
       </select>
     </label>`
     : '';
@@ -109,6 +128,28 @@ export async function mount(container) {
   // meant for Keep and swallows that click, so Keep needed two (Jack, 10 Nov 2026).
   form.innerHTML = `
     ${folderField}
+    <label class="remember-field">
+      <span class="remember-field__label">Gist <span class="remember-field__hint gist-hint"></span></span>
+      <input
+        type="text"
+        class="remember-field__input"
+        name="gist"
+        autocomplete="off"
+        autocorrect="off"
+        required
+        placeholder="One line saying what this is"
+      />
+    </label>
+    <label class="remember-field">
+      <span class="remember-field__label">Content</span>
+      <textarea
+        class="remember-field__textarea"
+        name="content"
+        autocorrect="off"
+        rows="10"
+        placeholder="What you learned, decided, or discovered."
+      ></textarea>
+    </label>
     <div class="remember-field reply-field">
       <label class="remember-field__label" for="reply-search">Reply to <span class="remember-field__hint">· optional. Leave empty to start a new thread</span></label>
       <div class="reply-chosen" role="button" tabindex="0" title="Reply to a different memory" hidden>
@@ -133,31 +174,9 @@ export async function mount(container) {
           placeholder="Search this folder, or paste an address"
         />
         <svg class="reply-search__caret" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 6.5 8 3.5l3 3"/><path d="M5 9.5l3 3 3-3"/></svg>
-        <div class="reply-results" id="reply-results" role="listbox" hidden></div>
+        <div class="reply-results" id="reply-results" role="listbox" tabindex="-1" hidden></div>
       </div>
     </div>
-    <label class="remember-field">
-      <span class="remember-field__label">Gist <span class="remember-field__hint gist-hint"></span></span>
-      <input
-        type="text"
-        class="remember-field__input"
-        name="gist"
-        autocomplete="off"
-        autocorrect="off"
-        required
-        placeholder="One line saying what this is"
-      />
-    </label>
-    <label class="remember-field">
-      <span class="remember-field__label">Content</span>
-      <textarea
-        class="remember-field__textarea"
-        name="content"
-        autocorrect="off"
-        rows="10"
-        placeholder="What you learned, decided, or discovered."
-      ></textarea>
-    </label>
     <div class="remember-field remember-images">
       <span class="remember-field__label">Images <span class="remember-field__hint">· optional, up to 5 images. Paste a screenshot, drop one here, or <button type="button" class="remember-images__pick">choose a file</button></span></span>
       <input type="file" class="remember-images__file" accept="image/*" multiple hidden />
@@ -166,6 +185,7 @@ export async function mount(container) {
       <p class="remember-images__note" hidden>Kept with the memory, at screen size. Say in the words what an image shows: that's how it's found later. An image stays, so look at what else is in it first.</p>
     </div>
     <div class="remember-actions">
+      <p class="remember-actions__stays">Once kept, a memory can't be changed or removed. You can always reply to it.</p>
       <button type="button" class="remember-actions__cancel" data-action="cancel">Cancel</button>
       <button type="submit" class="remember-actions__submit" disabled>Keep</button>
     </div>
@@ -187,6 +207,21 @@ export async function mount(container) {
   const replyResults = form.querySelector('.reply-results');
   const replyChosen = form.querySelector('.reply-chosen');
 
+  // The title says where, since what is kept stays there. Called wherever the folder changes.
+  const sayWhere = () => {
+    const into = folders.find((f) => f.uuid === chosenFolder());
+    header.querySelector('.main-header__title').textContent = into ? `Keep in ${into.name}` : 'Keep';
+  };
+
+  // What a reply answers is read before it is written; a new memory starts with its words.
+  let asReply = false; // opened with Reply, not a memory picked from the list here
+  const placeReply = (first) => {
+    asReply = first;
+    const field = form.querySelector('.reply-field');
+    if (first) gistInput.closest('.remember-field').before(field);
+    else form.querySelector('.remember-images').before(field);
+  };
+
   const chosenFolder = () => folderSelect?.value || shown?.uuid || null;
 
   // True from the press of Keep until the keep is done or has failed.
@@ -205,7 +240,8 @@ export async function mount(container) {
     submitBtn.disabled = keeping || held || !contentInput.value.trim() || !gistInput.value.trim();
   };
   const edited = () => {
-    if (held) { held = false; status.textContent = ''; }
+    // New words are not the ones that were kept.
+    if (held || status.querySelector('.done-dot')) { held = false; status.textContent = ''; }
     updateSubmitState();
   };
   contentInput.addEventListener('input', edited);
@@ -331,6 +367,7 @@ export async function mount(container) {
         </button>`).join('')
       : `<p class="reply-results__note">${su.esc(note || 'Nothing here matches.')}</p>`;
     replyResults.hidden = false;
+    replyResults.scrollIntoView({ block: 'nearest' });
     replySearch.setAttribute('aria-expanded', 'true');
   };
 
@@ -339,13 +376,14 @@ export async function mount(container) {
     replyResults.querySelector('.reply-result.is-active')?.scrollIntoView({ block: 'nearest' });
   };
 
-  // A keep wakes whoever reads it next, so the gist is the
-  // doorbell: it says who it's for and what it asks. A reply already knows who.
+  // The gist is the short line a memory is found by (the glossary's words), whoever
+  // looks for it: said that way, with an example anyone might keep. A reply's gist is
+  // its answer in a line.
   const gistHint = form.querySelector('.gist-hint');
   const setGistHint = () => {
     gistHint.textContent = reply
-      ? '· your answer in a line. The memory you\'re replying to is who this wakes'
-      : '· who it\'s for and what it asks, e.g. "Pen, please check the 0.620 score"';
+      ? '· your answer in a line'
+      : '· the short line you\'ll find it by, e.g. "The roof quote came in at $18,400"';
   };
 
   const setReply = (m) => {
@@ -353,6 +391,7 @@ export async function mount(container) {
     replyChosen.hidden = !reply;
     replyBox.hidden = !!reply;
     setGistHint();
+    if (!reply && asReply) placeReply(false);
     if (reply) {
       replyChosen.querySelector('.reply-chosen__gist').innerHTML = gistHtml(reply.gist);
       replyChosen.querySelector('.reply-chosen__gist').title = reply.gist || '';
@@ -370,11 +409,13 @@ export async function mount(container) {
     // there, so the folder follows it, as Reply on a memory's window does.
     if (folderSelect && m.folder !== folderSelect.value && folders.some((f) => f.uuid === m.folder)) {
       folderSelect.value = m.folder;
+      sayWhere();
       const name = folders.find((f) => f.uuid === m.folder)?.name || 'its folder';
       status.textContent = `A reply is kept in the folder of the memory it answers, so this one will be kept in ${name}.`;
     }
     saveDraft();
-    gistInput.focus();
+    // Never to Keep itself: a second Enter would keep it, and that can't be taken back.
+    (gistInput.value.trim() ? contentInput : gistInput).focus();
   };
 
   // What the box offers: an address or ID opens that memory; words search the
@@ -391,7 +432,7 @@ export async function mount(container) {
       if (addr) {
         const target = await api.resolveAddress(q);
         if (!target) note = `No memory at ${q.toUpperCase()}.`;
-        else if (!folders.some((f) => f.uuid === target.folder)) note = 'That memory is in a folder this window doesn\'t keep to.';
+        else if (!folders.some((f) => f.uuid === target.folder)) note = 'That memory is in a folder that isn\'t in the list.';
         else {
           const m = await api.getMemoryDetail(target.uuid, target.folder);
           if (m) items = [{ ...m, folder: target.folder }];
@@ -428,7 +469,7 @@ export async function mount(container) {
           return { ...m, folder, excerpt };
         });
       } else if (folder && folder === shown?.uuid) {
-        items = (await api.getRecentMemories(6)).map((m) => ({ ...m, folder }));
+        items = (await api.getRecentMemories(6, 0, false, folder)).map((m) => ({ ...m, folder }));
         note = 'Nothing kept here yet.';
         const total = folders.find((f) => f.uuid === folder)?.memories || 0;
         if (total > items.length) heading = `Newest of ${total.toLocaleString()} · type to search them all`;
@@ -440,6 +481,7 @@ export async function mount(container) {
       note = `Couldn't search: ${e?.message || e}`;
     }
     if (token !== searchToken) return; // a newer search is on its way
+    if (!replyBox.contains(document.activeElement)) return; // gone on to something else
     showResults(items, note, heading);
   };
 
@@ -447,7 +489,10 @@ export async function mount(container) {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(search, 220);
   });
-  replySearch.addEventListener('focus', () => { if (!replySearch.value.trim()) search(); });
+  // The list opens when it is asked for, by a click or an arrow. Not by the Tab key passing
+  // through: it would lie over the images and Keep.
+  const offer = () => { if (replyResults.hidden) search(); };
+  replySearch.addEventListener('click', offer);
 
   // A chosen reply is a pulldown too: click it to pick a different memory.
   // Until a new one is picked, the old choice stands, and Esc or clicking
@@ -461,6 +506,7 @@ export async function mount(container) {
     replyChosen.hidden = true;
     replyBox.hidden = false;
     replySearch.focus();
+    offer();
   };
   replyChosen.addEventListener('click', (e) => {
     if (!e.target.closest('.reply-chosen__clear')) changeChoice();
@@ -487,7 +533,7 @@ export async function mount(container) {
       replyChosen.focus();
       return;
     }
-    if (replyResults.hidden) return;
+    if (replyResults.hidden) { if (e.key === 'ArrowDown') { e.preventDefault(); offer(); } return; }
     if (e.key === 'ArrowDown' && picks.length) { e.preventDefault(); active = (active + 1) % picks.length; markActive(); }
     else if (e.key === 'ArrowUp' && picks.length) { e.preventDefault(); active = (active - 1 + picks.length) % picks.length; markActive(); }
     else if (e.key === 'Enter' && !(e.metaKey || e.ctrlKey)) {
@@ -518,9 +564,29 @@ export async function mount(container) {
   gistInput.value = draft.gist || '';
   contentInput.value = draft.content || '';
   // A choice made for this draft stands, if that folder is still there.
-  if (folderSelect && folders.some((f) => f.uuid === draft.folder)) folderSelect.value = draft.folder;
+  // With nothing written there is no draft to choose for, and Keep opens on the folder
+  // the window shows.
+  const written = !!((draft.gist || '').trim() || (draft.content || '').trim() || draft.replyTo);
+  if (written && folderSelect && folders.some((f) => f.uuid === draft.folder)) folderSelect.value = draft.folder;
+  sayWhere();
+  // Unless a folder was just chosen for it from that folder's own menu: the words of
+  // the draft stay, and the folder they go to is the one asked for.
+  takeAsked = () => {
+    // A page no longer on screen leaves what was asked to the one drawn next.
+    if (!form.isConnected) return;
+    const to = askedFolder;
+    askedFolder = null;
+    if (!to || !folderSelect || !folders.some((f) => f.uuid === to)) return;
+    if (folderSelect.value !== to) {
+      folderSelect.value = to;
+      folderSelect.dispatchEvent(new Event('change'));
+    }
+    // Asked for, even where the form already showed it: the draft goes there, whatever
+    // folder the window shows when Keep is next opened.
+    writeDraft({ ...readDraft(), folder: to });
+  };
   setGistHint();
-  if (draft.replyTo && draft.replyTo.folder === chosenFolder()) setReply(draft.replyTo);
+  if (draft.replyTo && draft.replyTo.folder === chosenFolder()) { setReply(draft.replyTo); if (draft.asReply) placeReply(true); }
   // These words had been handed over to be kept when the page was left or the
   // window reloaded (a folder switch, a pin): the keep goes on without the page, so
   // it has most likely happened. Or a keep still alive in this window is preparing
@@ -529,7 +595,7 @@ export async function mount(container) {
   // as the draft it is.
   if (draft.sending === 'preparing' ? unsettled > 0 : draft.sending) {
     held = true;
-    status.textContent = 'These words were being kept when this page was left or the window reloaded, so they may be kept already. Look in Memories before keeping them again. Keep is available again once the words are changed.';
+    status.textContent = 'These words were being kept when this page was left or the window reloaded, so they may be kept already. Look in the folder before keeping them again. Keep is available again once the words are changed.';
   }
   updateSubmitState();
 
@@ -539,17 +605,32 @@ export async function mount(container) {
     // a reload before they are sent leaves a draft), or sent. Once that keep is done
     // the mark is gone, and the words are saved as sent: they must not read as never kept.
     const mark = sending || (held ? (readDraft().sending || 'sent') : false);
-    writeDraft({ gist: gistInput.value, content: contentInput.value, folder: folderSelect?.value, replyTo: reply, ...(mark ? { sending: mark } : {}) });
+    writeDraft({ gist: gistInput.value, content: contentInput.value, folder: folderSelect?.value, replyTo: reply, ...(asReply ? { asReply } : {}), ...(mark ? { sending: mark } : {}) });
   }
   gistInput.addEventListener('input', saveDraft);
   contentInput.addEventListener('input', saveDraft);
   folderSelect?.addEventListener('change', () => {
+    sayWhere();
     if (reply && reply.folder !== folderSelect.value) {
       setReply(null);
-      status.textContent = 'A reply stays in the folder of the memory it answers, so this one will start a new thread.';
+      const why = 'A reply stays in the folder of the memory it answers, so this one will start a new thread.';
+      // Why Keep is waiting is still said, or its button is off with no reason in sight.
+      status.textContent = held ? `${status.textContent} ${why}` : why;
     }
     saveDraft();
   });
+  // Now that a change of folder is listened for, and a draft a keep has is marked so.
+  takeAsked();
+  // A reply asked for from a memory opened over this page. Not while a keep has the words.
+  takeReply = (to) => {
+    if (!form.isConnected || keeping) return;
+    if (folderSelect && folders.some((f) => f.uuid === to.folder)) folderSelect.value = to.folder;
+    sayWhere();
+    setReply(to);
+    placeReply(true);
+    saveDraft();
+    setTimeout(() => contentInput.focus(), 0);
+  };
 
   // Focus where the writing starts: the gist, or the words of a reply.
   setTimeout(() => (reply ? contentInput : gistInput).focus(), 0);
@@ -640,25 +721,28 @@ export async function mount(container) {
       drawImages();
       const answered = parent ? `, a reply to ${String(parent).slice(0, 8).toUpperCase()}` : '';
       clearDraft();
-      if (chosen && chosen !== shown?.uuid) {
+      // The folder on screen now: another can have been shown since this page opened.
+      const onScreen = (getState().folders?.folders || []).find((f) => f.current)?.uuid || shown?.uuid;
+      if (chosen && chosen !== onScreen) {
         // It went elsewhere, so the list here won't show it. Say so, and stay.
         const name = folders.find((f) => f.uuid === chosen)?.name || 'that folder';
-        status.textContent = `Kept in ${name} · ${shortUuid}${answered}`;
+        sayDone(status, `Kept in ${name} · ${shortUuid}${answered}`);
         gistInput.value = '';
         contentInput.value = '';
-        folderSelect.value = shown.uuid;
+        if (folderSelect) folderSelect.value = onScreen;
+        sayWhere();
         setReply(null);
         idle();
         updateSubmitState();
         gistInput.focus();
         return;
       }
-      status.textContent = `Kept · ${shortUuid}${answered}`;
+      sayDone(status, `Kept · ${shortUuid}${answered}`);
       // Navigate to Recent and select the new memory
       // Only if the person is still here: they may have gone to another page meanwhile.
       setTimeout(() => { if (getState().currentSurface === 'remember') navigate('recent'); }, 300);
     } catch (err) {
-      status.textContent = `Couldn't save: ${err?.message || err}`;
+      status.textContent = `Couldn't keep it: ${err?.message || err}`;
       // Not kept, so the draft is an ordinary one again. If Keep has been opened
       // since, its draft is its own: the mark comes off only if it is still these words.
       if (sending) {

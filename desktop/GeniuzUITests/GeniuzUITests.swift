@@ -26,6 +26,9 @@ final class GeniuzUITests: XCTestCase {
     func testExample() throws {
         // UI tests must launch the application that they test.
         let app = XCUIApplication()
+        // The app starts nothing of its own when tests launched it: it must not run as
+        // Geniuz on the data directory of whoever runs the tests (AppDelegate.startedByTests).
+        app.launchEnvironment["GENIUZ_STARTED_BY_TESTS"] = "1"
         app.launch()
 
         // Use XCTAssert and related functions to verify your tests produce the correct results.
@@ -37,7 +40,9 @@ final class GeniuzUITests: XCTestCase {
     func testLaunchPerformance() throws {
         // This measures how long it takes to launch your application.
         measure(metrics: [XCTApplicationLaunchMetric()]) {
-            XCUIApplication().launch()
+            let app = XCUIApplication()
+            app.launchEnvironment["GENIUZ_STARTED_BY_TESTS"] = "1"
+            app.launch()
         }
     }
 }

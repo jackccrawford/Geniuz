@@ -63,7 +63,7 @@ struct FolderOption: Decodable, Identifiable, Equatable {
 
 /// Geniuz stores times as UTC "yyyy-MM-dd HH:mm:ss". A fixed-format parser
 /// needs the POSIX locale, or a 12-hour or non-Gregorian setting breaks it.
-private let storedTime: DateFormatter = {
+let storedTime: DateFormatter = {
     let fmt = DateFormatter()
     fmt.locale = Locale(identifier: "en_US_POSIX")
     fmt.calendar = Calendar(identifier: .gregorian)
@@ -72,18 +72,18 @@ private let storedTime: DateFormatter = {
     return fmt
 }()
 
-/// With many folders, a menu of all of them is a wall. Show the one in use,
-/// the pinned ones and those written in the last week (newest first, up to
+/// With many folders, a menu of all of them is a wall. Show the one in use
+/// and those written in the last week (newest first, up to
 /// ten); the dashboard has the rest.
 func shortlist(_ folders: [FolderOption], showing: String? = nil, over limit: Int = 20) -> [FolderOption] {
-    guard folders.count > limit else { return folders }
+    guard folders.count > limit else { return folders.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending } }
     let weekAgo = Date().addingTimeInterval(-7 * 86400)
     let recent = folders
         .filter { f in f.lastWritten.flatMap { storedTime.date(from: String($0.prefix(19)).replacingOccurrences(of: "T", with: " ")) }.map { $0 > weekAgo } ?? false }
         .sorted { ($0.lastWritten ?? "") > ($1.lastWritten ?? "") }
         .prefix(10)
     var seen = Set<String>()
-    return (folders.filter { $0.uuid == showing } + folders.filter { $0.inUse } + folders.filter { $0.pinned == true } + recent)
+    return (folders.filter { $0.uuid == showing } + folders.filter { $0.inUse } + recent)
         .filter { seen.insert($0.uuid).inserted }
 }
 
@@ -153,6 +153,10 @@ class GeniuzService: ObservableObject {
     @Published var foldersKnown: Bool = false
     private var foldersListed = false
     @Published var memoryCount: Int = 0
+    /// True when the menu shows every folder's newest memories, not one folder's
+    /// (`MenuRecent.showsAll`). From the folders and the pick as they are now, so the
+    /// menu says what was just picked at once; the rows follow when they have been read.
+    var showsAllFolders: Bool { MenuRecent.showsAll(folders, picked: shownFolderID) }
     @Published var recentGists: [String] = []
     @Published var recentMemories: [RecentMemory] = []
     @Published var mcpInstalled: Bool = false
@@ -163,6 +167,7 @@ class GeniuzService: ObservableObject {
     @Published var folderExists: Bool = false
     @Published var recentExpanded: Bool = false
     @Published var restartRequired: Bool = false
+    private var restartingClaude = false
     /// My memory waits to move until a Claude Desktop opened before this Geniuz restarts.
     @Published var firstFolderWaitsOnClaude: Bool = false
     private let firstFolderNoticeKey = "firstFolderNoticeAnsweredBy"
@@ -186,6 +191,10 @@ class GeniuzService: ObservableObject {
     /// Optional callback fired after each state refresh so non-SwiftUI surfaces
     /// (the NSStatusItem button tooltip) can re-read derived strings.
     var onStateChange: (() -> Void)?
+
+    /// Closes the menu. Set by whoever shows it; called when a click in it has opened
+    /// the dashboard, which is where the person is looking next.
+    var closeMenu: (() -> Void)?
 
     /// Tooltip text shown on hover of the menu-bar icon.
     /// Identity + count, then the
@@ -335,6 +344,12 @@ class GeniuzService: ObservableObject {
         refresh()
     }
 
+    /// Show every folder's newest memories again: no folder is picked.
+    func showAllFolders() {
+        shownFolderID = nil
+        refresh()
+    }
+
     var settingsPath: String {
         return "\(dataDir)/settings.json"
     }
@@ -354,7 +369,11 @@ class GeniuzService: ObservableObject {
         return "\(realHome)/Library/Application Support/Claude/claude_desktop_config.json"
     }
 
-    init() {
+    /// `live: false` makes a service that reads nothing and starts nothing: no data
+    /// directory, no timer, no look at Claude or GitHub. Its published state is whatever
+    /// it is given, which is how the menu is drawn in a chosen state (the tests' pictures).
+    init(live: Bool = true) {
+        guard live else { return }
         NSLog("[geniuz-app] init — realHome=%@ folderPath=%@", realHome, folderPath)
         availableUpdate = readUpdateFile()
         refresh()
@@ -381,13 +400,17 @@ class GeniuzService: ObservableObject {
     /// Where the menu's background reads run, one at a time.
     private let work = DispatchQueue(label: "geniuz.menu.work", qos: .utility)
 
-    func refresh() {
+    /// `relist` asks the binary for the folders again whatever their age: the menu is
+    /// being opened, and what it shows should be what is there now.
+    func refresh(relist: Bool = false) {
         // Read on the main thread, where it's written; the reads below run elsewhere.
         let shown = Thread.isMainThread ? shownFolderID : nil
         guard Thread.isMainThread else {
-            DispatchQueue.main.async { [weak self] in self?.refresh() }
+            DispatchQueue.main.async { [weak self] in self?.refresh(relist: relist) }
             return
         }
+        // As many as the menu may show, and at least one for the tooltip.
+        let keep = min(max(settings.recentMemoriesCount, 1), 20)
         let claudes = Set(NSWorkspace.shared.runningApplications
             .filter { $0.bundleIdentifier == claudeBundleID }
             .map { $0.processIdentifier })
@@ -396,9 +419,11 @@ class GeniuzService: ObservableObject {
         // ever touched there, because concurrent refreshes race.
         work.async { [weak self] in
             guard let self = self else { return }
+            if relist { self.foldersReadAt = .distantPast }
             let folders = self.readFolders()
             let listed = self.foldersListed
-            let folder = self.readFolder(shown: shown)
+            let all = MenuRecent.showsAll(folders, picked: shown)
+            let folder = all ? self.readAllFolders(folders, keep: keep) : self.readFolder(shown: shown)
             // The full check runs the registered program, so once per launch is enough.
             let entry = self.readClaudeEntry(runIt: !self.verifiedThisLaunch)
             self.verifiedThisLaunch = true
@@ -800,17 +825,17 @@ class GeniuzService: ObservableObject {
         let gist: String
         let parentUuid: String?  // nil only when the row stored NULL; populated rows match the convention
         let createdAt: String?   // UTC, `YYYY-MM-DD HH:MM:SS`
-        /// "4 days ago". A stamp a little ahead of this clock reads as now.
+        /// The folder it is in, where that is known: what a click on its row opens it by.
+        var folderID: String? = nil
+        /// That folder's name, set only where the list holds more than one folder's
+        /// memories, so a row says which.
+        var folderName: String? = nil
+        /// A row's own identity: a copy of a folder holds memories with the same IDs.
+        var rowID: String { "\(folderID ?? ""):\(id)" }
+        /// "11:24 AM", "Yesterday at 9:16 PM", "Dec 3" (`MenuRecent.when`).
         var when: String? {
-            guard let raw = createdAt else { return nil }
-            let parser = DateFormatter()
-            parser.locale = Locale(identifier: "en_US_POSIX")
-            parser.timeZone = TimeZone(identifier: "UTC")
-            parser.dateFormat = "yyyy-MM-dd HH:mm:ss"
-            guard let date = parser.date(from: raw) else { return nil }
-            let formatter = RelativeDateTimeFormatter()
-            formatter.unitsStyle = .full
-            return formatter.localizedString(for: min(date, Date()), relativeTo: Date())
+            guard let raw = createdAt, let date = storedTime.date(from: String(raw.prefix(19)).replacingOccurrences(of: "T", with: " ")) else { return nil }
+            return MenuRecent.when(date)
         }
         var isThreadFollowup: Bool {
             // A follow-up has a parent and that parent isn't itself.
@@ -826,6 +851,55 @@ class GeniuzService: ObservableObject {
         var recentGists: [String] = []  // legacy, kept so existing call sites compile
     }
 
+    /// A folder's file opened to be read and nothing else, or nil where it can't be.
+    /// The caller closes it.
+    private func openForReading(_ path: String) -> OpaquePointer? {
+        // Read through the WAL, or the newest memories wouldn't show until they
+        // were flushed to the main file. That needs to touch the -shm file, so
+        // a folder this app can't write to falls back to reading the main file
+        // alone: slightly behind beats blank.
+        var db: OpaquePointer?
+        for mode in ["mode=ro", "mode=ro&immutable=1"] {
+            if db != nil { sqlite3_close(db); db = nil }
+            let uri = FolderURI.uri(path, query: mode)
+            let rc = sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_URI, nil)
+            // A failed open still hands back a handle: close it, or it passes for an open folder.
+            guard rc == SQLITE_OK else { sqlite3_close(db); db = nil; continue }
+            if sqlite3_exec(db, "SELECT 1 FROM memories LIMIT 1", nil, nil, nil) == SQLITE_OK { return db }
+        }
+        // Opened and not readable is not open: SQLite reads nothing of a file until it is asked.
+        sqlite3_close(db)
+        return nil
+    }
+
+    /// The newest `limit` memories of an open folder, newest first, with the parent
+    /// each answers so the menu can mark a reply.
+    private func newestMemories(_ db: OpaquePointer?, limit: Int) -> [RecentMemory] {
+        var rows: [RecentMemory] = []
+        var stmt: OpaquePointer?
+        let sql = """
+            SELECT memory_uuid,
+                   COALESCE(json_extract(payload, '$.gist'),
+                            substr(json_extract(payload, '$.content'), 1, 100)),
+                   parent_uuid,
+                   created_at
+            FROM memories
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT \(max(limit, 0))
+        """
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let id = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? ""
+                let gist = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
+                let parent = sqlite3_column_text(stmt, 2).map { String(cString: $0) }
+                let created = sqlite3_column_text(stmt, 3).map { String(cString: $0) }
+                rows.append(RecentMemory(id: id, gist: gist, parentUuid: parent, createdAt: created))
+            }
+        }
+        sqlite3_finalize(stmt)
+        return rows
+    }
+
     private func readFolder(shown: String?) -> FolderInfo {
         var info = FolderInfo()
         let path = folderPath(shown: shown)
@@ -836,21 +910,7 @@ class GeniuzService: ObservableObject {
         guard fileExists else { return info }
         info.exists = true
 
-        // Read through the WAL, or the newest memories wouldn't show until they
-        // were flushed to the main file. That needs to touch the -shm file, so
-        // a folder this app can't write to falls back to reading the main file
-        // alone: slightly behind beats blank.
-        var db: OpaquePointer?
-        for mode in ["mode=ro", "mode=ro&immutable=1"] {
-            if db != nil { sqlite3_close(db); db = nil }
-            let uri = FolderURI.uri(path, query: mode)
-            let rc = sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_URI, nil)
-            NSLog("[geniuz-app] sqlite3_open rc=%d path=%@", rc, uri)
-            // A failed open still hands back a handle: close it, or it passes for an open folder.
-            guard rc == SQLITE_OK else { sqlite3_close(db); db = nil; continue }
-            if sqlite3_exec(db, "SELECT 1 FROM memories LIMIT 1", nil, nil, nil) == SQLITE_OK { break }
-        }
-        guard db != nil else { return info }
+        guard let db = openForReading(path) else { return info }
         defer { sqlite3_close(db) }
 
         // Memory count
@@ -862,31 +922,68 @@ class GeniuzService: ObservableObject {
         }
         sqlite3_finalize(stmt)
 
-        // Recent memories with parent UUID for threading viz. Fetch up to 20 to give
-        // the settings UI headroom (recent_memories_count caps display, not fetch).
-        let sql = """
-            SELECT memory_uuid,
-                   COALESCE(json_extract(payload, '$.gist'),
-                            substr(json_extract(payload, '$.content'), 1, 100)),
-                   parent_uuid,
-                   created_at
-            FROM memories
-            ORDER BY created_at DESC, rowid DESC
-            LIMIT 20
-        """
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                let id = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? ""
-                let gist = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
-                let parent = sqlite3_column_text(stmt, 2).map { String(cString: $0) }
-                let created = sqlite3_column_text(stmt, 3).map { String(cString: $0) }
-                info.recentMemories.append(RecentMemory(id: id, gist: gist, parentUuid: parent, createdAt: created))
-                info.recentGists.append(gist)
-            }
+        // Fetch up to 20 to give the settings UI headroom (recent_memories_count caps
+        // display, not fetch). Each row carries its folder's ID where the binary's list
+        // names the folder at this path, so a click on it can open it.
+        let folderID = shownFolder(in: cachedFolders, shown: shown)?.uuid
+        info.recentMemories = newestMemories(db, limit: 20).map { row in
+            var row = row
+            row.folderID = folderID
+            return row
         }
-        sqlite3_finalize(stmt)
+        info.recentGists = info.recentMemories.map(\.gist)
 
         NSLog("[geniuz-app] folder: %d memories, %d recent", info.memories, info.recentMemories.count)
+        return info
+    }
+
+    // MARK: - Every folder's newest memories
+
+    /// What the last read of every folder was made from, and what it gave. On the
+    /// refresh queue only, like the folder cache.
+    private var allFoldersStamp = ""
+    private var allFoldersNewest: [RecentMemory] = []
+
+    /// When a folder's file, or the log beside it that new memories land in first, last changed.
+    private func lastChanged(_ path: String) -> Date? {
+        let fm = FileManager.default
+        let dates = [path, path + "-wal"].compactMap { (try? fm.attributesOfItem(atPath: $0))?[.modificationDate] as? Date }
+        return dates.max()
+    }
+
+    /// The `keep` newest memories of all the folders together, each with its folder.
+    /// Only the few folders that can hold them are opened (`MenuRecent.candidates`),
+    /// and only when one of those has changed since the last look: between times this
+    /// costs a look at each folder's file date.
+    private func readAllFolders(_ folders: [FolderOption], keep: Int) -> FolderInfo {
+        var info = FolderInfo()
+        info.exists = true
+        info.memories = folders.reduce(0) { $0 + ($1.memories ?? 0) }
+
+        let picked = MenuRecent.candidates(folders, keep: keep) { self.lastChanged($0.path) }
+        let stamp = "\(keep)|" + picked.map { f in
+            "\(f.uuid)|\(f.name)|\(self.lastChanged(f.path)?.timeIntervalSince1970 ?? 0)"
+        }.joined(separator: ",")
+        if stamp != allFoldersStamp {
+            // A folder that couldn't be opened is tried again at the next look, not left out
+            // until some folder's file changes.
+            var allOpened = true
+            let lists: [[RecentMemory]] = picked.map { f in
+                guard let db = openForReading(f.path) else { allOpened = false; return [] }
+                defer { sqlite3_close(db) }
+                return newestMemories(db, limit: keep).map { row in
+                    var row = row
+                    row.folderID = f.uuid
+                    row.folderName = f.name
+                    return row
+                }
+            }
+            allFoldersNewest = MenuRecent.newest(lists, keep: keep)
+            allFoldersStamp = allOpened ? stamp : ""
+            NSLog("[geniuz-app] all folders: read %d of %d, %d recent", picked.count, folders.count, allFoldersNewest.count)
+        }
+        info.recentMemories = allFoldersNewest
+        info.recentGists = allFoldersNewest.map(\.gist)
         return info
     }
 
@@ -913,12 +1010,17 @@ class GeniuzService: ObservableObject {
 
     /// An entry isn't a connection: Claude can't start a program that's gone.
     private func readClaudeEntry(runIt: Bool) -> ClaudeEntry {
-        guard let data = FileManager.default.contents(atPath: claudeConfigPath) else { return .absent }
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return .unreadable }
-        let servers = json["mcpServers"] as? [String: Any] ?? [:]
-        guard let entry = servers.first(where: { $0.key.lowercased() == "geniuz" })?.value as? [String: Any] else {
-            return .absent
+        let data: Data
+        switch ClaudeConfig.found(atPath: claudeConfigPath) {
+        case .nothing: return .absent
+        // There and not to be read: never taken for a file with no entry, or the next
+        // step would write a new one in its place.
+        case .unreadable: return .unreadable
+        case .bytes(let bytes): data = bytes
         }
+        guard let json = ClaudeConfig.settings(in: data),
+              let servers = ClaudeConfig.servers(in: json) else { return .unreadable }
+        guard let entry = ClaudeConfig.entry(in: servers) else { return .absent }
         let command = entry["command"] as? String ?? ""
         guard command.hasPrefix("/") else { return .healthy }
         return ClaudeCommand.works(command, probe: runIt) ? .healthy : .broken
@@ -956,33 +1058,15 @@ class GeniuzService: ObservableObject {
     private func connectClaude(thenOfferRestart: Bool) {
         guard !runningFromTemporaryLocation else { return }
 
-        var config: [String: Any] = [:]
-        if let data = FileManager.default.contents(atPath: claudeConfigPath) {
-            // Never replace settings we can't read: they're Claude's, and may be someone's work.
-            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                claudeConfigUnreadable = true
-                return
-            }
-            config = json
-        } else {
-            let dir = (claudeConfigPath as NSString).deletingLastPathComponent
-            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        }
-
-        var servers = config["mcpServers"] as? [String: Any] ?? [:]
-        // One entry, whatever older versions or the command line called it. Keep its env.
-        var entry: [String: Any] = [:]
-        for key in servers.keys where key.lowercased() == "geniuz" {
-            if let old = servers[key] as? [String: Any] { entry = old }
-            servers.removeValue(forKey: key)
-        }
-        entry["command"] = geniuzBinaryPath
-        entry["args"] = ["mcp", "serve"]
-        servers["Geniuz"] = entry
-        config["mcpServers"] = servers
-
-        guard let data = try? JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys]),
-              (try? data.write(to: URL(fileURLWithPath: claudeConfigPath), options: .atomic)) != nil else {
+        // Never replace settings we can't make sense of: they're Claude's, and may be
+        // someone's work. ClaudeConfig decides, and writes; it is tested on files of its own.
+        switch ClaudeConfig.connect(command: geniuzBinaryPath, atPath: claudeConfigPath) {
+        case .connected:
+            break
+        case .leftAlone:
+            claudeConfigUnreadable = true
+            return
+        case .failed:
             NSLog("[geniuz-app] couldn't write the Claude Desktop config")
             return
         }
@@ -1057,24 +1141,50 @@ class GeniuzService: ObservableObject {
     }
 
     func restartClaude() {
+        // One at a time: a second press while the first is waited for would wait for the
+        // Claude the first one has just opened, and call it one that never ended.
+        guard !restartingClaude else { return }
         let running = NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == claudeBundleID }
         guard let url = running.first?.bundleURL
                 ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: claudeBundleID) else { return }
+        restartingClaude = true
         running.forEach { $0.terminate() }
-        reopen(url, attempts: 40)
+        reopen(url, once: running, attempts: 40)
     }
 
-    /// Claude may ask to save or take a moment to quit, so wait for it rather than guess.
-    private func reopen(_ url: URL, attempts: Int) {
-        let stillOpen = NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == claudeBundleID }
-        if stillOpen {
-            guard attempts > 0 else { return }
+    /// Claude may ask to save or take a moment to quit, so wait for it rather than guess:
+    /// for the very ones asked to quit, not for one the person has opened since.
+    private func reopen(_ url: URL, once closing: [NSRunningApplication], attempts: Int) {
+        if closing.contains(where: { !$0.isTerminated }) {
+            guard attempts > 0 else {
+                restartingClaude = false
+                claudeIsStillOpen(url)
+                return
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                self?.reopen(url, attempts: attempts - 1)
+                self?.reopen(url, once: closing, attempts: attempts - 1)
             }
             return
         }
+        restartingClaude = false
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, _ in }
+    }
+
+    /// It was asked to quit and hasn't ended: it may be asking the person something, or
+    /// macOS keeps it running in the background (macOS 27, seen with Claude: gone from the
+    /// screen, its Geniuz servers still the old ones). Bring it back rather than leave
+    /// someone without it, and say what ends it.
+    private func claudeIsStillOpen(_ url: URL) {
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, _ in }
+        // From the run loop, not the main queue, which would stand still until it is answered.
+        RunLoop.main.perform {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "Claude hasn\u{2019}t restarted yet"
+            alert.informativeText = "If it\u{2019}s asking you something, answer that first. Otherwise quit Claude, and if its icon stays in the Dock, Control-click it and choose Stop Running in Background. Then open Claude again."
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+        }
     }
 
     /// A menubar app shows nothing when it opens, so the first launch opens the dashboard.
@@ -1223,16 +1333,47 @@ class GeniuzService: ObservableObject {
         }
     }
 
+    /// How the dashboard is opened from here: brought to the front, and, where this
+    /// menu was itself started on another data directory (GENIUZ_HOME), started on the
+    /// same one. Otherwise the menu would list one directory's memories and open a
+    /// window on another's.
+    private func dashboardConfiguration() -> NSWorkspace.OpenConfiguration {
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        if let home = ProcessInfo.processInfo.environment["GENIUZ_HOME"], !home.isEmpty {
+            config.environment = ["GENIUZ_HOME": home]
+        }
+        return config
+    }
+
     /// Launch the dashboard nested inside this app. Asking by URL scheme could reach a
     /// stale registration, since macOS remembers every temporary location an app ran from.
     func openDashboard() {
+        closeMenu?()
         guard let nested = Bundle.main.url(forResource: "Geniuz", withExtension: "app") else {
             showDashboardError("This copy of Geniuz is missing its dashboard. Download it again from geniuz.life.")
             return
         }
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = true
-        NSWorkspace.shared.openApplication(at: nested, configuration: config) { [weak self] _, error in
+        NSWorkspace.shared.openApplication(at: nested, configuration: dashboardConfiguration()) { [weak self] _, error in
+            if let error = error {
+                self?.showDashboardError("Try again in a moment. Details: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// A row of the menu: the dashboard opens showing that memory, as it shows any
+    /// memory, on whatever page it was. Where the row's folder isn't known, or an ID
+    /// isn't one a link can carry, the dashboard is opened as it is.
+    func openMemory(_ memory: RecentMemory) {
+        guard let nested = Bundle.main.url(forResource: "Geniuz", withExtension: "app"),
+              let folder = memory.folderID,
+              let link = MenuRecent.link(folder: folder, memory: memory.id) else {
+            openDashboard()
+            return
+        }
+        closeMenu?()
+        // Handed to this copy of the dashboard by path, as Settings is (see openSettings).
+        NSWorkspace.shared.open([link], withApplicationAt: nested, configuration: dashboardConfiguration()) { [weak self] _, error in
             if let error = error {
                 self?.showDashboardError("Try again in a moment. Details: \(error.localizedDescription)")
             }
@@ -1259,11 +1400,10 @@ class GeniuzService: ObservableObject {
             openAbout()
             return
         }
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = true
+        closeMenu?()
         // Handed to this copy of the dashboard by path, not by asking macOS who owns
         // the scheme: it remembers every temporary place an app once ran from.
-        NSWorkspace.shared.open([page], withApplicationAt: nested, configuration: config) { [weak self] _, error in
+        NSWorkspace.shared.open([page], withApplicationAt: nested, configuration: dashboardConfiguration()) { [weak self] _, error in
             if error != nil {
                 DispatchQueue.main.async { self?.openAbout() }
             }
@@ -1324,7 +1464,7 @@ enum ApplicationsMover {
         let alert = NSAlert()
         alert.messageText = "Replace the older Geniuz?"
         alert.informativeText = "There are two copies of Geniuz in Applications: this one (\(mine)) and an older one (\(older)). "
-            + "Until the older one is replaced, Terminal and your AI keep using it. "
+            + "Until the older one is replaced, Terminal and your AI go on using it. "
             + "It goes to the Trash; your memories aren't in it and aren't touched."
         alert.addButton(withTitle: "Replace")
         alert.addButton(withTitle: "Keep Both")

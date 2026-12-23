@@ -2121,6 +2121,66 @@ fn a_face_is_chosen_changed_and_cleared_and_earlier_faces_are_kept() {
     assert_eq!(kept, 2);
 }
 
+/// A face has a colour, by name: chosen, changed and cleared like the face, kept in
+/// the folder itself, and set together with the face or apart from it.
+#[test]
+fn a_faces_colour_is_one_of_a_few_names_and_is_kept_in_the_folder() {
+    let (_tmp, reg) = setup();
+    let work = reg.create("Work", "", None).unwrap();
+    assert_eq!(work.tint, "", "a new folder has no colour");
+    assert_eq!(reg.set_tint("Work", " Amber ").unwrap().tint, "amber");
+    assert_eq!(reg.find("Work").unwrap().tint, "amber", "it is read back from the folder itself");
+    assert_eq!(reg.find("Work").unwrap().face, "", "a colour leaves the face as it was");
+    assert_eq!(reg.set_face("Work", "🧰").unwrap().tint, "amber", "a face leaves the colour as it was");
+    // Both at once, and each alone through the same door.
+    let both = reg.set_look("Work", Some("🌱"), Some("moss")).unwrap();
+    assert_eq!((both.face.as_str(), both.tint.as_str()), ("🌱", "moss"));
+    let same = reg.set_look("Work", None, None).unwrap();
+    assert_eq!((same.face.as_str(), same.tint.as_str()), ("🌱", "moss"));
+    assert_eq!(reg.set_tint("Work", "").unwrap().tint, "", "an empty colour clears it");
+    // Both earlier colours are still in the folder, dated, like earlier faces.
+    let kept: i64 = open_read_only(&work.db_path).unwrap()
+        .query_row("SELECT COUNT(*) FROM _meta WHERE key LIKE 'folder_tint@%' AND value IN ('amber', 'moss')", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, 2);
+    // Every name on the list is taken, and nothing else is.
+    for tint in TINTS {
+        assert_eq!(reg.set_tint("Work", tint).unwrap().tint, *tint);
+    }
+    for bad in ["red", "#E0A43B", "teal moss", "rgb(0,0,0)", "teal;", "\"><script>", "amberr"] {
+        let refused = reg.set_tint("Work", bad).unwrap_err();
+        assert!(refused.starts_with("A folder's colour is one of: teal, moss, amber"), "{bad:?}: {refused}");
+    }
+    assert_eq!(reg.find("Work").unwrap().tint, "slate", "a refused colour changes nothing");
+    // A colour that is refused leaves a face given with it unwritten, and the other way round.
+    assert!(reg.set_look("Work", Some("🍋"), Some("red")).is_err());
+    assert!(reg.set_look("Work", Some("W"), Some("teal")).is_err());
+    let after = reg.find("Work").unwrap();
+    assert_eq!((after.face.as_str(), after.tint.as_str()), ("🌱", "slate"));
+    assert!(reg.set_tint("Nope", "teal").unwrap_err().starts_with("No folder called"));
+}
+
+/// A colour read from a file Geniuz didn't write is one of the names or nothing: what
+/// is read goes into a page's markup.
+#[test]
+fn a_colour_in_a_received_file_is_one_of_the_names_or_none() {
+    let (tmp, reg) = setup();
+    let dir = tmp.path().join("received");
+    let stored = [("Coral", "coral"), ("x\" onload=\"y", ""), ("chartreuse", ""), (" sky\n", "sky")];
+    let mut sent = Vec::new();
+    for (n, (stored, _)) in stored.iter().enumerate() {
+        let made = Registry::new(tmp.path().join(format!("sender{n}"))).create(&format!("Gift {n}"), "", None).unwrap();
+        copy_dir(made.db_path.parent().unwrap(), &dir.join(format!("x{n}")));
+        rusqlite::Connection::open(dir.join(format!("x{n}")).join(DB_FILE)).unwrap()
+            .execute("INSERT INTO _meta VALUES ('folder_tint', ?1)", [stored]).unwrap();
+        sent.push(made);
+    }
+    reg.add(&dir).unwrap();
+    for (made, (stored, shown)) in sent.iter().zip(stored) {
+        assert_eq!(reg.find(&made.short_id()).unwrap().tint, shown, "stored as {stored:?}");
+    }
+}
+
 #[test]
 fn a_face_is_one_emoji_and_never_letters() {
     for ok in ["🍋", "🇫🇷", "👨‍👩‍👧", "1️⃣", "👋🏽", "⛷️", "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}", ""] {
@@ -3470,6 +3530,226 @@ fn whatever_changes_shows_in_the_next_listing_that_remembers() {
     }
 }
 
+/// A lookup that remembers answers as the plain one does, whatever is asked and
+/// whatever state the folders are in: by ID, by short ID, by name in any case, for a
+/// folder that isn't there, after a change, and for a folder with two copies.
+#[test]
+fn a_lookup_that_remembers_answers_as_the_plain_one_does() {
+    let (_tmp, reg) = setup();
+    let work = reg.create("Work", "", None).unwrap();
+    let play = reg.create("Play", "", None).unwrap();
+    let mut seen = Remembered::default();
+    let same = |seen: &mut Remembered, what: &str| {
+        for q in [work.uuid.as_str(), &work.short_id(), &work.short_id().to_lowercase(), "work", " Work ", "Play", &play.uuid, "Nothing", "0000000A", ""] {
+            assert_eq!(reg.find_remembering(q, seen), reg.find(q), "{what}: asked for {q:?}");
+        }
+    };
+    same(&mut seen, "new folders");
+    for _ in 0..2 {
+        let_a_minute_pass(&reg);
+        same(&mut seen, "folders at rest");
+    }
+    assert_eq!(reg.find_remembering(&work.uuid, &mut seen).unwrap(), work);
+
+    reg.describe("Work", "notes from work").unwrap();
+    assert_eq!(reg.find_remembering(&work.uuid, &mut seen).unwrap().description, "notes from work");
+    reg.rename("Play", "Rest").unwrap();
+    assert_eq!(reg.find_remembering("rest", &mut seen).unwrap().uuid, play.uuid);
+    assert!(reg.find_remembering("Play", &mut seen).unwrap_err().starts_with("No folder called \"Play\""));
+
+    // Two copies: neither is found, and the reason is the plain lookup's.
+    let_a_minute_pass(&reg);
+    same(&mut seen, "before a second copy");
+    copy_dir(work.db_path.parent().unwrap(), &reg.home.join("a-copy-of-work"));
+    let refused = reg.find_remembering(&work.uuid, &mut seen).unwrap_err();
+    assert!(refused.contains("Move one of them out of Geniuz's reach first"), "{refused}");
+    same(&mut seen, "a folder with two copies");
+}
+
+/// The newest memories of every folder come together, newest first, each with its
+/// folder and the count of everything; a folder whose newest is older than what was
+/// found is not opened; and long words are cut to what was asked for.
+#[test]
+fn the_newest_of_every_folder_are_read_together_and_a_folder_too_old_to_matter_stays_closed() {
+    let (_tmp, reg) = setup();
+    let a = reg.create("Alpha", "", None).unwrap();
+    let b = reg.create("Beta", "", None).unwrap();
+    let old = reg.create("Old", "", None).unwrap();
+    reg.create("Empty", "", None).unwrap();
+    let open = |f: &Folder| crate::db::DatabaseManager::open_existing(&f.db_path.to_string_lossy()).unwrap();
+    let put = |f: &Folder, at: &str, text: &str| {
+        open(f).keep_at_for_tests(text, text, None, Some(at), None).unwrap();
+    };
+    put(&a, "2026-03-01 09:00:00", "a1");
+    put(&b, "2026-03-02 09:00:00", "b1");
+    put(&a, "2026-03-03 09:00:00", "a2");
+    put(&b, "2026-03-04 09:00:00", "b2");
+    put(&a, "2026-03-05 09:00:00", "a3");
+    put(&old, "2025-01-01 09:00:00", "o1");
+    put(&old, "2025-01-02 09:00:00", "o2");
+    let mut seen = Remembered::default();
+    let gists = |n: &Newest| n.hits.iter().map(|h| format!("{}:{}", h.folder.name, h.entry.gist)).collect::<Vec<_>>();
+
+    let all = newest_across(&reg, &mut seen, 10, 100);
+    assert_eq!(gists(&all), ["Alpha:a3", "Beta:b2", "Alpha:a2", "Beta:b1", "Alpha:a1", "Old:o2", "Old:o1"]);
+    assert_eq!((all.memories, all.folders), (7, 3), "the folders with nothing in them are not counted");
+    assert!(all.skipped.is_empty());
+    assert_eq!(all.hits[0].entry.content.as_deref(), Some("a3"), "each comes with its words");
+    assert_eq!(all.hits[0].folder.uuid, a.uuid);
+
+    let three = newest_across(&reg, &mut seen, 3, 100);
+    assert_eq!(gists(&three), ["Alpha:a3", "Beta:b2", "Alpha:a2"]);
+    assert_eq!((three.memories, three.folders), (7, 3), "the count is of everything, not of what is shown");
+    assert!(newest_across(&reg, &mut seen, 0, 100).hits.is_empty());
+    assert_eq!(gists(&newest_across(&reg, &mut seen, 1, 100)), ["Alpha:a3"]);
+
+    // A folder whose newest is older than the oldest found is left closed: the index
+    // beside its file is not rewritten, as it is whenever the file is opened.
+    for _ in 0..2 {
+        let_a_minute_pass(&reg);
+        newest_across(&reg, &mut seen, 3, 100);
+    }
+    #[cfg(unix)]
+    {
+        let shm = PathBuf::from(format!("{}-shm", old.db_path.display()));
+        let written = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&shm).expect("an index beside the file").set_modified(then).unwrap();
+        let before = written(&shm);
+        assert!(before.is_some());
+        assert_eq!(gists(&newest_across(&reg, &mut seen, 3, 100)), ["Alpha:a3", "Beta:b2", "Alpha:a2"]);
+        assert_eq!(written(&shm), before, "a folder too old to matter was opened");
+        // With room for what it holds, it is read.
+        assert_eq!(newest_across(&reg, &mut seen, 10, 100).hits.len(), 7);
+        assert_ne!(written(&shm), before, "reading a folder no longer touches its index: this test proves nothing");
+    }
+
+    // Two kept in the same second: both are found, whichever folder is read first.
+    put(&a, "2026-04-01 12:00:00", "tie-a");
+    put(&b, "2026-04-01 12:00:00", "tie-b");
+    assert_eq!(gists(&newest_across(&reg, &mut seen, 2, 100)), ["Alpha:tie-a", "Beta:tie-b"]);
+    assert_eq!(gists(&newest_across(&reg, &mut seen, 3, 100)), ["Alpha:tie-a", "Beta:tie-b", "Alpha:a3"]);
+
+    // Words longer than asked for are cut, and marked as cut; shorter ones are whole.
+    put(&b, "2026-05-01 12:00:00", "one two three four five six seven");
+    let cut = newest_across(&reg, &mut seen, 1, 13);
+    assert_eq!(cut.hits[0].entry.content.as_deref(), Some("one two three…"));
+    let whole = newest_across(&reg, &mut seen, 1, 100);
+    assert_eq!(whole.hits[0].entry.content.as_deref(), Some("one two three four five six seven"));
+    let exactly = newest_across(&reg, &mut seen, 1, "one two three four five six seven".len());
+    assert_eq!(exactly.hits[0].entry.content.as_deref(), Some("one two three four five six seven"), "words as long as asked for are whole");
+    assert_eq!(whole.memories, 10);
+}
+
+/// The list goes on from where a page ended: the next memories, each once, however many
+/// were kept in the second the page ended at, in one folder or in several.
+#[test]
+fn the_page_after_a_page_goes_on_from_where_it_ended_and_shows_each_memory_once() {
+    let (_tmp, reg) = setup();
+    let a = reg.create("Alpha", "", None).unwrap();
+    let b = reg.create("Beta", "", None).unwrap();
+    let open = |f: &Folder| crate::db::DatabaseManager::open_existing(&f.db_path.to_string_lossy()).unwrap();
+    let put = |f: &Folder, at: &str, text: &str| {
+        open(f).keep_at_for_tests(text, text, None, Some(at), None).unwrap();
+    };
+    put(&a, "2026-03-01 09:00:00", "a1");
+    put(&b, "2026-03-02 09:00:00", "b1");
+    // Four kept in one second, two in each folder.
+    put(&a, "2026-03-03 09:00:00", "a2");
+    put(&a, "2026-03-03 09:00:00", "a3");
+    put(&b, "2026-03-03 09:00:00", "b2");
+    put(&b, "2026-03-03 09:00:00", "b3");
+    put(&a, "2026-03-05 09:00:00", "a4");
+    let mut seen = Remembered::default();
+    let written = last_written(&reg, &mut seen);
+    assert_eq!((written.memories, written.folders()), (7, 2));
+
+    // Every page size walks the whole list: nothing twice, nothing left out, and the
+    // order within the list is by time, newest first.
+    for size in 1..=8 {
+        let mut all: Vec<Hit> = Vec::new();
+        for page in 0.. {
+            assert!(page < 20, "pages of {size} never end");
+            let last_at = all.last().map(|h| h.entry.created_at.clone());
+            let shown: Vec<String> = all.iter().filter(|h| Some(&h.entry.created_at) == last_at.as_ref()).map(|h| h.entry.memory_uuid.clone()).collect();
+            let after = last_at.as_deref().map(|at| After { at, shown: &shown });
+            let next = newest_of(&written, after.as_ref(), size, 100);
+            assert!(next.hits.len() <= size);
+            assert_eq!(next.memories, 7, "the count is of everything on every page");
+            if next.hits.is_empty() {
+                break;
+            }
+            all.extend(next.hits);
+        }
+        let mut gists: Vec<&str> = all.iter().map(|h| h.entry.gist.as_str()).collect();
+        assert_eq!(gists.len(), 7, "pages of {size}: {gists:?}");
+        let times: Vec<&str> = all.iter().map(|h| h.entry.created_at.as_str()).collect();
+        assert!(times.windows(2).all(|w| w[0] >= w[1]), "pages of {size}: {times:?}");
+        gists.sort_unstable();
+        assert_eq!(gists, ["a1", "a2", "a3", "a4", "b1", "b2", "b3"], "pages of {size}");
+    }
+    // The page after the last memory is empty, and a page asked for from before any
+    // memory is too.
+    let none: [String; 0] = [];
+    assert!(newest_of(&written, Some(&After { at: "2020-01-01 00:00:00", shown: &none }), 5, 100).hits.is_empty());
+    // An ID that is not on the page takes nothing away.
+    let stranger = ["no-such-memory".to_string()];
+    assert_eq!(newest_of(&written, Some(&After { at: "2026-03-05 09:00:00", shown: &stranger }), 5, 100).hits.len(), 5);
+}
+
+/// A file that took a folder's place after the folders were listed is not read as that
+/// folder: the folder is named as one that couldn't be read, and what the file holds is
+/// not shown under its name.
+#[test]
+fn a_file_that_took_a_folders_place_is_not_read_as_that_folder() {
+    let (_tmp, reg) = setup();
+    let a = reg.create("Alpha", "", None).unwrap();
+    let b = reg.create("Beta", "", None).unwrap();
+    let open = |f: &Folder| crate::db::DatabaseManager::open_existing(&f.db_path.to_string_lossy()).unwrap();
+    open(&a).keep_at_for_tests("a1", "a1", None, Some("2026-03-01 09:00:00"), None).unwrap();
+    open(&b).keep_at_for_tests("b1", "b1", None, Some("2026-03-02 09:00:00"), None).unwrap();
+    let mut seen = Remembered::default();
+    let written = last_written(&reg, &mut seen);
+    let gists = |n: &Newest| n.hits.iter().map(|h| format!("{}:{}", h.folder.name, h.entry.gist)).collect::<Vec<_>>();
+    assert_eq!(gists(&newest_of(&written, None, 10, 100)), ["Beta:b1", "Alpha:a1"]);
+
+    // Beta's file is put where Alpha's was, with nothing beside it.
+    for ext in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{}", a.db_path.display(), ext));
+    }
+    std::fs::copy(&b.db_path, &a.db_path).unwrap();
+    let after = newest_of(&written, None, 10, 100);
+    assert_eq!(gists(&after), ["Beta:b1"], "what Beta's file holds was shown under Alpha's name");
+    assert_eq!(after.skipped, ["Alpha"]);
+    // A folder that has gone altogether is named the same way.
+    std::fs::remove_file(&a.db_path).unwrap();
+    let gone = newest_of(&written, None, 10, 100);
+    assert_eq!(gists(&gone), ["Beta:b1"]);
+    assert_eq!(gone.skipped, ["Alpha"]);
+}
+
+/// A folder whose memories can't be counted is named as one that couldn't be read, and
+/// is not passed over without a word.
+#[test]
+fn a_folder_whose_count_cant_be_read_is_named() {
+    let (_tmp, reg) = setup();
+    let a = reg.create("Alpha", "", None).unwrap();
+    let b = reg.create("Beta", "", None).unwrap();
+    let open = |f: &Folder| crate::db::DatabaseManager::open_existing(&f.db_path.to_string_lossy()).unwrap();
+    open(&a).keep_at_for_tests("a1", "a1", None, Some("2026-03-01 09:00:00"), None).unwrap();
+    open(&b).keep_at_for_tests("b1", "b1", None, Some("2026-03-02 09:00:00"), None).unwrap();
+    let mut seen = Remembered::default();
+    assert!(newest_across(&reg, &mut seen, 10, 100).skipped.is_empty());
+    // Still a folder (its name and ID are there), with its memories out of reach.
+    Connection::open(&b.db_path).unwrap().execute_batch("ALTER TABLE memories RENAME TO out_of_reach").unwrap();
+    let written = last_written(&reg, &mut seen);
+    assert_eq!(written.unread, ["Beta"]);
+    assert_eq!((written.memories, written.folders()), (1, 1), "only what could be counted is counted");
+    let found = newest_of(&written, None, 10, 100);
+    assert_eq!(found.hits.iter().map(|h| h.entry.gist.as_str()).collect::<Vec<_>>(), ["a1"]);
+    assert_eq!(found.skipped, ["Beta"]);
+}
+
 /// Archived folders are listed beside the ones in use, and are remembered the same way.
 #[test]
 fn archived_folders_are_remembered_too() {
@@ -4487,6 +4767,62 @@ fn a_first_folder_in_use_waits_for_a_later_start() {
     assert!(matches!(by_itself(&reg, &|| Ok(())), Some(FirstMove::Moved { .. })));
 }
 
+/// The servers AI apps run, and which of them are from before the last update: only
+/// `mcp serve`, only this installation's, only this person's.
+#[cfg(unix)]
+#[test]
+fn servers_from_before_the_update_are_counted() {
+    use super::first::{count_servers, Running, Servers, Started};
+    use std::time::{Duration, SystemTime};
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("Geniuz.app/Contents");
+    std::fs::create_dir_all(app.join("Resources")).unwrap();
+    std::fs::create_dir_all(app.join("MacOS")).unwrap();
+    let (cli, window, elsewhere) = (app.join("Resources/geniuz"), app.join("MacOS/geniuz-dashboard"), tmp.path().join("geniuz"));
+    for f in [&cli, &window, &elsewhere] {
+        std::fs::write(f, "program").unwrap();
+    }
+    let (after, before) = (SystemTime::now() + Duration::from_secs(60), SystemTime::now() - Duration::from_secs(60));
+    // As a link on the PATH names it, and as the app aside it was moved to does.
+    let link = tmp.path().join("bin-geniuz");
+    std::os::unix::fs::symlink(&cli, &link).unwrap();
+    let by = |pid: u32, path: &std::path::Path| Running { pid, program: format!("{} mcp serve", path.display()) };
+    let serve = |pid| by(pid, &link);
+    let started = |pid: u32| match pid {
+        1 | 6 | 9 => Started::At(after),
+        2 | 3 | 4 | 7 => Started::At(before),
+        5 => Started::AnotherPersons,
+        _ => Started::Gone,
+    };
+    let file_of = |pid: u32| match pid {
+        2 | 9 => Some(elsewhere.clone()),
+        3 => None,
+        _ => Some(cli.clone()),
+    };
+    let own = canonical(&window);
+    let count = |programs: &[Running]| count_servers(&own, None, programs, &started, &file_of);
+    let bare = |pid| Running { pid, program: "geniuz mcp serve".into() };
+    assert_eq!(count(&[]), Servers::default());
+    assert_eq!(count(&[serve(1), serve(6)]), Servers { running: 2, older: 0, unsure: 0 });
+    assert_eq!(count(&[serve(1), serve(2)]), Servers { running: 2, older: 1, unsure: 0 }, "its old file was moved aside");
+    assert_eq!(count(&[serve(3)]), Servers { running: 1, older: 1, unsure: 0 }, "its old file is gone");
+    assert_eq!(count(&[bare(1)]), Servers { running: 1, ..Servers::default() }, "named without a path, its file in place");
+    assert_eq!(count(&[bare(7)]), Servers { running: 1, older: 1, unsure: 0 });
+    assert_eq!(count(&[bare(2), bare(3), serve(1)]), Servers { running: 1, older: 0, unsure: 2 }, "its old file moved aside, or gone");
+    assert_eq!(count(&[bare(9)]), Servers::default(), "another installation's, started since");
+    assert_eq!(count(&[by(4, &elsewhere)]), Servers::default(), "another installation");
+    assert_eq!(count(&[serve(5), serve(8)]), Servers::default(), "another person's, and one gone meanwhile");
+    assert_eq!(count(&[Running { pid: 7, program: "geniuz watch".into() }]), Servers::default(), "not a server");
+    // install.sh's command line, beside a window that is a package of its own (Linux).
+    let bin = tmp.path().join("home/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("geniuz.bin"), "program").unwrap();
+    let bin = canonical(&bin);
+    let there = [by(1, &bin.join("geniuz.bin")), by(2, &bin.join("geniuz.bin"))];
+    assert_eq!(count(&there), Servers::default());
+    assert_eq!(count_servers(&own, Some(&bin), &there, &started, &file_of), Servers { running: 2, older: 1, unsure: 0 });
+}
+
 /// Which running programs are the one installed now: from the same installation, of the
 /// kinds that hold no folder open, and started after its file was put in place. An app
 /// replaced while it runs keeps its name and path, and only its start tells.
@@ -5056,6 +5392,95 @@ fn guards_live_exactly_as_long_as_the_link() {
     assert_eq!(std::fs::read_to_string(&wal).unwrap(), "someone's");
 }
 
+/// Runs `scan` with this thread's refused tries for the folders' lock counted, calling
+/// `when_refused` at each: how a test lets its own hold go at a known point.
+#[cfg(unix)]
+fn counting_refusals(mut when_refused: impl FnMut() + 'static, scan: impl FnOnce()) -> usize {
+    let refused = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = refused.clone();
+    super::first::WHEN_REFUSED.with(|told| {
+        *told.borrow_mut() = Some(Box::new(move || {
+            count.set(count.get() + 1);
+            when_refused();
+        }))
+    });
+    scan();
+    super::first::WHEN_REFUSED.with(|told| *told.borrow_mut() = None);
+    refused.get()
+}
+
+/// The folders' lock held for a moment doesn't put the tidy off to the next scan. A
+/// program being started holds a copy of every file its parent has open, the lock file
+/// among them, until it is under way: so a lock this program let go can be refused for an
+/// instant while another thread starts one. Here the lock is held when the scan first
+/// tries, and let go at that refusal: the scan's second try gets it. With one try, the
+/// scan left the link, and the tests of the link failed now and then when run beside
+/// tests that start programs.
+///
+/// No clock decides the order: the hold is let go from inside the refused try. (It was
+/// first let go by a timer of a thirtieth of a second, raced against the second try a
+/// tenth of a second on, and a busy computer ran the timer late: a reviewer measured 8
+/// failures in 400 runs.) The hold itself is taken with many tries, since a test beside
+/// this one may be starting a program just as `archive` lets the lock go.
+#[cfg(unix)]
+#[test]
+fn a_lock_held_for_a_moment_doesnt_put_the_tidy_off() {
+    let (_tmp, reg, root, uuid) = root_with_a_memory();
+    moved(move_first(&reg));
+    reg.archive(&uuid).unwrap();
+    assert!(std::fs::symlink_metadata(&root).is_ok(), "archiving leaves the link to the scan");
+
+    let held = std::rc::Rc::new(std::cell::RefCell::new(reg.folders_lock(20)));
+    assert!(held.borrow().is_some(), "nothing else has the lock");
+    let letting_go = held.clone();
+    let refused = counting_refusals(move || drop(letting_go.borrow_mut().take()), || {
+        reg.scan();
+    });
+    assert_eq!(refused, 1, "the first try met the hold, and the second got the lock");
+    assert!(std::fs::symlink_metadata(&root).is_err(), "the link went in that scan, not a later one");
+    for g in guard_paths(&reg) {
+        assert!(std::fs::symlink_metadata(&g).is_err(), "{} stays without its link", g.display());
+    }
+}
+
+/// A scan made inside a change to the folders doesn't ask for the lock the change holds:
+/// it would be refused, and each refusal now costs a tenth of a second, which a window
+/// would show as a stall. The tidy waits for the next scan outside the change, as it
+/// always did.
+#[cfg(unix)]
+#[test]
+fn a_scan_inside_a_change_doesnt_wait_for_the_lock_the_change_holds() {
+    let (_tmp, reg, root, uuid) = root_with_a_memory();
+    moved(move_first(&reg));
+    reg.archive(&uuid).unwrap();
+    assert!(std::fs::symlink_metadata(&root).is_ok(), "a tidy is waiting: the link leads nowhere");
+
+    assert!(!reg.holds_folders_lock());
+    let refused = counting_refusals(|| {}, || {
+        reg.with_registry_lock(|| {
+            assert!(reg.holds_folders_lock());
+            reg.scan();
+            Ok(())
+        })
+        .unwrap();
+    });
+    assert_eq!(refused, 0, "no try was made for a lock this thread already holds");
+    assert!(std::fs::symlink_metadata(&root).is_ok(), "the tidy is left for a scan outside the change");
+    assert!(!reg.holds_folders_lock(), "and the note of the hold ends with the change");
+
+    // Another data directory's change is no hold on this one.
+    let (_other_tmp, other) = setup_fresh();
+    other
+        .with_registry_lock(|| {
+            assert!(!reg.holds_folders_lock());
+            Ok(())
+        })
+        .unwrap();
+
+    reg.scan();
+    assert!(std::fs::symlink_metadata(&root).is_err(), "the next scan outside does it");
+}
+
 /// While the guards stand and the link is gone (removed by hand, say), an older
 /// Geniuz's start can't make a new root file: it is refused, loudly. The empty file its
 /// attempt leaves is set aside by the next scan once a few seconds old, and the link
@@ -5506,4 +5931,56 @@ fn probes_a_killed_move_left_are_taken_away_by_the_next() {
     let mut left: Vec<_> = std::fs::read_dir(&reg.home).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains("probe")).collect();
     left.sort();
     assert_eq!(left, [".move-first-probe-77", ".move-first-probe-mine"]);
+}
+
+/// The days of every folder together, by this computer's own days; a folder is opened
+/// again only when what it holds has changed.
+#[test]
+fn what_was_kept_each_day_is_counted_in_every_folder_together() {
+    let (_tmp, reg) = setup();
+    let a = reg.create("Alpha", "", None).unwrap();
+    let b = reg.create("Beta", "", None).unwrap();
+    let old = reg.create("Old", "", None).unwrap();
+    let put = |f: &Folder, at: &str, text: &str| {
+        crate::db::DatabaseManager::open_existing(&f.db_path.to_string_lossy()).unwrap()
+            .keep_at_for_tests(text, text, None, Some(at), None).unwrap();
+    };
+    // The day a stored time falls on here, wherever the tests run.
+    let here = |at: &str| {
+        chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%d %H:%M:%S").unwrap().and_utc()
+            .with_timezone(&chrono::Local).format("%Y-%m-%d").to_string()
+    };
+    let (one, two, late) = ("2026-03-01 12:00:00", "2026-03-04 12:00:00", "2026-03-04 23:59:59");
+    put(&a, one, "a1");
+    put(&a, two, "a2");
+    put(&b, two, "b1");
+    put(&b, late, "b2");
+    put(&b, "2026-01-01 12:00:00", "before it all");
+    put(&old, "2025-01-01 12:00:00", "o1");
+    let mut remembered = Remembered::default();
+    let mut seen = DaysSeen::default();
+    let since = "2026-02-01 00:00:00";
+    let (days, unread) = kept_by_day(&last_written(&reg, &mut remembered), since, &mut seen);
+    // Kept after a time, not at it; and nothing for a folder that is only older.
+    let written = last_written(&reg, &mut remembered);
+    assert_eq!([since, one, two, late].map(|at| kept_after(&written, at)), [4, 3, 1, 0]);
+    let mut want: BTreeMap<String, i64> = BTreeMap::new();
+    for at in [one, two, two, late] {
+        *want.entry(here(at)).or_insert(0) += 1;
+    }
+    assert_eq!((days, unread), (want.clone(), 0), "nothing from before `since`");
+
+    // One more in a folder already read, older than its newest: its count tells.
+    put(&a, one, "a3");
+    *want.get_mut(&here(one)).unwrap() += 1;
+    let written = last_written(&reg, &mut remembered);
+    assert_eq!(kept_by_day(&written, since, &mut seen).0, want);
+
+    // Asked again with nothing changed, no file is needed: they could be gone.
+    std::fs::rename(&a.db_path, a.db_path.with_extension("aside")).unwrap();
+    assert_eq!(kept_by_day(&written, since, &mut seen), (want.clone(), 0));
+    // Another span reads them afresh, and says which it couldn't.
+    let (days, unread) = kept_by_day(&written, "2026-02-02 00:00:00", &mut seen);
+    assert_eq!(unread, 1);
+    assert_eq!(days.values().sum::<i64>(), 2, "Beta's two");
 }

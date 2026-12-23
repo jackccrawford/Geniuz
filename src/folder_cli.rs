@@ -66,7 +66,7 @@ pub fn run(cmd: FolderCommand) -> Result<String, String> {
         }
         FolderCommand::Describe { name, description } => {
             let f = reg.describe(&name, &description)?;
-            Ok(format!("Updated {}. The earlier wording is kept.", f.name))
+            Ok(format!("Updated {}. The earlier wording stays in its history.", f.name))
         }
         FolderCommand::Move { name, to } => {
             let moved = reg.relocate(&name, &to)?;
@@ -610,7 +610,7 @@ mod export_tests {
     fn folder(name: &str, db: &std::path::Path) -> Folder {
         Folder {
             uuid: "13625F6B-0000-4000-8000-000000000000".into(), name: name.into(),
-            description: String::new(), face: String::new(), created: String::new(),
+            description: String::new(), face: String::new(), tint: String::new(), created: String::new(),
             db_path: db.to_path_buf(),
         }
     }

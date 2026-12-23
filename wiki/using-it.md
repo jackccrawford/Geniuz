@@ -125,15 +125,29 @@ geniuz folder pin Clients
 geniuz folder unpin Clients
 ```
 
+A pinned folder comes first in `geniuz folder list`, and in what an AI is shown when there are many. It doesn't change the order in the dashboard.
+
 **A name or an ID, either one.** Wherever a command takes a folder, you can give its name or the first 8 characters of its ID, in any case: `Work`, `work` and `95e6e59c` all open the same folder, and so does the full ID. A typo is an error, never a near match. If two folders share a name, use the ID; if two IDs share their first 8 characters (very unlikely), use the name or the full ID.
 
-In the dashboard, folders are in the sidebar and in the Folders menu. Each folder has a face. Its writer can choose one emoji for it (`geniuz folder face`, or the folders tool in a chat); without one it is a small mosaic of nine tiles laid out from the folder's ID, so every folder has its own and it stays the same when the folder is renamed. Hover a folder and click **···** to pin it to the top, edit its name and description, or copy its ID. The sidebar is one list: the folders you pinned, a thin line, then the rest. Click the word beside **Folders** to change the order: A–Z, Z–A, most memories first, or fewest first. Keep has a pulldown for choosing a folder, and Find can search any selection of them.
+The first time the dashboard opens with no folders, it offers three to begin with, Work, Home and A project, each with a description you can change before it is made, or an empty one of your own.
 
-To give a project its own folder for reading, put the folder's name or ID in a `.geniuz-folder` file in the project: `recall` run there, by you or an agent, reads that folder when none is named. Keeping on the command line still names its folder every time; the terminal app, `geniuz tui`, keeps in the folder it shows, which can be this one.
+In the dashboard, folders are in the sidebar and in the Folders menu. Each folder has a face. Its writer can choose one emoji for it (`geniuz folder face`, or the folders tool in a chat); without one it is a small mosaic of nine tiles laid out from the folder's ID, so every folder has its own and it stays the same when the folder is renamed. Hover a folder and click **···** to change its icon, edit its name and description, or copy its ID. The sidebar is one list. **Recent**, **A–Z** and **Largest** above it change the order: by when something was last kept, by name, or by how many memories. Click the one in use again to turn it round. Keep has a pulldown for choosing a folder, and Find can search any selection of them.
+
+Find is the box at the top of the sidebar. It looks in every folder, and the page of results narrows to a folder or a span of days. A memory is always kept in a folder, so **Keep something…** is at the top of a folder's page (in the middle of an empty one), and **Keep in this folder…** in its menu, the three dots on its row, with "Find in this folder" beside it. The Keep page's title says which folder it keeps in. With only one folder the button is on Lately too. Choosing a folder shows it in place: the sidebar stays as it is and the list changes.
+
+**Lately**, above the folders, shows what was kept in every folder in one list, newest first, by day. Memories that follow one another in the same folder stand under that folder's face and name; click the name to go to the folder, or a memory to open it. **New** marks what was kept since you last looked at this page, here and beside a folder in the sidebar until you open it or look here again. It reads the folders newest first and opens only the ones that can hold something newer than what it has found, so a few hundred folders don't slow it.
+
+To change a folder's face in the dashboard, click the face beside its name at the top of its page, or choose **Change icon…** from its menu. The sheet that opens has a row of eight colours, the folder's mosaic in each of them, and emoji in groups. Type in its box to search them, or paste any emoji. An emoji with a colour stands on a tile of that colour. **Pick for me** chooses a face from the folder's name and description: by meaning where the search model is on this computer, by the words they share where it isn't. Press it again for another. **Reset** goes back to the folder's own mosaic. Each choice is kept as it is made. The colour is kept in the folder, as its face is; the command line shows the face without it, and so does a Geniuz from before 5.4.0.
+
+The list of memories follows its folder while the window is open. What your AI or the command line keeps appears by itself when you are at the top of the list. When you are reading further down, a line above the list says how many are new and nothing moves until you click it. The Status page says how the folder on screen and all your folders stand, whether Claude Desktop is connected and which data location it was given, whether this window is older than the Geniuz now installed, and, on a Mac or Linux, whether an AI app is still running the Geniuz from before an update. Its first line says whether anything needs your attention.
+
+On a Mac, the menubar shows the newest memories of all your folders, each with its folder and when it was kept; its pulldown narrows that to one folder. Click a memory there to open it in the dashboard.
+
+To give a project its own folder for reading, put the folder's name or ID in a `.geniuz-folder` file in the project: `recall` run there, by you or an agent, reads that folder when none is named. Keeping still names its folder every time.
 
 ### Where a memory goes
 
-Wherever the writer says. Every keep names its folder: `-f Work` on the command line, the folder in the dashboard's Keep pulldown, or the folder your AI chooses with its folders tool. On the command line and from your AI, a keep that names no folder is refused; nothing is kept by guess. The terminal app is the one exception: it keeps in the folder named on its top line, the one `-f` names, else the one `recall` would read. The easiest way to keep something is to ask your AI to save it: it knows your folders and picks the right one.
+Wherever the writer says. Every keep names its folder: `-f Work` on the command line, the folder in the dashboard's Keep pulldown, or the folder your AI chooses with its folders tool. On the command line and from your AI, a keep that names no folder is refused; nothing is kept by guess. The easiest way to keep something is to ask your AI to save it: it knows your folders and picks the right one.
 
 Reading is more forgiving. `recall` with no folder reads the database `GENIUZ_DB` names, else the project's `.geniuz-folder`, else My memory where an older Geniuz made one, wherever it is now; with none of these it reads every folder, as `recall --all` does. A command that reads one folder, such as `status` or `folder show`, asks you to name it instead. `recall --all` always reads every folder.
 
@@ -178,6 +192,7 @@ In the dashboard. **Help → Keyboard Shortcuts** shows them all; click one ther
 | Export this folder | ⇧⌘E |
 | Find | ⌘K |
 | Keep | ⌘N |
+| Lately: what was kept in every folder | ⌘L |
 | Memories in this folder | ⌘0 |
 | New folder | ⇧⌘N |
 | Refresh | ⌘R |

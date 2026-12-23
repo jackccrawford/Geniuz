@@ -11,7 +11,7 @@
 | Content | The full detail of a memory. |
 | Embed helper | `geniuz-embed`, which keeps the model loaded between calls. |
 | Embedding | Numbers representing a meaning, used to search by meaning. A memory has two, one for its words and one for its gist; an older one, or one kept while the model was unavailable, may have fewer until `geniuz backfill`. |
-| Face | What the sidebar shows beside a folder's name: one emoji its writer chose, or else a small mosaic of nine tiles laid out from the folder's ID, so every folder has its own and it never changes. |
+| Face | What stands beside a folder's name: one emoji its writer chose, or else a small mosaic of nine tiles laid out from the folder's ID, so every folder has a pattern of its own, which never changes. Either can be given one of eight colours in the dashboard. |
 | Folder | A directory holding one `memory.db`, with its own permanent UUID, name and description. |
 | Gist | The short line you find a memory by. |
 | Harvest | What a recall's results point onward to, read from those memories. |
@@ -22,7 +22,7 @@
 | Memory | One entry that Geniuz will not change: a gist, content, and optionally a parent. |
 | My memory | The first folder, made by a Geniuz before 5.3.1 as `memory.db` at the root of the data directory. Geniuz 5.3.2 or later, or `geniuz folder move-first`, backs it up and gives it a directory named by its ID, like every other folder. A `memory.db` still at the root after that is a link to it (macOS and Linux) or a new folder an older Geniuz made (`geniuz folder list` says so). Wherever it is, My memory is what `recall` reads when nothing names a folder. A fresh install has none. |
 | Parent | The earlier memory that a memory replies to. |
-| Pin | Keeping a folder at the top of every list. |
+| Pin | Putting a folder first in `geniuz folder list`, and in what an AI is shown when there are many. |
 | Recall | Searching your memories, by meaning and by their words together. With nothing to search for, it shows the newest. |
 | Short ID | The first 8 characters of a UUID. A folder's short ID works anywhere its name does. |
 | Station | The older name for a folder, from before Geniuz 4.0. |

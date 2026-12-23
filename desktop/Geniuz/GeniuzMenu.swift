@@ -2,6 +2,8 @@ import SwiftUI
 
 struct GeniuzMenu: View {
     @ObservedObject var service: GeniuzService
+    /// The row under the pointer, by its `rowID`: it is lit, since a row is a button.
+    @State private var hoveredRow: String?
 
     var body: some View {
         // Status is quiet in the header; the one action people come here for,
@@ -63,6 +65,7 @@ struct GeniuzMenu: View {
     }
 
     private var currentFolderName: String {
+        if service.showsAllFolders { return "All folders" }
         if let f = shownFolder { return f.name }
         // My memory, as 5.3.0 named it, where its file is there and can't be read.
         if service.firstFolderIsThere { return "My memory" }
@@ -71,8 +74,9 @@ struct GeniuzMenu: View {
         return service.foldersKnown ? "No folders yet" : "…"
     }
 
-    /// Which folder this menu is showing, and the way to another. One folder
-    /// needs no choosing, so it's just named.
+    /// What this menu is showing, and the way to something else: every folder's newest
+    /// memories, which is where it starts, or one folder's. One folder needs no
+    /// choosing, so it's just named.
     @ViewBuilder
     private var folderPicker: some View {
         if service.folders.count <= 1 {
@@ -84,19 +88,17 @@ struct GeniuzMenu: View {
             }
         } else {
             Menu {
-                let picks = shortlist(service.folders, showing: shownFolder?.uuid)
+                // Toggles, because a menu draws the tick beside the one that is on.
+                let one = service.showsAllFolders ? nil : shownFolder?.uuid
+                Toggle("All folders", isOn: Binding(get: { service.showsAllFolders }, set: { _ in service.showAllFolders() }))
+                Divider()
+                let picks = shortlist(service.folders, showing: one)
                 ForEach(picks) { folder in
-                    Button(action: { service.showFolder(folder) }) {
-                        if folder.uuid == shownFolder?.uuid {
-                            Label(folder.name, systemImage: "checkmark")
-                        } else {
-                            Text(folder.name)
-                        }
-                    }
+                    Toggle(folder.name, isOn: Binding(get: { folder.uuid == one }, set: { _ in service.showFolder(folder) }))
                 }
                 if picks.count < service.folders.count {
                     Divider()
-                    Button("All \(service.folders.count) Folders…") { service.openDashboard() }
+                    Button("Other Folders…") { service.openDashboard() }
                 }
             } label: {
                 HStack(spacing: 8) {
@@ -188,6 +190,9 @@ struct GeniuzMenu: View {
     private var headerDetail: String {
         let version = "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0")"
         guard service.folderExists else { return version }
+        if service.showsAllFolders {
+            return "\(formattedCount(service.memoryCount)) in \(formattedCount(service.folders.count)) folders · \(version)"
+        }
         return "\(formattedCount(service.memoryCount)) in \(currentFolderName) · \(version)"
     }
 
@@ -254,7 +259,7 @@ struct GeniuzMenu: View {
         .padding(.vertical, 12)
     }
 
-    // MARK: - Recent memories with threading viz
+    // MARK: - Recent memories
 
     private var recentMemoriesList: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -290,7 +295,7 @@ struct GeniuzMenu: View {
                 : Array(service.recentMemories.prefix(min(1, cap)))
 
             VStack(alignment: .leading, spacing: 0) {
-                ForEach(visible) { m in
+                ForEach(visible, id: \.rowID) { m in
                     memoryRow(m)
                 }
             }
@@ -298,54 +303,67 @@ struct GeniuzMenu: View {
         }
     }
 
-    /// One recent-memory row. Threading is signaled by a left-side connector
-    /// elbow and a slight gist-color demotion for follow-ups.
+    /// One recent memory: its gist, then where and when. The row is a button: it opens
+    /// that memory in the dashboard. A reply is marked as one, with no line drawn to a
+    /// memory that may not be in the list.
     private func memoryRow(_ m: GeniuzService.RecentMemory) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            if m.isThreadFollowup {
-                // Connector elbow: a thin teal L on the left margin signals "this is a follow-up."
-                ZStack(alignment: .topLeading) {
-                    Path { p in
-                        p.move(to: CGPoint(x: 5, y: 0))
-                        p.addLine(to: CGPoint(x: 5, y: 8))
-                        p.addQuadCurve(to: CGPoint(x: 11, y: 14), control: CGPoint(x: 5, y: 14))
+        Button(action: { service.openMemory(m) }) {
+            HStack(alignment: .top, spacing: 8) {
+                Group {
+                    if m.isThreadFollowup {
+                        Image(systemName: "arrow.turn.down.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundColor(.accentColor.opacity(0.75))
+                            .padding(.top, 4)
+                            .accessibilityLabel("Reply")
+                    } else {
+                        Circle()
+                            .fill(Color.accentColor)
+                            .frame(width: 5, height: 5)
+                            .padding(.top, 7)
                     }
-                    .stroke(Color.accentColor.opacity(0.5), lineWidth: 1)
-                    .frame(width: 14, height: 18)
-                    Circle()
-                        .fill(Color.accentColor.opacity(0.55))
-                        .frame(width: 4, height: 4)
-                        .offset(x: 14, y: 12)
                 }
-                .frame(width: 22, height: 18)
-                .padding(.top, 0)
-            } else {
-                Circle()
-                    .fill(Color.accentColor)
-                    .frame(width: 5, height: 5)
-                    .padding(.leading, 4)
-                    .padding(.top, 7)
-                    .frame(width: 22, alignment: .leading)
-            }
+                .frame(width: 14, alignment: .center)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(m.gist)
-                    .font(.system(size: 12))
-                    .foregroundColor(m.isThreadFollowup ? .secondary : .primary)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                if let when = m.when {
-                    Text(when)
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(m.gist)
+                        .font(.system(size: 12))
+                        .foregroundColor(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let detail = rowDetail(m) {
+                        Text(detail)
+                            .font(.system(size: 10))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
                 }
-            }
-            .padding(.top, 1)
+                .padding(.top, 1)
 
-            Spacer(minLength: 0)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color.primary.opacity(hoveredRow == m.rowID ? 0.07 : 0))
+            )
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 4)
+        .buttonStyle(.plain)
+        .padding(.horizontal, 8)
+        .onHover { inside in
+            if inside { hoveredRow = m.rowID } else if hoveredRow == m.rowID { hoveredRow = nil }
+        }
+        .help("Open in the dashboard")
+    }
+
+    /// "Garden · 11:24 AM" where the list holds more than one folder's memories;
+    /// the time alone where it holds one folder's.
+    private func rowDetail(_ m: GeniuzService.RecentMemory) -> String? {
+        let parts = [m.folderName, m.when].compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     // MARK: - Connection status (footer row above Quit)
@@ -388,7 +406,7 @@ struct GeniuzMenu: View {
     private var connectionText: String {
         if service.mcpInstalled && service.restartRequired { return "Connected. Restart Claude to finish." }
         if service.mcpInstalled { return "Claude Desktop connected" }
-        if service.claudeConfigUnreadable { return "Claude Desktop's settings file couldn't be read, so Geniuz left it alone." }
+        if service.claudeConfigUnreadable { return "Geniuz couldn't make sense of Claude Desktop's settings file, so it left it alone." }
         if !service.claudeFound { return "Geniuz will connect when Claude Desktop is installed." }
         return "Claude Desktop not connected"
     }
@@ -477,7 +495,7 @@ struct GeniuzAboutView: View {
                 if !service.claudeFound {
                     Label("Claude Desktop isn't installed on this Mac", systemImage: "circle")
                 } else if service.claudeConfigUnreadable {
-                    Label("Claude Desktop's settings file can't be read", systemImage: "exclamationmark.circle.fill")
+                    Label("Claude Desktop's settings file is not one Geniuz can add itself to", systemImage: "exclamationmark.circle.fill")
                 } else if service.mcpInstalled && service.restartRequired {
                     Label("Restart Claude to finish connecting", systemImage: "exclamationmark.circle.fill")
                 } else if service.mcpInstalled {

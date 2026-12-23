@@ -237,7 +237,7 @@ if [ "$os" = "linux" ]; then
       else
         DASHBOARD_SKIPPED_REASON="download failed (curl exit ${DASH_FETCHED})"
       fi
-      echo "  Dashboard:     ${DASHBOARD_SKIPPED_REASON} — CLI + TUI installed and ready."
+      echo "  Dashboard:     ${DASHBOARD_SKIPPED_REASON} — CLI installed and ready."
       echo "                 Desktop dashboard: https://geniuz.life  ·  https://github.com/${REPO}/releases"
       rm -rf "$DASH_TMP"
     else
