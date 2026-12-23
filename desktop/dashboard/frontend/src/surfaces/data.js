@@ -5,8 +5,10 @@
 // one the window shows. Two .data-cards, max-width 720px (the class supplies the cap).
 // No destructive actions. No cloud. Just observation + safe export.
 
+import { byName } from '../folderOrder.js';
 import * as api from '../api.js';
 import * as fmt from '../format.js';
+import { faceTile } from '../face.js';
 import { clearFeedback, showError, showNote } from '../feedback.js';
 
 export async function mount(container) {
@@ -48,13 +50,19 @@ export async function mount(container) {
   // ---- Folder: which one this page is about (only when there's a choice) ----
   let folderSelect = null;
   if (folders.length > 1) {
+    // The folder this page is about, as large as a folder's own page says it: its face
+    // and name. The menu itself lies over them, unseen, so it opens as the system's does.
     const pick = document.createElement('label');
-    pick.className = 'remember-field data-folder';
-    pick.style.cssText = 'max-width:720px;';
+    pick.className = 'data-pick';
     pick.innerHTML = `
-      <span class="remember-field__label">Folder</span>
-      <select class="remember-field__input remember-field__select" name="folder">
-        ${folders.map((f) => `<option value="${escapeHtml(f.uuid)}"${f === chosen ? ' selected' : ''}>${escapeHtml(f.name)}</option>`).join('')}
+      <span class="data-pick__face"></span>
+      <span class="data-pick__text">
+        <span class="data-pick__name"></span>
+        <span class="data-pick__hint">Choose another folder</span>
+      </span>
+      <svg class="data-pick__caret" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 6.5 8 3.5l3 3"/><path d="M5 9.5l3 3 3-3"/></svg>
+      <select name="folder" aria-label="Folder">
+        ${[...folders].sort(byName).map((f) => `<option value="${escapeHtml(f.uuid)}"${f === chosen ? ' selected' : ''}>${escapeHtml(f.name)}</option>`).join('')}
       </select>
     `;
     body.appendChild(pick);
@@ -138,6 +146,10 @@ export async function mount(container) {
       exportBtn.disabled = true;
       return;
     }
+    if (folderSelect) {
+      body.querySelector('.data-pick__name').textContent = chosen.name;
+      body.querySelector('.data-pick__face').replaceChildren(faceTile(chosen, 'data-pick__tile'));
+    }
     locPath.textContent = chosen.location;
     exportName.innerHTML = `<strong>${escapeHtml(chosen.name)}</strong>`;
     exportBtn.textContent = `Export ${chosen.name}…`;
@@ -202,7 +214,7 @@ export async function mount(container) {
       const bytes = await api.exportMemoryDbTo(targetPath, folder.uuid);
       const [num, unit] = fmt.bytes(bytes);
       exportResult.style.cssText = 'margin-top:var(--s-3);font-size:var(--fs-micro);color:var(--ink-2);';
-      exportResult.innerHTML = `Exported ${escapeHtml(folder.name)}, ${escapeHtml(num)} ${escapeHtml(unit)} (${escapeHtml(String(bytes))} bytes), to <span class="data-card__path">${escapeHtml(targetPath)}</span>`;
+      exportResult.innerHTML = `<span class="done-dot" aria-hidden="true"></span>Exported ${escapeHtml(folder.name)}, ${escapeHtml(num)} ${escapeHtml(unit)} (${escapeHtml(String(bytes))} bytes), to <span class="data-card__path">${escapeHtml(targetPath)}</span>`;
     } catch (e) {
       exportResult.style.cssText = `margin-top:var(--s-3);font-size:var(--fs-micro);color:var(--status-bad);`;
       showError(exportResult, `Export failed: ${e?.message || String(e)}`);

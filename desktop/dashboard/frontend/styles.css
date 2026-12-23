@@ -32,9 +32,8 @@
    No webfonts. System fonts only — SF Pro Text/Display on macOS,
    Segoe UI on Windows, system stack everywhere.
 
-   Accent: defers to the OS via CSS `AccentColor` keyword, with a
-   neutral fallback so the dashboard adopts whatever colour the user
-   picked in System Settings.
+   Accent: terracotta, the dot in the name (see the tokens). It was the
+   colour picked in System Settings until 5.4.0, which matched nothing here.
    ============================================================================ */
 
 /* ============================================================================
@@ -83,14 +82,26 @@
 
   --hairline-1: rgba(0, 0, 0, 0.08);
   --hairline-2: rgba(0, 0, 0, 0.14);
+  --rule: var(--hairline-2); /* the edge of a box to write in */
 
-  --accent: AccentColor;
-  --accent-faint: color-mix(in oklab, AccentColor 14%, transparent);
-  --accent-bg:    color-mix(in oklab, AccentColor 8%,  transparent);
+  /* Terracotta, the dot in the name, has one meaning wherever it is: new, or press
+     this. A step deeper than the dot (#CF5535), so white on it is 4.9:1; `ink` is for
+     words in it on paper. */
+  --accent: #C24A2A;
+  --accent-ink: #A93D1F;
+  /* Teal is for where you are and what is set: a switch that is on, a tick, the cursor's
+     place. In terracotta those read as a warning. */
+  --focus: #2F94A6;
+  --accent-fill: #C24A2A; /* the same where --accent is something else: the sidebar */
+  --accent-faint: color-mix(in oklab, #CF5535 20%, transparent);
+  --accent-bg:    color-mix(in oklab, #CF5535 11%, transparent);
 
-  --status-ok:    color-mix(in oklab, #34c759 70%, transparent);
-  --status-warn:  color-mix(in oklab, #ff9500 70%, transparent);
-  --status-bad:   color-mix(in oklab, #ff3b30 70%, transparent);
+  /* Green is for now: today, and what works or has just worked. */
+  --status-ok:    #3F8547;
+  --status-warn:  #B4760F;
+  --status-bad:   #B3261E;
+  --status-mark:  #FFFFFF;
+  --s-new: #52FF97; --s-new-ink: #0F7A3C; --s-new-glow: none;
 
   --t-hover: 120ms;
   --t-cross: 180ms;
@@ -113,6 +124,12 @@
     --bg-active:    rgba(255, 255, 255, 0.14);
     --bg-emphatic:  rgba(255, 255, 255, 0.22);
 
+    --accent-ink: #F0906F;
+    --status-ok:   #6BB26A;
+    --status-warn: #E0A43B;
+    --status-bad:  #F2777A;
+    --status-mark: #12262B;
+    --s-new: #52FF97; --s-new-ink: #6BFFA6; --s-new-glow: 0 0 7px rgba(57, 255, 136, 0.75);
     --ink-1: rgba(255, 255, 255, 0.92);
     --ink-2: rgba(255, 255, 255, 0.65);
     --ink-3: rgba(255, 255, 255, 0.42);
@@ -141,8 +158,15 @@ html, body {
 }
 
 button, input, select, textarea { font: inherit; color: inherit; }
+/* The list a pulldown opens is the system's, and takes the page for a light one (index.html
+   says so) whatever is drawn here: on Windows, in dark, our pale words were on white. */
+option, optgroup { background-color: #FCFAF5; color: #1B2A30; }
+@media (prefers-color-scheme: dark) {
+  :root:not(.os-linux) select { color-scheme: dark; }
+  :root:not(.os-linux) :is(option, optgroup) { background-color: #1B2A30; color: #EFE7D6; }
+}
 a { color: inherit; text-decoration: none; }
-::selection { background: var(--accent-faint); }
+::selection { background: color-mix(in oklab, var(--focus) 30%, transparent); }
 
 /* ============================================================================
    Window frame + app shell
@@ -210,7 +234,7 @@ a { color: inherit; text-decoration: none; }
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #CF5535;
+  background: var(--s-dot);
   align-self: center;
 }
 .sidebar-brand__version {
@@ -221,6 +245,7 @@ a { color: inherit; text-decoration: none; }
   font-weight: 600;
   letter-spacing: 0.02em;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .sidebar-section {
@@ -303,6 +328,16 @@ a { color: inherit; text-decoration: none; }
    Main pane
    ============================================================================ */
 
+/* The place a page is drawn into (place.js): a new one for each draw. It has no box of
+   its own, so the page inside is laid out as a child of #main-host, as it always was. */
+.surface-place { display: contents; }
+/* A place being drawn out of sight, while the page it will replace stays on screen
+   (place.js, keepLast). The rule above would otherwise show it. */
+.surface-place[hidden] { display: none; }
+/* The page on its way out. It looks as it did for a moment, since the next is usually
+   there at once; if the next is slow to come, it fades so the wait can be seen. */
+.surface-place[inert] > * { opacity: 0.55; transition: opacity 0.2s ease 0.3s; }
+
 .main {
   display: flex;
   flex-direction: column;
@@ -313,7 +348,8 @@ a { color: inherit; text-decoration: none; }
   min-width: 0;
   min-height: 0;
   overflow: hidden;
-  padding-top: 38px;
+  /* Level with the name in the sidebar. On a Mac the window's own strip makes the room (below). */
+  padding-top: 8px;
 }
 
 .main-header {
@@ -417,7 +453,7 @@ a { color: inherit; text-decoration: none; }
   padding: 0 6px;
   border-radius: 3px;
   background: var(--accent-bg);
-  color: var(--accent);
+  color: var(--accent-ink);
   font-size: var(--fs-micro);
   font-weight: 700;
   white-space: nowrap;
@@ -521,7 +557,7 @@ a { color: inherit; text-decoration: none; }
 }
 .input:focus {
   outline: none;
-  border-color: var(--accent);
+  border-color: var(--focus);
   background: var(--bg-elevated);
 }
 
@@ -548,7 +584,7 @@ a { color: inherit; text-decoration: none; }
   transition: transform var(--t-hover) var(--ease);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
 }
-.toggle.is-on { background: var(--accent); }
+.toggle.is-on { background: var(--focus); }
 .toggle.is-on::before { transform: translateX(14px); }
 
 .select {
@@ -569,33 +605,6 @@ a { color: inherit; text-decoration: none; }
    Find surface
    ============================================================================ */
 
-.find-input-wrap {
-  display: flex;
-  gap: var(--s-2);
-  padding: var(--s-3) 0 var(--s-4) 0;
-}
-.find-input {
-  flex: 1;
-  font-size: var(--fs-large);
-  padding: var(--s-3);
-  background: var(--bg-surface);
-  border: 1px solid var(--hairline-2);
-  border-radius: 6px;
-  color: var(--ink-1);
-}
-.find-input:focus { outline: none; border-color: var(--accent); }
-.find-submit {
-  font: inherit;
-  padding: 0 var(--s-4);
-  background: var(--accent, AccentColor);
-  border: 1px solid var(--accent, AccentColor);
-  color: white;
-  border-radius: 6px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: filter 120ms ease;
-}
-.find-submit:hover { filter: brightness(1.08); }
 .find-mode-toggle {
   display: inline-flex;
   gap: 2px;
@@ -663,7 +672,7 @@ a { color: inherit; text-decoration: none; }
   color: var(--ink-1);
 }
 button.find-next__chip { cursor: pointer; }
-button.find-next__chip:hover { border-color: var(--accent); }
+button.find-next__chip:hover { border-color: var(--focus); }
 .find-next__chip--mono { font-family: var(--font-mono); font-size: var(--fs-micro); }
 .find-next__chip--elsewhere { color: var(--ink-3); border-style: dashed; }
 .find-scope {
@@ -682,6 +691,12 @@ button.find-next__chip:hover { border-color: var(--accent); }
    Status surface
    ============================================================================ */
 
+.done-dot { display: inline-block; width: 8px; height: 8px; margin-right: 7px; border-radius: 50%; background: var(--status-ok); }
+/* The page in one line, before its rows. */
+.status-summary { display: flex; gap: 11px; margin: var(--s-3) 0 var(--s-5); }
+.status-summary .status-row__dot { flex: none; width: 18px; height: 18px; margin-top: 3px; }
+.status-summary p { margin: 4px 0 0; font-size: 13.5px; line-height: 1.45; color: var(--ink-2); }
+.status-summary p.status-summary__head { margin: 0; font-family: "Newsreader", Georgia, serif; font-size: 18px; font-weight: 600; line-height: 1.3; color: var(--ink-1); }
 .status-section { margin: var(--s-4) 0; }
 .status-section__label {
   font-size: var(--fs-micro);
@@ -703,14 +718,24 @@ button.find-next__chip:hover { border-color: var(--accent); }
 .status-row__label { color: var(--ink-2); }
 .status-row__value { color: var(--ink-1); font-variant-numeric: tabular-nums; }
 .status-row__dot {
-  width: 8px;
-  height: 8px;
+  position: relative;
+  width: 14px;
+  height: 14px;
   border-radius: 50%;
   background: var(--status-ok);
 }
+/* A tick or an exclamation mark in it: a plain dot is also the logo's, and says new elsewhere. */
+.status-row__dot::before {
+  content: ""; position: absolute; inset: 0; background: var(--status-mark);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14'%3E%3Cpath d='M3.8 7.3l2.3 2.3 4.2-4.9' fill='none' stroke='%23000' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / 100% no-repeat; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14'%3E%3Cpath d='M3.8 7.3l2.3 2.3 4.2-4.9' fill='none' stroke='%23000' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / 100% no-repeat;
+}
+.status-row__dot:is(.is-warn, .is-bad)::before { -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14'%3E%3Cpath d='M7 3.4v4.2M7 10.4v.1' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E"); mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14'%3E%3Cpath d='M7 3.4v4.2M7 10.4v.1' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E"); }
+.status-row__dot.is-none::before { content: none; }
 .status-row__dot.is-warn { background: var(--status-warn); }
 .status-row__dot.is-bad  { background: var(--status-bad); }
 .status-row__dot.is-none { background: transparent; box-shadow: inset 0 0 0 1.5px currentColor; opacity: 0.45; }
+/* A fact, not a judgement: no dot, only the room one takes, so the values stay in line. */
+.status-row__dot.is-plain { visibility: hidden; }
 
 /* ============================================================================
    Settings surface
@@ -720,6 +745,16 @@ button.find-next__chip:hover { border-color: var(--accent); }
   max-width: 720px;
   margin: 0 auto;
 }
+/* Why a change could not be saved. In the header, so it is in view wherever the
+   page is scrolled to. */
+.settings-said {
+  flex: none;
+  margin: 0;
+  padding: var(--s-2) var(--s-6);
+  border-top: 1px solid var(--hairline-1);
+  font-size: var(--fs-meta);
+}
+.settings-said[hidden] { display: none; }
 .settings-section {
   margin: var(--s-5) 0;
   padding-bottom: var(--s-4);
@@ -775,6 +810,23 @@ button.find-next__chip:hover { border-color: var(--accent); }
    Data & Export surface
    ============================================================================ */
 
+/* Which folder the page is about: its face and name, as large as on its own page. The
+   system's own menu lies over it, unseen, and takes the click and the keys. */
+.data-pick {
+  position: relative; display: flex; align-items: center; gap: 14px; box-sizing: border-box;
+  max-width: 720px; margin: var(--s-3) 0 0; padding: 14px 18px; border-radius: 10px; cursor: pointer;
+  background: color-mix(in srgb, #2F94A6 14%, var(--bg-surface)); border: 1px solid var(--hairline-2);
+}
+.data-pick:hover { border-color: var(--focus); }
+.data-pick:focus-within { border-color: var(--focus); box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus) 20%, transparent); }
+.data-pick select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; font-size: 15px; }
+.data-pick__face { flex: none; display: inline-flex; }
+.data-pick__tile { width: 36px; height: 36px; font-size: 30px; border-radius: 9px; }
+.data-pick__tile.is-emoji.has-tint { font-size: 22px; }
+.data-pick__text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.data-pick__name { font-family: "Newsreader", Georgia, serif; font-size: 22px; font-weight: 600; line-height: 1.2; color: var(--ink-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.data-pick__hint { font-size: 13px; color: var(--ink-3); }
+.data-pick__caret { flex: none; width: 20px; height: 20px; color: var(--ink-2); }
 .data-card {
   background: var(--bg-surface);
   border: 1px solid var(--hairline-1);
@@ -900,11 +952,10 @@ html.os-linux .sidebar,
 html.os-linux .data-card,
 html.os-linux .memory-row,
 html.os-linux .memory-row.is-current,
-html.os-linux .find-input,
 html.os-linux .find-mode-toggle,
 html.os-linux .remember-field__input,
 html.os-linux .remember-field__textarea {
-  background: rgba(255, 255, 255, 0.55);
+  background-color: rgba(255, 255, 255, 0.55);
 }
 html.os-linux .memory-row:hover {
   background: rgba(255, 255, 255, 0.85);
@@ -960,8 +1011,17 @@ html.os-linux {
   transition: border-color 120ms ease, box-shadow 120ms ease;
 }
 
+/* Drawn here, not by the system: WebKit gives its own pulldown the height of its words,
+   whatever is asked. The arrows are those of the box for a reply. */
+.remember-field__select {
+  -webkit-appearance: none; appearance: none; padding-right: 36px; cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%237F9296' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 6.5 8 3.5l3 3'/%3E%3Cpath d='M5 9.5l3 3 3-3'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 12px center; background-size: 16px;
+}
+
 .remember-field__textarea {
   resize: vertical;
+  overflow-x: hidden;
   min-height: 180px;
   line-height: 1.5;
   font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
@@ -970,8 +1030,8 @@ html.os-linux {
 
 .remember-field__input:focus,
 .remember-field__textarea:focus {
-  border-color: var(--accent, AccentColor);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent, AccentColor) 20%, transparent);
+  border-color: var(--focus);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus) 20%, transparent);
 }
 
 /* Reply to: a search box with its results under it, or the memory chosen. */
@@ -1020,7 +1080,7 @@ html.os-linux {
   text-align: left;
   cursor: pointer;
 }
-.reply-result.is-active { background: color-mix(in srgb, var(--accent, AccentColor) 12%, transparent); }
+.reply-result.is-active { background: color-mix(in srgb, var(--focus) 12%, transparent); }
 .reply-result__excerpt {
   min-width: 0;
   overflow: hidden;
@@ -1067,8 +1127,8 @@ html.os-linux {
 .reply-chosen:hover { border-color: var(--hairline-2, var(--rule)); }
 .reply-chosen:focus-visible {
   outline: none;
-  border-color: var(--accent, AccentColor);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent, AccentColor) 20%, transparent);
+  border-color: var(--focus);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus) 20%, transparent);
 }
 .reply-chosen__caret { flex: none; width: 16px; height: 16px; color: var(--ink-1); }
 .reply-chosen__arrow { color: var(--ink-3); }
@@ -1088,7 +1148,7 @@ html.os-linux {
 }
 .reply-chosen__clear svg { width: 14px; height: 14px; }
 .reply-chosen__clear:hover { background: var(--bg-hover, rgba(0, 0, 0, 0.06)); color: var(--ink-1); }
-.reply-chosen__clear:focus-visible { outline: 2px solid var(--accent, AccentColor); outline-offset: 1px; }
+.reply-chosen__clear:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 html.os-linux .reply-chosen,
 html.os-linux .reply-results { background: rgba(255, 255, 255, 0.92); }
 
@@ -1103,7 +1163,7 @@ html.os-linux .reply-results { background: rgba(255, 255, 255, 0.92); }
 }
 .remember-images__pick:focus-visible,
 .remember-image__remove:focus-visible {
-  outline: 2px solid var(--accent, currentColor);
+  outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
 .remember-images__list {
@@ -1163,17 +1223,20 @@ html.os-linux .reply-results { background: rgba(255, 255, 255, 0.92); }
   color: var(--ink-2);
 }
 .remember-form.is-dropping .remember-images {
-  outline: 2px dashed var(--accent, currentColor);
+  outline: 2px dashed var(--focus);
   outline-offset: 6px;
   border-radius: 6px;
 }
 
 .remember-actions {
   display: flex;
+  align-items: center;
   justify-content: flex-end;
   gap: 8px;
   margin-top: 4px;
 }
+
+.remember-actions__stays { flex: 1; min-width: 0; margin: 0; align-self: center; font-size: 12.5px; line-height: 1.4; color: var(--ink-3); text-wrap: pretty; }
 
 .remember-actions__cancel,
 .remember-actions__submit {
@@ -1192,8 +1255,8 @@ html.os-linux .reply-results { background: rgba(255, 255, 255, 0.92); }
 }
 
 .remember-actions__submit {
-  background: var(--accent, AccentColor);
-  border-color: var(--accent, AccentColor);
+  background: var(--accent);
+  border-color: transparent;
   color: white;
   font-weight: 600;
 }
@@ -1217,7 +1280,7 @@ html.os-linux .reply-results { background: rgba(255, 255, 255, 0.92); }
   background: none;
   border: none;
   padding: 0;
-  color: var(--accent, AccentColor);
+  color: var(--accent-ink);
   font: inherit;
   font-weight: 600;
   cursor: pointer;
@@ -1241,6 +1304,8 @@ html.os-mac .window-topbar {
 }
 html.os-mac .sidebar { padding-top: var(--topbar-h); }
 html.os-mac #main-host { padding-top: calc(var(--topbar-h) - var(--s-3)); }
+/* The strip above already clears the window's buttons, so the title stands level with the name beside it. */
+html.os-mac .main { padding-top: 0; }
 
 .sidebar-toggle {
   position: relative;
@@ -1260,7 +1325,7 @@ html.os-mac #main-host { padding-top: calc(var(--topbar-h) - var(--s-3)); }
 .sidebar-toggle svg { width: 16px; height: 16px; display: block; }
 .sidebar-toggle:hover { background: var(--bg-elevated); color: var(--ink-1); }
 .sidebar-toggle:focus-visible,
-.sidebar-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.sidebar-item:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 /* Clear of the three window buttons. */
 .sidebar-toggle--header { position: absolute; top: 6px; left: 84px; }
 /* Over the dark sidebar when it is open, over the page when it is not. */
@@ -1298,6 +1363,9 @@ html.os-mac #main-host { padding-top: calc(var(--topbar-h) - var(--s-3)); }
 .is-collapsed .sidebar-item__count,
 .is-collapsed .sidebar-section__label,
 .is-collapsed .sidebar-footer { display: none; }
+/* Not shown on Lately (sidebar.js): the rule above gives it a display, which would
+   otherwise win over the attribute. */
+.sidebar-footer[hidden] { display: none; }
 .is-collapsed .sidebar-toggle--brand { margin-left: 0; margin-top: var(--s-2); }
 .is-collapsed .sidebar-item {
   position: relative;
@@ -1329,13 +1397,15 @@ html.os-mac #main-host { padding-top: calc(var(--topbar-h) - var(--s-3)); }
 .sidebar-folders__label { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .sidebar-folders__label > span { margin-right: auto; }
 /* The list's order, said in a word; a click moves to the next one. */
-.sidebar-folders__sort {
-  padding: 1px 6px; border: 0; border-radius: 4px; background: transparent; color: inherit; cursor: pointer;
-  font: inherit; letter-spacing: 0.04em;
+.sidebar-folders__orders { flex: none; display: flex; gap: 2px; margin: 0 8px 6px; padding: 2px; border-radius: 7px; background: rgba(250, 244, 232, 0.08); }
+.sidebar-folders__orders button {
+  flex: 1; min-width: 0; padding: 3px 0; border: 0; border-radius: 5px; background: none; cursor: pointer;
+  font: inherit; font-size: 12px; font-weight: 500; color: var(--ink-2);
 }
-.sidebar-folders__sort:hover { background: rgba(250, 244, 232, 0.12); }
-.sidebar-folders__sort:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
-.is-collapsed .sidebar-folders__sort { display: none; }
+.sidebar-folders__orders button:hover { color: var(--ink-1); }
+.sidebar-folders__orders button[aria-pressed="true"] { background: var(--bg-active); color: #fff; font-weight: 600; }
+.sidebar-folders__orders button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.is-collapsed .sidebar-folders__orders { display: none; }
 .sidebar-folders__add {
   display: grid; place-items: center; width: 18px; height: 18px; padding: 0;
   border: 0; border-radius: 4px; background: transparent; color: inherit; cursor: pointer;
@@ -1350,12 +1420,27 @@ html.os-mac #main-host { padding-top: calc(var(--topbar-h) - var(--s-3)); }
 }
 .sidebar-folder .sidebar-item__icon { margin-top: 1px; }
 .sidebar-folder .sidebar-item__count { margin-top: 1px; }
+/* New: said in a word, in the green of a light. The terracotta dot is the name's alone. */
+.new-tag { flex: none; padding: 1px 6px; border-radius: 999px; background: var(--s-new); color: #0B2A1A; font-size: 10.5px; font-weight: 700; line-height: 1.35; font-variant-numeric: tabular-nums; }
+.sidebar .new-tag { background: #52FF97; box-shadow: 0 0 8px rgba(57, 255, 136, 0.4); }
+/* One word alone glows, as a neon sign does; what carries a number is filled. */
+.new-tag:is(.sidebar-folder__new, .lately-row__new) { background: none; box-shadow: none; color: var(--s-new-ink); font-size: 11.5px; text-shadow: var(--s-new-glow); }
+.sidebar .new-tag.sidebar-folder__new { color: #6BFFA6; text-shadow: 0 0 7px rgba(57, 255, 136, 0.75); }
+/* It stands where the row's menu dots are kept room for, so a long name loses none, and
+   gives way to them under the pointer. */
+.sidebar-folder__new { position: relative; left: -5px; width: 31px; box-sizing: border-box; padding: 0; line-height: 1.45; margin: 0 -39px 0 0; text-align: center; pointer-events: none; }
+.sidebar-folder:hover .sidebar-folder__new, .sidebar-folder.has-menu .sidebar-folder__new, .sidebar-folder:has(.sidebar-folder__more:focus-visible) .sidebar-folder__new { visibility: hidden; }
+.sidebar-folder.has-new .sidebar-item__label { color: var(--ink-1); font-weight: 600; }
+.sidebar-item__new[hidden] { display: none; }
+.is-collapsed .sidebar-item__new:not([hidden]) { position: absolute; top: 4px; right: 12px; width: 8px; height: 8px; padding: 0; overflow: hidden; color: transparent; }
 .is-collapsed .sidebar-folder:not(.is-current),
+.is-collapsed .sidebar-folder__new,
 .is-collapsed .sidebar-folders__add,
 .is-collapsed .sidebar-folders__note { display: none; }
 
 .main-header__titles { display: flex; align-items: baseline; gap: 12px; min-width: 0; }
 .main-header__titles .main-header__title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.folder-keep { flex: none; margin-left: auto; align-self: center; }
 /* Edit: a pencil, quiet until pointed at. */
 .folder-edit {
   flex: none; display: inline-grid; place-items: center; width: 26px; height: 26px; padding: 0;
@@ -1406,7 +1491,7 @@ html.os-mac #main-host { padding-top: calc(var(--topbar-h) - var(--s-3)); }
 .find-scope__trigger[aria-expanded="true"] .find-scope__caret { transform: rotate(180deg); }
 .find-scope__chip {
   display: inline-flex; align-items: center; gap: 4px; font-size: 13px; padding: 3px 4px 3px 10px; border-radius: 999px;
-  color: var(--ink-1); background: color-mix(in srgb, var(--accent, AccentColor) 14%, transparent);
+  color: var(--ink-1); background: color-mix(in srgb, var(--focus) 14%, transparent);
   max-width: 220px; min-width: 0;
 }
 .find-scope__chip-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; }
@@ -1436,13 +1521,13 @@ html.os-linux .find-scope__panel { background: rgba(255, 255, 255, 0.92); }
   font: inherit; font-size: 13px; text-align: left; cursor: pointer;
 }
 .find-scope__row:hover, .find-scope__row:focus-visible {
-  outline: none; background: color-mix(in srgb, var(--accent, AccentColor) 12%, transparent);
+  outline: none; background: color-mix(in srgb, var(--focus) 12%, transparent);
 }
 .find-scope__name { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .find-scope__count { color: var(--ink-3); font-variant-numeric: tabular-nums; }
 .find-scope__tick { width: 14px; height: 14px; border: 1.5px solid var(--ink-3); border-radius: 3px; }
 .find-scope__row.is-on .find-scope__tick {
-  border-color: var(--accent, AccentColor); background: var(--accent, AccentColor);
+  border-color: var(--focus); background: var(--focus);
   box-shadow: inset 0 0 0 2px var(--s-paper);
 }
 .find-folder {
@@ -1451,7 +1536,7 @@ html.os-linux .find-scope__panel { background: rgba(255, 255, 255, 0.92); }
   background: transparent; color: var(--ink-2);
   border: 1px solid var(--hairline-2); border-radius: 999px;
 }
-.find-folder:hover { border-color: var(--accent); color: var(--ink-1); }
+.find-folder:hover { border-color: var(--focus); color: var(--ink-1); }
 .find-folder.is-active { background: #1A6E7C; border-color: #1A6E7C; color: #fff; font-weight: 600; }
 .find-folder:focus-visible { outline: 2px solid #2F94A6; outline-offset: 1px; }
 .find-row-folder {
@@ -1469,6 +1554,30 @@ html.os-linux .find-scope__panel { background: rgba(255, 255, 255, 0.92); }
   border: 1px solid rgba(250, 244, 232, 0.16);
 }
 .sidebar-folders__filter::placeholder { color: rgba(250, 244, 232, 0.72); }
+/* Find, at the top of the sidebar: a box that is open on every page. */
+.sidebar-find {
+  position: relative; display: flex; align-items: center;
+  margin: var(--s-2) var(--s-2) var(--s-3);
+}
+.sidebar-find__input {
+  flex: 1; min-width: 0; font: inherit; font-size: 13px; color: inherit;
+  padding: 6px 8px 6px 30px; border-radius: 6px;
+  background: rgba(250, 244, 232, 0.08); border: 1px solid rgba(250, 244, 232, 0.16);
+}
+.sidebar-find__input::placeholder { color: rgba(250, 244, 232, 0.72); }
+.sidebar-find__input:focus { outline: none; border-color: rgba(250, 244, 232, 0.5); background: rgba(250, 244, 232, 0.12); }
+.sidebar-find__input::-webkit-search-cancel-button { display: none; }
+.sidebar-find__glass {
+  position: absolute; left: 6px; top: 50%; transform: translateY(-50%);
+  width: 20px; height: 20px; padding: 2px; border: 0; border-radius: 4px;
+  background: transparent; color: rgba(250, 244, 232, 0.72); cursor: pointer;
+}
+.sidebar-find__glass svg { width: 100%; height: 100%; display: block; }
+/* Narrow: no room for the box. The glass alone stands for it, and opens the sidebar. */
+.is-collapsed .sidebar-find { justify-content: center; margin-left: 0; margin-right: 0; }
+.is-collapsed .sidebar-find__input { display: none; }
+.is-collapsed .sidebar-find__glass { position: static; transform: none; width: 28px; height: 28px; padding: 6px; }
+.is-collapsed .sidebar-find__glass:hover { background: rgba(255, 255, 255, 0.12); color: #fff; }
 .is-collapsed .sidebar-folders__filter { display: none; }
 .find-folders__filter { width: 140px; color: var(--ink-1); background: transparent; border: 1px solid var(--hairline-2); }
 .sidebar-folder[hidden], .find-folder[hidden] { display: none; }
@@ -1528,9 +1637,6 @@ html.os-linux .find-scope__panel { background: rgba(255, 255, 255, 0.92); }
 .is-collapsed .sidebar-folder.is-mirror { display: none !important; }
 .is-collapsed .sidebar-group.is-closed .sidebar-group__body { display: flex; }
 @media (prefers-reduced-motion: reduce) { .sidebar-group__caret { transition: none; } }
-/* The thin line between the pinned folders and the rest. */
-.sidebar-folders__divider { flex: none; height: 1px; margin: 5px 8px; background: rgba(250, 244, 232, 0.16); }
-.sidebar-folders__divider[hidden], .is-collapsed .sidebar-folders__divider { display: none; }
 .sptr { cursor: pointer; }
 .sptr:hover { text-decoration: underline; }
 .sptr.is-missing { opacity: 0.6; cursor: default; text-decoration: none; }
@@ -1574,7 +1680,7 @@ html.os-linux .find-scope__panel { background: rgba(255, 255, 255, 0.92); }
 .shortcut-reset { padding: 0; border: 0; background: none; font: inherit; font-size: 12px; cursor: pointer; color: var(--ink-2); text-decoration: underline; }
 .shortcuts-dialog__note { margin: 14px 0 0; font-size: var(--fs-meta); color: var(--ink-2); }
 .shortcuts-dialog__status { min-height: 18px; margin: 4px 0 0; font-size: 13px; color: var(--status-bad, #b3402a); }
-.shortcut-keys:focus-visible, .shortcut-reset:focus-visible, .shortcuts-dialog__close:focus-visible { outline: 2px solid var(--accent, #2F94A6); outline-offset: 2px; }
+.shortcut-keys:focus-visible, .shortcut-reset:focus-visible, .shortcuts-dialog__close:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 @media (max-width: 640px) { .shortcuts-dialog__list { columns: 1; } }
 
 /* A menu of choices shows that it opens: `.input` alone removes the arrow. */
@@ -1607,13 +1713,56 @@ select.input:disabled { opacity: 0.5; }
 .list-controls__all { margin-left: auto; font-size: 12px; }
 .list-controls__all + .list-controls__all { margin-left: 0; }
 
+/* Memories kept since the list was drawn, while someone is reading it. It sits in the
+   band that stays put, so the list doesn't move until it's asked to. */
+.list-controls__new { margin: 0 auto 0 var(--s-2); }
+.new-memories {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  border-radius: 999px;
+  padding: 3px 10px 3px 8px;
+  font-size: var(--fs-micro);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: #0B2A1A;
+  background: var(--s-new);
+  cursor: pointer;
+}
+.new-memories:hover { filter: brightness(1.08); }
+.new-memories:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.new-memories .sort-toggle__icon { opacity: 1; }
+/* Their classes set a display, which would otherwise win over `hidden`. */
+.new-memories[hidden], .sort-toggle[hidden] { display: none; }
+
 /* Status: the one action on the page, a newer release to download. */
 .status-row__link {
-  font: inherit; color: var(--accent, #2a7f86); background: none; border: 0; padding: 0;
+  font: inherit; color: var(--accent-ink); background: none; border: 0; padding: 0;
   text-decoration: underline; text-underline-offset: 2px; cursor: pointer;
 }
 .status-row__link:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; border-radius: 2px; }
 
+
+/* A Geniuz was installed over the one this window is running: said under the wordmark. */
+.sidebar-notice {
+  appearance: none; display: flex; align-items: flex-start; gap: 8px;
+  width: calc(100% - 16px); margin: 0 8px 10px; padding: 7px 9px;
+  border: 0; border-radius: 6px; background: rgba(250, 244, 232, 0.07);
+  font: inherit; font-size: 12px; line-height: 1.35; text-align: left;
+  color: rgba(250, 244, 232, 0.88);
+}
+.sidebar-notice__body { display: flex; flex-direction: column; align-items: flex-start; gap: 7px; min-width: 0; }
+.sidebar-notice__reopen {
+  font: inherit; font-weight: 600; padding: 4px 12px; border: 0; border-radius: 5px; cursor: pointer;
+  background: var(--accent-fill); color: #fff;
+}
+.sidebar-notice__reopen:hover { filter: brightness(1.08); }
+.sidebar-notice__reopen:disabled { opacity: 0.6; cursor: default; }
+.sidebar-notice__reopen:focus-visible { outline: 2px solid rgba(250, 244, 232, 0.8); outline-offset: 2px; }
+.sidebar-notice[hidden], .is-collapsed .sidebar-notice { display: none; }
+.sidebar-notice__dot { flex: none; width: 7px; height: 7px; margin-top: 4px; border-radius: 50%; background: #E0A43B; }
 
 /* A folder's face: the emoji its writer chose, or a mosaic laid out from the folder's ID. */
 .sidebar-face svg { width: 100%; height: 100%; display: block; }
@@ -1647,6 +1796,8 @@ select.input:disabled { opacity: 0.5; }
 .folder-menu__item:hover { background: #EADFC9; }
 .folder-menu__item:focus-visible { background: #EADFC9; outline: 2px solid #123E48; outline-offset: -2px; }
 .folder-menu__detail { font-size: 12px; color: #5C6B70; font-variant-numeric: tabular-nums; }
+/* Between what is done in a folder (Keep, Find) and what is done to it (Pin, Edit, its ID). */
+.folder-menu__line { height: 1px; margin: 4px 8px; background: rgba(18, 62, 72, 0.18); }
 /* An emoji stands on its own, with no tile behind it, and fills the space a mosaic takes. */
 .sidebar-face.is-emoji, .sidebar-item.is-active .sidebar-face.is-emoji { background: none; overflow: visible; font-size: 16px; }
 .is-collapsed .sidebar-face.is-emoji { font-size: 18px; }
@@ -1672,3 +1823,190 @@ button:active:not(:disabled),
     transform: none;
   }
 }
+
+/* ── A folder's face ─────────────────────────────────────────────────────────────
+   An emoji or a mosaic, drawn the same wherever a folder is shown (face.js). Given a
+   colour, an emoji stands on a tile of it and a mosaic is laid in it. */
+.face { display: grid; place-items: center; line-height: 1; white-space: nowrap; }
+.face svg { width: 100%; height: 100%; display: block; }
+.face.is-emoji.has-tint { background: color-mix(in oklab, var(--face-a) 38%, transparent); overflow: hidden; }
+.sidebar-face.is-emoji.has-tint, .sidebar-item.is-active .sidebar-face.is-emoji.has-tint {
+  background: color-mix(in oklab, var(--face-a) 46%, transparent); overflow: hidden; font-size: 12px;
+}
+.is-collapsed .sidebar-face.is-emoji.has-tint { font-size: 13.5px; }
+
+/* On a folder's own page the face is large, and is the way to change it. */
+.folder-face {
+  flex: none; align-self: center; display: grid; place-items: center; width: 40px; height: 40px;
+  padding: 0; border: 0; border-radius: 11px; background: none; cursor: pointer;
+}
+.main-header__titles.has-face { align-items: center; gap: 10px; }
+.main-header__titles.has-face .folder-face { margin-left: -4px; }
+.folder-face:hover { background: var(--bg-active); }
+.folder-face:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.folder-face__tile { width: 32px; height: 32px; font-size: 27px; border-radius: 8px; }
+.folder-face__tile.is-emoji.has-tint { font-size: 20px; }
+
+/* The chooser: a sheet of the same paper as a folder's menu. */
+.face-picker {
+  position: fixed; z-index: 70; width: 332px; padding: 10px; border-radius: 12px;
+  display: flex; flex-direction: column; box-sizing: border-box; max-height: calc(100vh - 16px);
+  font-family: var(--font-ui); font-size: 13px; color: #1B2A30;
+  background: #FBF7EE; border: 1px solid #D8CBB2; box-shadow: 0 14px 36px rgba(15, 51, 60, 0.28);
+}
+.face-picker__top { flex: none; display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.face-picker__foot { flex: none; display: flex; justify-content: space-between; align-items: center; margin-top: 8px; padding-top: 9px; border-top: 1px solid rgba(18, 62, 72, 0.14); }
+.face-picker__preview { flex: none; width: 34px; height: 34px; font-size: 28px; border-radius: 9px; }
+.face-picker__preview.is-emoji.has-tint { font-size: 21px; }
+.face-picker__name {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: "Newsreader", Georgia, serif; font-size: 17px; font-weight: 600; letter-spacing: -0.01em;
+}
+.face-picker__pick, .face-picker__reset {
+  flex: none; display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border-radius: 7px;
+  border: 1px solid #D8CBB2; background: none; color: inherit; font: inherit; font-size: 12px; cursor: pointer;
+}
+.face-picker__pick { background: #123E48; border-color: #123E48; color: #FBF7EE; }
+.face-picker__pick:hover { background: #0E3540; }
+.face-picker__pick:disabled { cursor: default; }
+.face-picker__pick.is-busy svg { animation: face-picker-turn 0.9s linear infinite; }
+.face-picker__reset:hover { background: #EADFC9; }
+.face-picker__pick:focus-visible, .face-picker__reset:focus-visible { outline: 2px solid #123E48; outline-offset: 2px; }
+@keyframes face-picker-turn { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .face-picker__pick.is-busy svg { animation: none; opacity: 0.5; } }
+
+/* The colours, as tiles: the mark's own way of showing a colour. */
+.face-picker__colours { flex: none; display: flex; gap: 7px; margin-bottom: 10px; }
+.face-picker__colour {
+  flex: 1 1 0; height: 22px; padding: 0; border: 0; border-radius: 6px; cursor: pointer;
+  background: var(--face-a); box-shadow: inset 0 0 0 1px rgba(15, 51, 60, 0.16);
+}
+.face-picker__colour.is-none {
+  background: linear-gradient(to top right, transparent calc(50% - 1px), #B9AB8F calc(50% - 1px), #B9AB8F calc(50% + 1px), transparent calc(50% + 1px));
+  box-shadow: inset 0 0 0 1.5px #B9AB8F;
+}
+.face-picker__colour[aria-checked="true"] { outline: 2px solid #123E48; outline-offset: 2px; }
+.face-picker__colour:focus-visible { outline: 2px solid #123E48; outline-offset: 2px; }
+
+.face-picker__search {
+  flex: none; display: block; width: 100%; box-sizing: border-box; padding: 6px 9px; margin-bottom: 4px;
+  border: 1px solid #D8CBB2; border-radius: 7px; background: #FFFDF8; color: inherit; font: inherit;
+}
+.face-picker__search::placeholder { color: #8A979B; }
+.face-picker__search:focus { outline: none; border-color: #123E48; }
+.face-picker__grid { flex: 0 1 296px; min-height: 44px; overflow-y: auto; margin: 0 -4px; padding: 2px 4px 4px; }
+.face-picker__group { margin: 9px 3px 3px; font-size: 10.5px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: #5C6B70; }
+.face-picker__group:first-child { margin-top: 4px; }
+.face-picker__row { display: grid; grid-template-columns: repeat(8, 1fr); gap: 2px; }
+.face-picker__cell {
+  display: grid; place-items: center; aspect-ratio: 1; padding: 0; border: 0; border-radius: 8px;
+  background: none; cursor: pointer;
+}
+.face-picker__cell:hover { background: #EADFC9; }
+.face-picker__cell[aria-pressed="true"] { background: #EADFC9; box-shadow: inset 0 0 0 2px #123E48; }
+.face-picker__cell:focus-visible { outline: 2px solid #123E48; outline-offset: -2px; }
+.face-picker__face { width: 26px; height: 26px; font-size: 22px; border-radius: 7px; }
+.face-picker__none { margin: 12px 4px 6px; font-size: 12.5px; color: #5C6B70; }
+.face-picker__said { flex: none; margin: 8px 3px 0; font-size: 12.5px; color: #9E3B22; }
+.face-picker__said[hidden] { display: none; }
+
+/* ── Lately: every folder's newest, together ─────────────────────────────────────
+   The stream's own rows (stream.css), with the folder a run of them is in standing
+   above it: its face in the gutter where a thread's mark stands on a folder's page. */
+.lately-page .main-header__sub { min-height: 1.3em; }
+.lately-controls { justify-content: flex-start; min-height: 6px; padding-bottom: 0; }
+.lately-controls .list-controls__new { margin: 0 0 var(--s-3) 0; }
+.lately-run { display: flex; flex-direction: column; margin-top: 6px; }
+.lately-folder {
+  display: grid; grid-template-columns: 52px minmax(0, 1fr); align-items: center; width: 100%;
+  padding: 5px 20px 1px 12px; border: 0; border-radius: 8px; background: none; cursor: pointer;
+  font: inherit; text-align: left; color: var(--s-muted);
+}
+.lately-folder__gutter { display: flex; justify-content: flex-end; padding-right: 8px; }
+.lately-folder__face { width: 20px; height: 20px; font-size: 17px; border-radius: 5px; }
+.lately-folder__face.is-emoji.has-tint { font-size: 13px; }
+.lately-folder__name { font-size: 12.5px; font-weight: 600; letter-spacing: 0.01em; color: var(--s-ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lately-folder:hover .lately-folder__name { color: var(--s-deep); text-decoration: underline; text-underline-offset: 3px; }
+.lately-folder:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.lately-row { padding-top: 5px; padding-bottom: 6px; }
+.lately-row .smsg__gist { font-size: 15px; color: var(--s-ink); font-weight: 500; }
+.lately-row .smsg__head time { margin-left: auto; }
+.lately-row__text { -webkit-line-clamp: 2; color: var(--s-ink-2); margin-top: 1px; white-space: pre-line; }
+/* Kept since this page was last looked at. */
+.lately-row__new { margin-left: auto; align-self: center; }
+.lately-row .smsg__head .lately-row__new + time { margin-left: 0; }
+/* Today is green, here and in the mosaic: terracotta is for what is new or to be pressed. */
+.s-day.is-today span { background: var(--s-today); border-color: transparent; color: #0B2A1A; }
+.lately-more { display: block; margin: 18px auto 0; }
+/* The rest of a long run, under its first few and in line with their words. */
+.lately-rest { align-self: flex-start; margin: 2px 0 4px 56px; padding: 4px 10px; border: 0; border-radius: 8px; background: none; font: inherit; font-size: 13px; font-weight: 600; color: var(--s-deep); cursor: pointer; }
+.lately-rest:hover { background: var(--s-line); }
+.lately-rest:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+
+/* A result of a search in several folders: its folder's face, the gist with the
+   folder's name under it, and how long ago, on one line. */
+.memory-row.find-hit { flex-direction: row; align-items: flex-start; gap: 10px; }
+.find-hit__face { flex: none; width: 20px; height: 20px; margin-top: 1px; font-size: 17px; border-radius: 5px; }
+.find-hit__face.is-emoji.has-tint { font-size: 13px; }
+.find-hit__main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.find-hit__where { font-size: 12px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.find-hit .memory-row__time { flex: none; margin-top: 2px; }
+/* The folder a matching line came from is as wide as its name, no wider. */
+.find-row-folder { align-self: flex-start; }
+
+/* Lately's mosaic of days: the folder mosaic, writ large. The ground is dark in light and
+   in dark, as a face's is, so the light tiles can be seen. */
+.days {
+  display: flex; align-items: center; gap: 26px; box-sizing: border-box; margin: 10px 0 6px; padding: 16px 20px;
+  border-radius: 14px; background: radial-gradient(120% 160% at 20% 0%, #134E5A 0%, #0E3540 62%); color: #F2EADA;
+}
+.days[hidden] { display: none; }
+.days__grid { flex: none; }
+.days__tiles { display: grid; grid-template-rows: repeat(7, 13px); grid-auto-flow: column; grid-auto-columns: 13px; gap: 3px; }
+.days__months { display: grid; grid-auto-columns: 13px; column-gap: 3px; height: 15px; margin-top: 6px; font-size: 11px; line-height: 15px; color: rgba(242, 234, 218, 0.62); }
+.days__months span { grid-row: 1; width: 0; white-space: nowrap; }
+.days__tile { display: block; width: 13px; height: 13px; padding: 0; border: 0; border-radius: 3px; background: rgba(242, 234, 218, 0.07); }
+button.days__tile { cursor: pointer; }
+.days__tile.is-ahead { visibility: hidden; }
+.days__tile.is-1 { background: #1F7484; }
+.days__tile.is-2 { background: #3FA9BC; }
+.days__tile.is-3 { background: #F2EADA; }
+.days__tile.is-4 { background: #E0A43B; }
+button.days__tile:hover { outline: 1.5px solid rgba(242, 234, 218, 0.75); outline-offset: 1px; }
+/* The busiest day is amber, unless it is today. */
+.days__tile.is-today { background: var(--s-today); }
+/* Nothing kept today yet: a ring, since what is filled holds something. */
+.days__tile.is-today.is-0 { background: transparent; box-shadow: inset 0 0 0 1.5px var(--s-today); }
+button.days__tile:focus-visible, .days__tile.is-chosen { outline: 2px solid #FFF8EC; outline-offset: 1px; }
+.days__tiles.is-lighting button.days__tile { animation: day-lit 420ms ease-out backwards; }
+@keyframes day-lit { from { opacity: 0; transform: scale(0.4); } }
+@media (prefers-reduced-motion: reduce) { .days__tiles.is-lighting button.days__tile { animation: none; } }
+.days__says { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.days__big { font-family: "Newsreader", Georgia, serif; font-size: 24px; font-weight: 600; line-height: 1.15; }
+.days__small { font-size: 13px; line-height: 1.4; color: rgba(242, 234, 218, 0.78); max-width: 30ch; min-height: 2.8em; text-wrap: pretty; }
+@media (max-width: 820px) { .days { flex-direction: column; align-items: flex-start; gap: 12px; } .days__small { max-width: none; min-height: 1.4em; } }
+.lately-back { display: flex; align-items: baseline; gap: 12px; }
+.lately-page .main-header__sub[hidden] { display: none; }
+.lately-back__btn { font: inherit; line-height: inherit; font-weight: 600; padding: 0; border: 0; background: none; color: var(--s-deep); cursor: pointer; }
+.lately-back__btn:hover { text-decoration: underline; text-underline-offset: 3px; }
+.lately-page .is-leaving { opacity: 0.45; transition: opacity 160ms ease 120ms; }
+
+/* The first start, before there are any folders. */
+.welcome { max-width: 760px; margin: 0 auto; padding: 7vh 0 40px; }
+.welcome__title { margin: 0; font-family: "Newsreader", Georgia, serif; font-size: 38px; font-weight: 600; line-height: 1.15; letter-spacing: -0.015em; color: var(--ink-1); }
+.welcome__lead { max-width: 58ch; margin: 14px 0 0; font-size: 16px; line-height: 1.55; color: var(--ink-2); text-wrap: pretty; }
+.welcome__ask { margin: 40px 0 14px; font-size: 15px; font-weight: 600; color: var(--ink-1); }
+.welcome__choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+.welcome__choice {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 5px; padding: 18px; border: 0; border-radius: 14px; cursor: pointer;
+  font: inherit; text-align: left; color: #F2EADA; background: radial-gradient(120% 160% at 20% 0%, #17606E 0%, #0E3540 70%);
+  transition: transform var(--t-hover) var(--ease);
+}
+.welcome__choice:hover { transform: translateY(-2px); }
+.welcome__choice:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+.welcome__face { font-size: 26px; line-height: 1.2; margin-bottom: 6px; }
+.welcome__name { font-family: "Newsreader", Georgia, serif; font-size: 20px; font-weight: 600; }
+.welcome__says { font-size: 13.5px; line-height: 1.45; color: rgba(242, 234, 218, 0.82); }
+.welcome__other { margin: 20px 0 0; font-size: 14px; color: var(--ink-2); }
+.welcome__own { font: inherit; font-weight: 600; padding: 0; border: 0; background: none; color: var(--accent-ink); cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+@media (prefers-reduced-motion: reduce) { .welcome__choice { transition: none; } .welcome__choice:hover { transform: none; } }

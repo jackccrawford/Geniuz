@@ -3,6 +3,7 @@
 import * as api from './api.js';
 import { sidebar, wireCollapse, keepSidebarPlace } from './components/sidebar.js';
 import * as recent from './surfaces/recent.js';
+import * as lately from './surfaces/lately.js';
 import * as remember from './surfaces/remember.js';
 import * as find from './surfaces/find.js';
 import * as archived from './surfaces/archived.js';
@@ -26,6 +27,10 @@ window.addEventListener('dragover', (e) => { if (carriesFiles(e)) e.preventDefau
 window.addEventListener('drop', (e) => { if (carriesFiles(e)) e.preventDefault(); });
 import { openFolderDialog } from './components/folderDialog.js';
 import { isNoFolders } from './components/noFolders.js';
+import { pageDrawer } from './place.js';
+import { folderSwitcher } from './folderSwitch.js';
+import { notePlace, handOver, takeBackHandover, whereToStart } from './whereabouts.js';
+import { openFacePicker } from './components/facePicker.js';
 
 // Tag the document so CSS can target Tauri-specific rules.
 if (window.__TAURI__) {
@@ -38,8 +43,11 @@ if (/Mac/.test(navigator.platform)) {
 }
 
 let toggleSidebar = () => {};
+// The sidebar, once it is drawn: showing another folder draws its folders again.
+let aside = null;
 
 const SURFACE_MOUNTS = {
+  lately: lately.mount,
   recent: recent.mount,
   remember: remember.mount,
   find: find.mount,
@@ -50,6 +58,9 @@ const SURFACE_MOUNTS = {
 };
 
 async function bootstrap() {
+  // Back where it was, if it was loaded or opened again; a new window opens on Lately.
+  const start = whereToStart(localStorage, sessionStorage);
+  if (start.place) setState(start.place);
   // Bootstrap meta first so the sidebar knows the version + counts.
   let version = '—';
   let dataDir = null;
@@ -67,22 +78,28 @@ async function bootstrap() {
       console.error('[geniuz] bootstrap failed:', e);
     }
     try {
+      if (start.folder) await api.viewFolder(start.folder).catch(() => {}); // gone since: the first one
       folders = await api.bindCurrentFolder();
       stats = await api.getFolderStats();
     } catch (e) {
       // A first launch, before any folder is made, is not a failure: each page says so.
       noFolders = isNoFolders(e);
       if (!noFolders) console.error('[geniuz] bootstrap failed:', e);
+      // None to show may still be some put away, or on a drive that isn't there: the pages
+      // and the sidebar say which, so nobody is greeted as new whose folders are only hidden.
+      else folders = await api.listFolders().catch(() => null); // null: said as unread
     }
   }
   setState({ appVersion: version, dataDir, folders, noFolders });
+  // With no folder yet, the page that says how to make one.
+  if (noFolders && getState().currentSurface === 'lately') setState({ currentSurface: 'recent' });
   // The menu lists folders, so it follows whatever this load found.
   if (api.isTauri()) api.refreshMenu(true).catch((e) => console.error('[geniuz] menu:', e));
 
   // Sidebar
   const appShell = document.getElementById('app-shell');
   appShell.innerHTML = '';
-  const aside = sidebar({
+  aside = sidebar({
     version,
     folders,
     stats: {
@@ -112,31 +129,171 @@ async function bootstrap() {
   // Re-render whenever the surface changes, then render it. Subscribe
   // first: a surface that changes state while it mounts would otherwise
   // change it before anyone listened, and draw nothing.
-  subscribe((s) => renderSurface(mainHost));
+  subscribe((s) => { notePlace(sessionStorage, s); renderSurface(mainHost); });
+  notePlace(sessionStorage, getState());
   await renderSurface(mainHost);
 }
 
-let renderToken = 0;
-let lastRenderKey = null;
+// A Geniuz installed over the one this window is running: once seen, said in the
+// sidebar for as long as the window stays open. Asked when a page is drawn, when the
+// window comes to the front, and with the folders' counts.
+let outdated = false;
+async function checkOutdated() {
+  if (outdated || !api.isTauri()) return;
+  try {
+    outdated = await api.windowOutdated();
+  } catch (e) {
+    console.error('[geniuz] asking whether this window is outdated failed:', e);
+  }
+  if (!outdated) return;
+  for (const n of document.querySelectorAll('.sidebar-notice')) n.hidden = false;
+  document.dispatchEvent(new CustomEvent('geniuz:outdated'));
+}
+
+// The notice's button: the window opens again as the newer Geniuz, on the page and the
+// folder it shows and with the words of a draft. Not over what can't be handed on.
+document.addEventListener('geniuz:reopen', async (ev) => {
+  const say = ev.detail || (() => {});
+  if (remember.holdsMore() || document.querySelector('#main-host [data-busy]')) {
+    say('Finish what is under way first.');
+    return;
+  }
+  const s = getState();
+  if (!handOver(localStorage, sessionStorage, s, (s.folders?.folders || []).find((f) => f.current)?.uuid)) {
+    // Nowhere to put a draft: the person closes the window themselves, knowing it.
+    say(null);
+    return;
+  }
+  try {
+    await api.reopenWindow();
+  } catch (e) {
+    takeBackHandover(localStorage);
+    console.error('[geniuz] opening the window again failed:', e);
+    say(String(e?.message || e));
+  }
+});
+
+// Each page is drawn into a place of its own (see place.js), so one that was left
+// while it was still reading can't draw over the page asked for after it.
+let pages = null;
 async function renderSurface(mainHost) {
+  checkOutdated();
+  pages ??= pageDrawer(mainHost, () => {
+    const place = document.createElement('div');
+    place.className = 'surface-place';
+    return place;
+  });
   const s = getState();
   // Re-render when surface OR a navigation input changes
   // (sortDirection for memory list ordering).
   // searchQuery is deliberately NOT in the key — find is now submit-based, so
   // typing should mirror to state without triggering a remount + re-search.
-  const key = `${s.currentSurface}|${s.sortDirection || 'desc'}`;
-  if (key === lastRenderKey) return;
-  lastRenderKey = key;
-  const myToken = ++renderToken;
+  // The folder on screen is part of it where the page is about that folder: another
+  // folder is another page. The rest are left as they are when the folder changes under
+  // them. Keep and Export name the folder they are for, and drawn again would name
+  // another; Settings would lose a press or an answer, Lately its marks, and Find the
+  // days it was narrowed to. The first folder of all does draw them again.
+  const aboutNoFolder = ['remember', 'data', 'settings', 'lately', 'find'].includes(s.currentSurface);
+  const folder = s.noFolders ? 'none' : aboutNoFolder ? '' : (s.folders?.folders || []).find((f) => f.current)?.uuid || '';
+  const key = `${s.currentSurface}|${s.sortDirection || 'desc'}|${folder}`;
   const mounter = SURFACE_MOUNTS[s.currentSurface];
-  if (mounter) {
-    await mounter(mainHost);
-  } else {
-    await placeholder.mount(mainHost, s.currentSurface);
-  }
-  // If another render started while we were mounting, defer to it.
-  if (myToken !== renderToken) return;
+  // The list of memories takes the place of whatever is on screen only once it has
+  // drawn: going from one folder to the next, or turning the order round, shows no
+  // empty window in between. Other pages put the cursor in a box as they open, which
+  // needs them on screen as they draw.
+  await pages.draw(key, (place) => (mounter ? mounter(place) : placeholder.mount(place, s.currentSurface)), {
+    keepLast: s.currentSurface === 'recent',
+  });
 }
+
+// Show another folder in this window. The window is not loaded again, as it used to be:
+// that emptied it, drew the sidebar from nothing and read everything a second time,
+// and was the wait between one folder and the next. The program is told which folder
+// this window shows now, the sidebar's folders are drawn again in place, and the list of
+// memories is drawn by renderSurface, which keeps the list that was there until the new
+// one is ready. A page always shows one folder's memories under that folder's own name:
+// the name and the list are read together, after the program has been told.
+// What was asked for last is what the window ends on (folderSwitch.js).
+const showFolder = folderSwitcher({
+  onScreen: () => (getState().folders?.folders || []).find((f) => f.current)?.uuid,
+  surface: () => getState().currentSurface,
+  asks: () => getState().asks,
+  chosen: (uuid) => aside?.markChosen(uuid),
+  read: async (uuid) => {
+    await api.viewFolder(uuid);
+    return api.bindCurrentFolder();
+  },
+  show: (folders, surface) => {
+    aside?.showFolders(folders);
+    api.refreshMenu(true).catch((e) => console.error('[geniuz] menu:', e));
+    setState({ folders, noFolders: false, currentSurface: surface });
+    // The size at the sidebar's foot is asked for last: nothing waits for it.
+    const uuid = folders.folders.find((f) => f.current)?.uuid;
+    api.getFolderStats(uuid).then((stats) => {
+      if ((getState().folders?.folders || []).find((f) => f.current)?.uuid === uuid) aside?.showStorage(stats.storage_bytes ?? null);
+    }).catch((e) => console.error('[geniuz] reading the folder\'s size failed:', e));
+  },
+  stay: () => navigate('recent'),
+  failed: (e) => {
+    // A folder that has gone, or anything else unexpected: load the window again, which
+    // reads everything afresh and says what it finds.
+    console.error('[geniuz] showing the folder failed:', e);
+    location.reload();
+  },
+});
+document.addEventListener('geniuz:show-folder', (ev) => { if (ev.detail) showFolder(ev.detail); });
+
+// Choose a folder's icon: from its page (the face beside its name) or from its menu in
+// the sidebar. The chooser keeps each choice as it is made and paints the folder's
+// face wherever it is on the page; the list is kept here for what is drawn next.
+document.addEventListener('geniuz:choose-face', (ev) => {
+  const { uuid, anchor } = ev.detail || {};
+  const folder = (getState().folders?.folders || []).find((f) => f.uuid === uuid);
+  if (!folder) return;
+  const row = [...document.querySelectorAll('.sidebar-folder')].find((b) => b.dataset.folder === uuid);
+  const at = anchor || row?.querySelector('.sidebar-face') || row || document.querySelector('.sidebar-find');
+  if (!at) return;
+  openFacePicker(folder, at, {
+    opener: anchor || row?.querySelector('.sidebar-folder__more') || at,
+    // Only the face: the list the program answers with can already name another folder
+    // as the one on screen, if one was pressed meanwhile.
+    onChange: (_list, kept) => {
+      const now = getState().folders;
+      if (!now) return;
+      setState({ folders: { ...now, folders: now.folders.map((f) => (f.uuid === kept.uuid ? { ...f, face: kept.face, tint: kept.tint } : f)) } });
+    },
+  });
+});
+
+// Find is a box at the top of the sidebar. Asked for from the menu or by its keys, the
+// cursor goes there; a sidebar that is narrow is opened first, since the box is not
+// shown in it.
+function focusFind() {
+  if (document.querySelector('.is-collapsed')) (toggleSidebar.reveal || toggleSidebar)();
+  requestAnimationFrame(() => {
+    const box = document.querySelector('.sidebar-find__input');
+    if (box) { box.focus(); box.select(); }
+  });
+}
+document.addEventListener('geniuz:focus-find', focusFind);
+
+// Something to find, from the sidebar's box (every folder) or a folder's menu (that
+// folder, with nothing typed yet). The Find page is drawn again even if it is the page
+// on screen, so it starts from what was asked.
+document.addEventListener('geniuz:find', (ev) => {
+  const { query = '', folders = null, since = null } = ev.detail || {};
+  pages?.forget();
+  navigate('find', { searchQuery: query, searchFolders: folders, searchSince: since });
+  // Nothing typed yet: the cursor goes to the one box there is.
+  if (!query) focusFind();
+});
+
+// Keep, in a folder chosen from that folder's menu. A draft already on the page stays;
+// only the folder it will go to changes.
+document.addEventListener('geniuz:keep', (ev) => {
+  remember.keepIn(ev.detail || null);
+  navigate('remember');
+});
 
 // Wire native menu + tray events from Rust → surface navigation / actions.
 // IDs match those declared in setup() in src/lib.rs.
@@ -155,13 +312,16 @@ async function wireMenuEvents() {
       case 'menu_archived':
         navigate('archived');
         break;
+      case 'menu_lately':
+        navigate('lately');
+        break;
       case 'menu_recent':
       case 'tray_recent':
         navigate('recent');
         break;
       case 'menu_find':
       case 'tray_find':
-        navigate('find');
+        focusFind();
         break;
       case 'menu_status':
       case 'tray_status':
@@ -198,16 +358,22 @@ async function wireMenuEvents() {
         refreshFolderCounts().catch((e) => console.error('[geniuz] refreshing counts failed:', e));
         if (getState().currentSurface === 'remember') break;
         if (document.querySelector('#main-host [data-busy]')) break;
-        lastRenderKey = null;
+        pages?.forget();
         setState({ _refresh: Date.now() });
         break;
       // menu_about and menu_website are handled in Rust (src/lib.rs
       // on_menu_event) and never reach the frontend.
       default:
+        if (id.startsWith('memory:')) {
+          // One memory, asked for from outside the window (a row of the Mac menu):
+          // shown as an address in a memory's text is, whichever folder it's in. The
+          // window stays on the folder and the page it shows.
+          const [, folder, uuid] = id.split(':');
+          if (folder && uuid) openMemory(uuid, { folder });
+          break;
+        }
         if (id.startsWith('menu_folder:')) {
-          api.viewFolder(id.slice('menu_folder:'.length))
-            .then(() => location.reload())
-            .catch((e) => console.error('[geniuz] switching folder failed:', e));
+          showFolder(id.slice('menu_folder:'.length));
           break;
         }
         console.warn('[geniuz] unhandled nav event:', id);
@@ -223,6 +389,7 @@ async function wireMenuEvents() {
 // Memories arrive from agents and the command line while the window is open, so
 // the sidebar's counts follow the folders instead of staying as they were at load.
 async function refreshFolderCounts(list) {
+  checkOutdated();
   const fresh = list || await api.listFolders();
   // A folder made, renamed, archived or moved elsewhere (the command line, an
   // agent) changes the list itself, and the menu lists folders too: reload for
@@ -234,10 +401,6 @@ async function refreshFolderCounts(list) {
   const now = (fresh.folders || []).map((f) => `${f.uuid}:${f.name}:${f.tree || ''}`).sort().join('|');
   const was = (getState().folders?.folders || []).map((f) => `${f.uuid}:${f.name}:${f.tree || ''}`).sort().join('|');
   const listChanged = shown !== (fresh.folders || []).map((f) => `${f.uuid}:${f.name}`).sort().join('|') || (was && was !== now);
-  // A folder that was empty at load and now holds memories belongs out of
-  // "Show N empty" (and maybe in Recent): that's a change of place, not count.
-  const woke = (fresh.folders || []).some((f) => f.memories > 0
-    && document.querySelector(`.sidebar-folder.is-empty-folder[data-folder="${CSS.escape(f.uuid)}"]`));
   // Never reload away work in progress: a draft, an open dialog (New/Edit folder), or a
   // page that says it is busy (Settings changed and not saved, an export under way).
   // This is where the menu's Refresh, the window coming to the front and the timer all
@@ -253,7 +416,7 @@ async function refreshFolderCounts(list) {
     location.reload();
     return fresh;
   }
-  if (rows.length && (listChanged || woke) && !busy) {
+  if (rows.length && listChanged && !busy) {
     location.reload();
     return fresh;
   }

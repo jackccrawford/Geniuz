@@ -28,6 +28,14 @@ NOTARY_PROFILE="AC_PASSWORD"
 
 echo "==> Step 1/10: Build arm64 Rust CLI"
 cd "$ROOT"
+# A build made to be tried names itself in the window (get_app_version). A release must not.
+if [ -n "${GENIUZ_TEST_BUILD:-}" ]; then
+  if git -C "$ROOT" describe --exact-match --tags HEAD >/dev/null 2>&1; then
+    echo "GENIUZ_TEST_BUILD is \"$GENIUZ_TEST_BUILD\" and this commit is tagged as a release. Unset it and run this again." >&2
+    exit 1
+  fi
+  echo "==> A test build: the window will say \"$GENIUZ_TEST_BUILD\""
+fi
 cargo build --release --target aarch64-apple-darwin
 
 echo "==> Step 2/10: Build Tauri dashboard (Geniuz.app via cargo tauri build)"

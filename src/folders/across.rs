@@ -78,6 +78,176 @@ pub fn search_across(reg: &Registry, search: &Search, window: &Window, limit: us
     out
 }
 
+/// The newest memories of every folder together.
+pub struct Newest {
+    /// Newest first, each with its folder and as much of its words as was asked for.
+    pub hits: Vec<Hit>,
+    /// How many memories the folders hold between them.
+    pub memories: i64,
+    /// How many folders hold one.
+    pub folders: usize,
+    /// Folders that couldn't be read just now, by name: one whose count couldn't be
+    /// read, and one that couldn't be opened as the folder it was listed as.
+    pub skipped: Vec<String>,
+}
+
+/// The folders that hold a memory, each with the time of its newest, newest first:
+/// what [`newest_of`] reads from. Made by [`last_written`].
+pub struct Written {
+    pub(super) folders: Vec<(Folder, String)>,
+    /// How many memories each holds, by its ID.
+    counts: HashMap<String, i64>,
+    /// How many memories the folders hold between them.
+    pub memories: i64,
+    /// Folders whose count couldn't be read, by name.
+    pub unread: Vec<String>,
+}
+
+impl Written {
+    /// How many folders hold a memory.
+    pub fn folders(&self) -> usize {
+        self.folders.len()
+    }
+}
+
+/// Where a page of the list ended, for asking for the page after it: the time of the
+/// oldest memory shown, and the IDs of the memories shown that were kept in that second
+/// (others kept in it may not have been shown yet).
+pub struct After<'a> {
+    pub at: &'a str,
+    pub shown: &'a [String],
+}
+
+/// When each folder was last written to. Each folder's file says so, and `seen` keeps
+/// it, reading a file again only when it has changed (see [`Remembered`]): this is all
+/// of a look at the newest memories that needs `seen`, and it opens no folder that has
+/// not changed. A program that keeps `seen` behind a lock holds the lock for this and
+/// lets go before it reads with [`newest_of`], which can take a while.
+pub fn last_written(reg: &Registry, seen: &mut Remembered) -> Written {
+    let mut out = Written { folders: Vec::new(), counts: HashMap::new(), memories: 0, unread: Vec::new() };
+    for folder in reg.scan_remembering(seen).folders {
+        match seen.stats(&folder) {
+            Ok((count, Some(last))) => {
+                out.memories += count;
+                out.counts.insert(folder.uuid.clone(), count);
+                out.folders.push((folder, last));
+            }
+            // Nothing in it.
+            Ok((_, None)) => {}
+            // Said, not passed over: its memories are missing from the list and the count.
+            Err(_) => out.unread.push(folder.name),
+        }
+    }
+    out.folders.sort_by(|a, b| b.1.cmp(&a.1));
+    out
+}
+
+/// The newest `limit` memories of the folders in `written`, or the `limit` after a
+/// page that ended at `after`. The folders are read newest first, and the reading
+/// stops at the first folder that can hold nothing newer than what has been found:
+/// with a few hundred folders, a handful are opened. Each folder read costs one
+/// connection for its memories and their words, and one for their images.
+/// [`search_across`] opens every folder.
+///
+/// Each memory carries its words, cut to `words` characters with an ellipsis where
+/// they were longer: a list shows a few lines, and the whole is read when one is opened.
+pub fn newest_of(written: &Written, after: Option<&After>, limit: usize, words: usize) -> Newest {
+    newest_of_with(written, after, limit, words, |_| {})
+}
+
+/// [`newest_of`], telling `each` the folder it is about to read: for a program that
+/// shows what it is doing, and for a test that looks at what is held meanwhile.
+pub fn newest_of_with(
+    written: &Written, after: Option<&After>, limit: usize, words: usize, mut each: impl FnMut(&Folder),
+) -> Newest {
+    let mut out = Newest { hits: Vec::new(), memories: written.memories, folders: written.folders.len(), skipped: written.unread.clone() };
+    if limit == 0 {
+        return out;
+    }
+    let before = after.map(|a| a.at);
+    let shown: &[String] = after.map_or(&[], |a| a.shown);
+    let mut newest: Vec<(MemoryEntry, usize)> = Vec::new();
+    for (i, (folder, last)) in written.folders.iter().enumerate() {
+        // Full, and this folder's newest is older than the oldest found: so is the
+        // newest of every folder after it. One kept in the same second is still read.
+        let full = newest.len() >= limit;
+        if full && newest[limit - 1].0.created_at.as_str() > last.as_str() {
+            break;
+        }
+        each(folder);
+        // Once full, only what is as new as the oldest found can take a place.
+        let from = full.then(|| newest[limit - 1].0.created_at.clone());
+        // Opened as the folder it was listed as: a file that took its place is not read.
+        let read = open_found(|| Ok(Found::from(folder.clone()))).and_then(|db| {
+            let mut entries = db.newest_with_words(limit + shown.len(), before, from.as_deref(), words)?;
+            // Kept in the second the last page ended at, and already on it.
+            entries.retain(|e| !shown.iter().any(|id| id.eq_ignore_ascii_case(&e.memory_uuid)));
+            db.mark_images(&mut entries);
+            Ok(entries)
+        });
+        match read {
+            Ok(entries) => newest.extend(entries.into_iter().map(|e| (e, i))),
+            Err(_) => out.skipped.push(folder.name.clone()),
+        }
+        // Newest first; of two kept in the same second, the folder read first.
+        newest.sort_by(|a, b| b.0.created_at.cmp(&a.0.created_at).then(a.1.cmp(&b.1)));
+        newest.truncate(limit);
+    }
+    out.hits = newest.into_iter().map(|(entry, i)| Hit { folder: written.folders[i].0.clone(), entry }).collect();
+    out
+}
+
+/// What each folder held of each day when it was last read, for [`kept_by_day`].
+#[derive(Default)]
+pub struct DaysSeen {
+    since: String,
+    /// By folder: its count and the time of its newest memory then, and its days.
+    folders: HashMap<String, (i64, String, Vec<(String, i64)>)>,
+}
+
+/// How many memories were kept on each day since `since` (a stored time), in all the
+/// folders together, by this computer's own days, and how many folders couldn't be read.
+/// A folder is opened only when it holds something that recent, and again only when its
+/// count or its newest memory has changed since `seen` last read it.
+pub fn kept_by_day(written: &Written, since: &str, seen: &mut DaysSeen) -> (BTreeMap<String, i64>, usize) {
+    if seen.since != since {
+        *seen = DaysSeen { since: since.to_string(), folders: HashMap::new() };
+    }
+    let mut days = BTreeMap::new();
+    let mut unread = written.unread.len();
+    // The folders come newest first, so the rest are older still.
+    for (folder, last) in written.folders.iter().take_while(|(_, last)| last.as_str() >= since) {
+        let count = written.counts.get(&folder.uuid).copied().unwrap_or(0);
+        let known = seen.folders.get(&folder.uuid).is_some_and(|(n, at, _)| *n == count && at == last);
+        if !known {
+            let read = open_found(|| Ok(Found::from(folder.clone()))).and_then(|db| db.kept_by_local_day(since));
+            match read {
+                Ok(kept) => { seen.folders.insert(folder.uuid.clone(), (count, last.clone(), kept)); }
+                Err(_) => { seen.folders.remove(&folder.uuid); unread += 1; continue; }
+            }
+        }
+        for (day, n) in &seen.folders[&folder.uuid].2 {
+            *days.entry(day.clone()).or_insert(0) += n;
+        }
+    }
+    (days, unread)
+}
+
+/// How many memories were kept after `since` (a stored time), in all the folders together.
+/// Counted, not worked out from how the totals grew: folders come and go, and memories
+/// brought in with one were kept long before. Only folders written since are opened, and
+/// one that can't be read just now adds nothing.
+pub fn kept_after(written: &Written, since: &str) -> i64 {
+    written.folders.iter().take_while(|(_, last)| last.as_str() > since)
+        .filter_map(|(folder, _)| open_found(|| Ok(Found::from(folder.clone()))).and_then(|db| db.kept_after(since)).ok())
+        .sum()
+}
+
+/// The newest `limit` memories of all the folders: [`last_written`], then [`newest_of`].
+pub fn newest_across(reg: &Registry, seen: &mut Remembered, limit: usize, words: usize) -> Newest {
+    newest_of(&last_written(reg, seen), None, limit, words)
+}
+
 /// Why a folder from before Geniuz 4.0 is left out, in the words folder list uses.
 pub const OLD_FORMAT: &str = "is from a Geniuz before 4.0 and isn't opened";
 /// Why a station.db already in the current format is left out: a Geniuz that used one

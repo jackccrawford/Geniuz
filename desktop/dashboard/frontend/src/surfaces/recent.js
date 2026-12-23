@@ -11,20 +11,25 @@
 import * as api from '../api.js';
 import * as fmt from '../format.js';
 import { navigate, getState, setState } from '../store.js';
+import { openingWords } from '../lately.js';
 import * as su from '../stream-ui.js';
 import { openMemory } from '../components/memoryModal.js';
 import { openFolderDialog } from '../components/folderDialog.js';
-import { noFoldersPage } from '../components/noFolders.js';
+import { faceTile } from '../face.js';
+import { welcomePage } from '../components/noFolders.js';
+import { takeNewest, newLabel, steadyRead, onCount, pagesRemain } from '../follow.js';
 
 // Stops the last list's watchers when a new list is drawn, so a list that has been
 // replaced holds nothing.
 let stopThumbs = null;
+let stopFollowing = null;
 
 export async function mount(container) {
   if (stopThumbs) { stopThumbs(); stopThumbs = null; }
+  if (stopFollowing) { stopFollowing(); stopFollowing = null; }
   if (getState().noFolders) {
     container.innerHTML = '';
-    container.appendChild(noFoldersPage('Memories'));
+    container.appendChild(welcomePage());
     return;
   }
   container.innerHTML = `<div class="surface-loading">Loading your memory…</div>`;
@@ -32,12 +37,20 @@ export async function mount(container) {
   // A page at a time, so a folder of thousands is all reachable. The first page
   // is read in the chosen order, so oldest first starts at the oldest memory.
   const PAGE = 100;
+  // The count and the page are two reads, and a memory can be kept between them: read
+  // so that they agree (follow.js, steadyRead), or the rows would be numbered one out.
+  // Every read this page makes names its folder. The window can go on to another
+  // folder while this page is still reading (as it leaves, or before it is shown), and
+  // a read of "the folder on screen" would then bring the next folder's memories and
+  // put them under this one's name.
+  const mine = (getState().folders?.folders || []).find((f) => f.current)?.uuid || null;
+  const readStats = () => api.getFolderStats(mine);
   let stats, recent;
   try {
-    [stats, recent] = await Promise.all([
-      api.getFolderStats(),
-      api.getRecentMemories(PAGE, 0, (getState().sortDirection || 'desc') === 'asc'),
-    ]);
+    const read = await steadyRead(readStats,
+      () => api.getRecentMemories(PAGE, 0, (getState().sortDirection || 'desc') === 'asc', mine));
+    stats = read.stats;
+    recent = read.page;
   } catch (e) {
     container.innerHTML = `
       <main class="main">
@@ -54,20 +67,36 @@ export async function mount(container) {
   root.className = 'main';
 
   const direction = getState().sortDirection || 'desc';
+  const oldestFirst = direction === 'asc';
   const folder = (getState().folders?.folders || []).find((f) => f.current);
 
   // Header
   const header = document.createElement('header');
   header.className = 'main-header';
   header.innerHTML = `
-    <div class="main-header__titles">
+    <div class="main-header__titles${folder ? ' has-face' : ''}">
+      ${folder ? '<button type="button" class="folder-face" data-action="choose-face" aria-haspopup="dialog" aria-expanded="false" aria-label="Change icon" title="Change the icon"></button>' : ''}
       <h1 class="main-header__title">${escapeHtml(folder?.name || 'Your memory')}</h1>
       ${folder ? `<button type="button" class="folder-edit" data-action="edit-folder" aria-label="Edit folder" title="Edit the name and description"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.2 2.3a1.6 1.6 0 0 1 2.3 2.3L5.6 12.5 2.5 13.5l1-3.1z"/><path d="M10 3.5l2.5 2.5"/></svg></button>` : ''}
+      ${folder && recent?.length ? '<button type="button" class="btn btn--primary folder-keep" title="Keep something in this folder">Keep something\u2026</button>' : ''}
     </div>
     ${folder?.description ? `<p class="folder-description">${escapeHtml(folder.description)}</p>` : ''}
-    <p class="main-header__sub">${fmt.number(stats.total_memories)} ${stats.total_memories === 1 ? 'memory' : 'memories'} · ${fmt.number(stats.this_week)} this week</p>
+    <p class="main-header__sub">${escapeHtml(countsLine(stats))}</p>
   `;
   header.querySelector('[data-action="edit-folder"]')?.addEventListener('click', () => openFolderDialog(folder));
+  // An empty folder says it in the middle of its page instead.
+  header.querySelector('.folder-keep')?.addEventListener('click', () => {
+    document.dispatchEvent(new CustomEvent('geniuz:keep', { detail: folder.uuid }));
+  });
+  // The folder's face, large: pressed, it opens the chooser (main.js), which finds the
+  // folder as it is now, not as it was when this page was drawn.
+  const faceButton = header.querySelector('[data-action="choose-face"]');
+  if (faceButton) {
+    faceButton.appendChild(faceTile(folder, 'folder-face__tile'));
+    faceButton.addEventListener('click', () => {
+      document.dispatchEvent(new CustomEvent('geniuz:choose-face', { detail: { uuid: folder.uuid, anchor: faceButton } }));
+    });
+  }
   root.appendChild(header);
 
   // Body — scrolls beneath the fixed header + stats.
@@ -89,10 +118,23 @@ export async function mount(container) {
     `;
     empty.querySelector('[data-action="edit-folder"]')?.addEventListener('click', () => openFolderDialog(folder));
     const goBtn = empty.querySelector('[data-action="go-remember"]');
-    if (goBtn) goBtn.addEventListener('click', () => navigate('remember'));
+    if (goBtn) goBtn.addEventListener('click', () => document.dispatchEvent(new CustomEvent('geniuz:keep', { detail: folder?.uuid || null })));
     body.appendChild(empty);
     container.innerHTML = '';
     container.appendChild(root);
+    // There is no list here to follow the folder with, so this page listens for its
+    // first memory itself and is drawn again when it has one. Not under an open dialog
+    // (its description being written): the next count, 15 seconds on, asks again.
+    const onFirst = (ev) => {
+      if (!root.isConnected) { document.removeEventListener('geniuz:folder-counts', onFirst); return; }
+      // On its way out, while the next folder's page is drawn: the program now reads
+      // that folder, and nothing more is read into this one.
+      if (root.closest('[inert]')) return;
+      const now = (ev.detail || []).find((f) => f.uuid === folder?.uuid)?.memories;
+      if (now > 0 && !document.querySelector('dialog[open]')) mount(container);
+    };
+    document.addEventListener('geniuz:folder-counts', onFirst);
+    stopFollowing = () => document.removeEventListener('geniuz:folder-counts', onFirst);
     return;
   }
 
@@ -111,6 +153,18 @@ export async function mount(container) {
     setState({ sortDirection: direction === 'desc' ? 'asc' : 'desc' });
   });
   controls.appendChild(sortBtn);
+  // Memories kept since this list was drawn, while someone is reading it: said here,
+  // in the band that stays put, so nothing in the list moves until they ask.
+  const newWrap = document.createElement('span');
+  newWrap.className = 'list-controls__new';
+  newWrap.setAttribute('role', 'status');
+  const newBtn = document.createElement('button');
+  newBtn.type = 'button';
+  newBtn.className = 'new-memories';
+  newBtn.title = 'Show them';
+  newBtn.hidden = true;
+  newWrap.appendChild(newBtn);
+  controls.appendChild(newWrap);
   // Fixed in the header band (inserted before the scroll body) so the sort
   // toggle stays put instead of sliding up under the stats when scrolling.
   root.insertBefore(controls, body);
@@ -118,7 +172,7 @@ export async function mount(container) {
   // Memory "number": the oldest is #1 and the newest is the total, whichever way
   // the list runs, so a memory keeps its number when the order flips. Pages
   // arrive in the order shown, so a memory's number follows from its position.
-  const total = stats.total_memories ?? recent.length;
+  let total = stats.total_memories ?? recent.length;
   const numberAt = (i) => (direction === 'asc' ? i + 1 : total - i);
   let loaded = recent;
   let served = recent.length;
@@ -156,6 +210,8 @@ export async function mount(container) {
     for (const c of kids.get(k) || []) out.push(c, ...subtree(idKey(c.uuid), seen));
     return out;
   };
+  /** The day a thread stands under in the list: that of its newest memory, not always its own. */
+  const dayUnder = (m) => su.dayKey(activity(m));
   const activity = (m) => [m, ...subtree(idKey(m.uuid))].reduce((a, x) => (x.created_at > a ? x.created_at : a), m.created_at);
   index();
 
@@ -163,9 +219,15 @@ export async function mount(container) {
   const open = (() => { try { return new Set(JSON.parse(localStorage.getItem(OPEN_KEY) || '[]')); } catch { return new Set(); } })();
   const saveOpen = () => { try { localStorage.setItem(OPEN_KEY, JSON.stringify([...open].slice(-300))); } catch { /* a convenience */ } };
 
-  const card = (m, { depth = 0, here = false, count = 0, opened = false } = {}) => {
+  // The memories whose words are shown whole, here in the list: kept across redraws.
+  const wholes = new Set();
+  // What was cut short on the page, by memory: its words as written, and how they begin in a few lines.
+  const cut = new Map();
+  const card = (m, { depth = 0, here = false, count = 0, opened = false, under = dayUnder(m) } = {}) => {
     const text = su.bodyAfterGist(m.content, m.gist);
     const num = numOf.get(idKey(m.uuid));
+    const whole = wholes.has(idKey(m.uuid));
+    cut.set(idKey(m.uuid), { text, brief: openingWords(text, m.gist) });
     // The gist as written, nothing singled out. Its first words are the writer's, not a category.
     const head = `<span class="smsg__gist">${su.esc(m.gist || '(no gist)')}</span>`;
     const twisty = count || depth === 0 && parentOf(m)
@@ -176,11 +238,11 @@ export async function mount(container) {
         <div class="smsg__gutter">${twisty}${su.node(!!parentOf(m))}</div>
         <div class="smsg__body">
           <div class="smsg__head">${head}
-            <time datetime="${su.esc(m.created_at)}" title="${su.esc(su.timeFull(m.created_at))}">${su.esc(su.timeShort(m.created_at))}</time>
+            <time datetime="${su.esc(m.created_at)}" title="${su.esc(su.timeFull(m.created_at))}">${su.esc(su.timeUnder(m.created_at, under))}</time>
             ${m.images ? `<span class="smsg__images" role="img" aria-label="${m.images === 1 ? 'Has an image' : `Has ${Number(m.images)} images`}" title="${m.images === 1 ? 'Has an image' : `Has ${Number(m.images)} images`}"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="5.3" cy="6.2" r="1.2" fill="currentColor"/><path d="M2.5 12 6.4 8.4l2.4 2.1 2-1.9 2.7 2.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>${m.images > 1 ? `<span>${Number(m.images)}</span>` : ''}</span>` : ''}
-            ${num ? `<span class="smsg__num">#${num}</span>` : ''}</div>
+            ${num ? `<span class="smsg__num" title="Memory ${num} of this folder, counting from the first">#${num}</span>` : ''}</div>
           ${depth === 0 && parentOf(m) ? `<div class="smsg__re">↳ part of a thread that began earlier</div>` : ''}
-          ${text && text !== (m.gist || '').trim() ? `<div class="smsg__text">${su.renderText(text)}</div><button type="button" class="smsg__more" hidden>Read all</button>` : ''}
+          ${text && text !== (m.gist || '').trim() ? `<div class="smsg__text${whole ? ' is-whole' : ''}">${su.renderText(text)}</div><button type="button" class="smsg__more" data-more="${su.esc(m.uuid)}" aria-expanded="${whole}"${whole ? '' : ' hidden'}>${whole ? 'Show less' : 'Read all'}</button>` : ''}
           ${(m.image_ids || []).length ? `<div class="smsg__thumbs">${m.image_ids.slice(0, 5).map((id) => `<img class="smsg__thumb" data-thumb="${su.esc(id)}" alt="">`).join('')}</div>` : ''}
           ${count && !opened ? `<button type="button" class="smsg__replies" data-twisty="${su.esc(m.uuid)}">${count} ${count === 1 ? 'reply' : 'replies'}</button>` : ''}
         </div>
@@ -188,7 +250,7 @@ export async function mount(container) {
   };
 
   // A whole thread as a tree: children under their parent, oldest first.
-  const treeHtml = (entries, rootKey, hereKey, depth) => {
+  const treeHtml = (entries, rootKey, hereKey, depth, under) => {
     const ch = new Map();
     for (const e of entries) {
       const p = parentOf(e);
@@ -205,7 +267,7 @@ export async function mount(container) {
         const ck = idKey(c.uuid);
         const n = (ch.get(ck) || []).length;
         const isOpen = !n || open.has(ck) || ck === hereKey || descends(ck, hereKey);
-        return `<div class="stree__node">${card(c, { depth: d, here: ck === hereKey, count: n, opened: isOpen && n > 0 })}${n && isOpen ? walk(ck, d + 1, seen) : ''}</div>`;
+        return `<div class="stree__node">${card(c, { under, depth: d, here: ck === hereKey, count: n, opened: isOpen && n > 0 })}${n && isOpen ? walk(ck, d + 1, seen) : ''}</div>`;
       }).join('')}</div>`;
     };
     const parents = new Map(entries.map((e) => [idKey(e.uuid), parentOf(e)]));
@@ -229,7 +291,7 @@ export async function mount(container) {
   };
   const fetchThumb = (img) => {
     const id = img.dataset.thumb;
-    api.getImage(id).then((url) => {
+    api.getImage(id, mine).then((url) => {
       thumbs.set(id, url);
       if (thumbs.size > THUMBS_KEPT) thumbs.delete(thumbs.keys().next().value);
       if (img.isConnected) img.src = url;
@@ -254,27 +316,66 @@ export async function mount(container) {
     if (!readUuid) return;
     for (const x of stream.querySelectorAll(`.smsg[data-uuid="${CSS.escape(readUuid)}"]`)) x.classList.add('is-read');
   };
+  // What is on the page, by day and by thread: what it was drawn from, and its element.
+  let drawn = new Map();
+  /**
+   * Bring the list on the page to what `top` says, and answer with the threads drawn anew.
+   * A row that is as it was stays where it is, open tree, "Read all" and all: drawing the
+   * whole list again for each page of 100 took a second and more once a couple of thousand
+   * memories were on it.
+   */
   function drawStream() {
-    let html = '';
+    const wanted = [];
+    const days = new Map();
     let lastDay = '';
     for (const m of top) {
       const when = activity(m);
       const day = su.dayKey(when);
       if (day !== lastDay) {
-        html += `<div class="s-day"><span>${su.esc(su.dayLabel(when))}</span></div>`;
+        const label = su.dayLabel(when);
+        const html = `<div class="s-day${label === 'Today' ? ' is-today' : ''}"><span>${su.esc(label)}</span></div>`;
+        // A day can come round twice: a few old memories hold their time in another form, and sort by it.
+        const nth = (days.get(day) || 0) + 1;
+        days.set(day, nth);
+        wanted.push({ key: `day ${day} ${nth}`, from: html, html });
         lastDay = day;
       }
       const k = idKey(m.uuid);
       const count = subtree(k).length;
-      const opened = open.has(k);
-      // The key is a memory's whole ID, which is whatever text its folder's file holds:
-      // escaped here, and in every selector that looks for it.
-      html += `<div class="s-thread" data-key="${su.esc(k)}">${card(m, { count, opened })}<div class="s-thread__tree"></div></div>`;
+      // All that a row can change by while it is on the page: a memory's own words can't, and
+      // an image can be lost.
+      // (The number of replies counts for an open thread too: its tree is then out of date.)
+      wanted.push({ key: k, from: [day, count, open.has(k), wholes.has(k), numOf.get(k), m.gist, m.images, ...(m.image_ids || [])].join('\n'), m, count });
     }
-    stream.innerHTML = html;
+    const anew = wanted.filter((w) => {
+      const was = drawn.get(w.key);
+      if (was?.from !== w.from) return true;
+      w.el = was.el;
+      return false;
+    });
+    const made = document.createElement('template');
+    // The key is a memory's whole ID, which is whatever text its folder's file holds:
+    // escaped here, and in every selector that looks for it.
+    made.innerHTML = anew.map(({ html, key, m, count }) => html
+      ?? `<div class="s-thread" data-key="${su.esc(key)}">${card(m, { count, opened: open.has(key) })}<div class="s-thread__tree"></div></div>`).join('');
+    [...made.content.children].forEach((el, n) => { anew[n].el = el; });
+    const keep = new Set(wanted.map((w) => w.el));
+    for (const { el } of drawn.values()) if (!keep.has(el)) el.remove();
+    let at = stream.firstChild;
+    for (const { el } of wanted) {
+      if (el === at) at = at.nextSibling;
+      else stream.insertBefore(el, at);
+    }
+    drawn = new Map(wanted.map((w) => [w.key, w]));
     markRead();
+    return anew.filter((w) => w.m).map((w) => w.el);
   }
-  drawStream();
+  /** After drawing: what is cut says so, and the threads that are open have their trees. */
+  function settle(threads) {
+    clampCheck(threads);
+    for (const t of threads) if (open.has(t.dataset.key)) drawTree(t);
+  }
+  const atFirst = drawStream();
 
   async function drawTree(threadEl) {
     const k = threadEl.dataset.key;
@@ -285,7 +386,7 @@ export async function mount(container) {
     const all = expandingAll;
     let entries;
     try {
-      entries = await api.getThreadChain(m.uuid, 500);
+      entries = await api.getThreadChain(m.uuid, 500, mine);
     } catch (e) {
       host.innerHTML = `<p class="s-tree-err">${su.esc(e)}</p>`;
       return;
@@ -301,12 +402,12 @@ export async function mount(container) {
     const rootEntry = entries.find((e) => !parentOf(e) || !entries.some((x) => idKey(x.uuid) === parentOf(e))) || entries[0];
     const rootKey = idKey(rootEntry.uuid);
     if (rootKey === k) {
-      host.innerHTML = treeHtml(entries, k, null, 1);
+      host.innerHTML = treeHtml(entries, k, null, 1, dayUnder(m));
       markRead();
     } else {
       // A reply whose thread began earlier: the whole tree from its first
       // memory, this one marked where it sits.
-      host.innerHTML = `<div class="stree" style="--d:1"><div class="stree__node">${card(rootEntry, { depth: 1, count: 1, opened: true })}${treeHtml(entries, rootKey, k, 2)}</div></div>`;
+      host.innerHTML = `<div class="stree" style="--d:1"><div class="stree__node">${card(rootEntry, { under: dayUnder(m), depth: 1, count: 1, opened: true })}${treeHtml(entries, rootKey, k, 2, dayUnder(m))}</div></div>`;
       markRead();
     }
     clampCheck(host);
@@ -356,23 +457,51 @@ export async function mount(container) {
       saveOpen();
     }
   }
-  if (top.some((m) => subtree(idKey(m.uuid)).length)) {
-    for (const [label, everything] of [['Expand all', true], ['Collapse all', false]]) {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'sort-toggle list-controls__all';
-      b.textContent = label;
-      b.addEventListener('click', () => setAll(everything));
-      controls.appendChild(b);
-    }
-  }
+  // There from the start and shown once a thread is on screen: a reply that arrives
+  // while the list is open can make the first one.
+  const allBtns = [['Expand all', true], ['Collapse all', false]].map(([label, everything]) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'sort-toggle list-controls__all';
+    b.textContent = label;
+    b.addEventListener('click', () => setAll(everything));
+    controls.appendChild(b);
+    return b;
+  });
+  const showAllBtns = () => {
+    const any = top.some((m) => subtree(idKey(m.uuid)).length);
+    for (const b of allBtns) b.hidden = !any;
+  };
+  showAllBtns();
 
   // The memory last read stays marked, so closing the modal leaves you placed.
   function read(card) {
     for (const x of stream.querySelectorAll('.smsg.is-read')) x.classList.remove('is-read');
     card.classList.add('is-read');
     readUuid = card.dataset.uuid;
-    openMemory(card.dataset.uuid);
+    // In this page's folder, named: pressed in the moment the window goes on to another
+    // folder, it would otherwise be looked for there.
+    openMemory(card.dataset.uuid, { folder: mine });
+  }
+
+  /** "Read all" opens a memory's words where they are; pressed again, it folds them. */
+  function readWhole(btn) {
+    const k = idKey(btn.dataset.more);
+    // As the button pressed says it, and everywhere the memory is on the page: a reply
+    // can stand in the list and again in its thread.
+    const on = btn.getAttribute('aria-expanded') !== 'true';
+    if (on) wholes.add(k); else wholes.delete(k);
+    for (const b of stream.querySelectorAll('[data-more]')) {
+      if (idKey(b.dataset.more) !== k) continue;
+      b.previousElementSibling.classList.toggle('is-whole', on);
+      b.previousElementSibling.innerHTML = su.renderText(on ? cut.get(k).text : cut.get(k).brief);
+      b.textContent = on ? 'Show less' : 'Read all';
+      b.setAttribute('aria-expanded', String(on));
+      if (on) b.hidden = false;
+    }
+    // Folding a long one can leave the reader far below it.
+    const row = btn.closest('.smsg');
+    if (!on && row.getBoundingClientRect().top < body.getBoundingClientRect().top) row.scrollIntoView({ block: 'start' });
   }
 
   stream.addEventListener('click', (ev) => {
@@ -380,6 +509,11 @@ export async function mount(container) {
     if (link) {
       ev.preventDefault();
       api.openLink(link.dataset.href).catch((e) => console.error(e));
+      return;
+    }
+    const more = ev.target.closest('[data-more]');
+    if (more) {
+      readWhole(more);
       return;
     }
     const tw = ev.target.closest('[data-twisty]');
@@ -395,7 +529,8 @@ export async function mount(container) {
   stream.addEventListener('keydown', (ev) => {
     const c = ev.target.closest('.smsg');
     if (!c) return;
-    if (ev.key === 'Enter') read(c);
+    // Enter on a button or a link in the row is that button's.
+    if (ev.key === 'Enter' && !ev.target.closest('button, a')) read(c);
     const tw = c.querySelector('[data-twisty]');
     if (tw && ((ev.key === 'ArrowRight' && tw.getAttribute('aria-expanded') === 'false') || (ev.key === 'ArrowLeft' && tw.getAttribute('aria-expanded') === 'true'))) {
       ev.preventDefault();
@@ -404,16 +539,39 @@ export async function mount(container) {
   });
   body.appendChild(stream);
 
-  // "Read all" only where the clamp actually cut something.
+  // "Read all" only where the clamp actually cut something. There, the few lines there is
+  // room for go to words: not to an empty line, nor to the headline said again. A short
+  // memory stands as it was written.
   function clampCheck(scope) {
+    const scopes = Array.isArray(scope) ? scope : [scope];
     requestAnimationFrame(() => {
-      for (const t of scope.querySelectorAll('.smsg__text')) {
-        if (t.scrollHeight > t.clientHeight + 2) t.nextElementSibling.hidden = false;
+      // Measured all together, then written all together: by turns, each row would have the
+      // whole list laid out again, and a long one stood still for a second and a half.
+      const over = (t) => t.scrollHeight > t.clientHeight + 2;
+      const rows = scopes.flatMap((x) => [...x.querySelectorAll('.smsg__text')]).filter((t) => t.nextElementSibling.hidden && over(t));
+      const maybeWhole = [];
+      for (const t of rows) {
+        const more = t.nextElementSibling;
+        more.hidden = false;
+        const { text, brief } = cut.get(idKey(more.dataset.more));
+        if (brief === text) continue;
+        t.innerHTML = su.renderText(brief);
+        // Only empty lines were left out: if the rest fits, there is nothing more to read.
+        if (brief === text.split('\n').map((l) => l.trim()).filter(Boolean).join('\n')) maybeWhole.push(t);
       }
+      const whole = maybeWhole.filter((t) => !over(t));
+      for (const t of whole) t.nextElementSibling.hidden = true;
     });
   }
-  clampCheck(stream);
-  for (const t of stream.querySelectorAll('.s-thread')) if (open.has(t.dataset.key)) drawTree(t);
+  settle(atFirst);
+  // Narrower, or in bigger letters, more is cut.
+  let resized = 0;
+  const watch = new ResizeObserver(() => {
+    if (!root.isConnected) { watch.disconnect(); return; }
+    clearTimeout(resized);
+    resized = setTimeout(() => clampCheck(stream), 150);
+  });
+  watch.observe(stream);
 
   // The next page arrives as the end of the list comes into view. A memory written
   // while reading shifts the pages by one; one seen twice is kept once.
@@ -426,18 +584,28 @@ export async function mount(container) {
   showPager();
   body.appendChild(pager);
   let loading = false;
+  // True while the list takes in what was kept since it was drawn (showNew, below).
+  let following = false;
+  /** The next page. True when one arrived; false when none was asked for, or it failed. */
+  // This page is on its way out: another folder's is being drawn to take its place, and
+  // the program already reads that folder. Nothing more is read into this list, so it
+  // never holds one folder's memories under another's name.
+  const leaving = () => !!root.closest('[inert]');
+
   async function loadMore() {
-    if (!more || loading) return;
+    if (!more || loading || following || leaving()) return false;
     loading = true;
     try {
       // The offset counts rows the server has handed over, not rows kept: memories
       // written while reading shift the newest-first list, and counting only the
       // kept ones could ask for the same page forever.
-      const next = await api.getRecentMemories(PAGE, served, direction === 'asc');
+      const next = await api.getRecentMemories(PAGE, served, direction === 'asc', mine);
+      // Left while it was read: nothing more is put on a page on its way out.
+      if (leaving()) return false;
       served += next.length;
       const have = new Set(loaded.map((m) => m.uuid));
       loaded = loaded.concat(next.filter((m) => !have.has(m.uuid)));
-      more = next.length === PAGE;
+      more = pagesRemain({ got: next.length, pageSize: PAGE, oldestFirst, served, total });
       // Keep the reader's place by the thread they're looking at, not by pixels:
       // a reply arriving on this page can move its thread.
       const view = body.getBoundingClientRect();
@@ -446,31 +614,147 @@ export async function mount(container) {
       const anchorOffset = anchor ? anchor.getBoundingClientRect().top - view.top : 0;
       const y = body.scrollTop;
       index();
-      drawStream();
+      const anew = drawStream();
+      showAllBtns();
       const again = anchorKey && stream.querySelector(`.s-thread[data-key="${CSS.escape(anchorKey)}"]`);
       body.scrollTop = again ? body.scrollTop + (again.getBoundingClientRect().top - body.getBoundingClientRect().top) - anchorOffset : y;
-      clampCheck(stream);
-      for (const t of stream.querySelectorAll('.s-thread')) if (open.has(t.dataset.key)) drawTree(t);
+      settle(anew);
       showPager();
     } catch (e) {
       showPager(`Couldn't load more: ${e?.message || e}`);
       loading = false;
-      return; // a failure must not retry in a loop
+      return false; // a failure must not retry in a loop
     } finally {
       loading = false;
     }
     // Replies fold under their threads, so a page can add little height and leave
     // the end still in view; the observer won't fire again by itself, so ask here.
     if (more && pager.getBoundingClientRect().top < body.getBoundingClientRect().bottom + 800) loadMore();
+    return true;
   }
   new IntersectionObserver((seen) => { if (seen.some((x) => x.isIntersecting)) loadMore(); },
     { root: body, rootMargin: '0px 0px 800px 0px' }).observe(pager);
+  const pagerNear = () => pager.getBoundingClientRect().top < body.getBoundingClientRect().bottom + 800;
+
+  // ---- Following the folder ---------------------------------------------------
+  // Agents and the command line keep memories while this list is open. main.js reads
+  // every folder's count each 15 seconds and when the window comes to the front, and
+  // says so with 'geniuz:folder-counts'. When this folder has more than the list
+  // accounts for, follow.js (onCount) says what to do about it.
+  //
+  // Someone reading (scrolled down, a memory or a dialog open, words selected, a row
+  // holding the keyboard) is told how many in the band above, and the list waits for
+  // their click: nothing moves under their eyes, newest first or oldest first. With
+  // nobody reading the list is made current, so a window left open shows what is
+  // there when it is looked at again.
+  //
+  // Newest first, the new memories lead the list. Oldest first, they belong after
+  // the last one: the pager brings them, and a click on the line goes there.
+  const sub = header.querySelector('.main-header__sub');
+  const reading = () => body.scrollTop > 4
+    || !!document.querySelector('dialog[open]')
+    || !!String(window.getSelection() || '')
+    || stream.contains(document.activeElement);
+  const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+
+  /** Take in what was kept since the list was drawn. `asked`: someone clicked to see it. */
+  async function showNew(asked = false) {
+    if (following) return;
+    following = true;
+    try {
+      // A page on its way would be joined to a list that has since changed: let it land.
+      while (loading) await pause(50);
+      if (oldestFirst) {
+        // The whole folder was on screen, and what is new belongs after its last
+        // memory: the count moves, and the pager has pages to bring again.
+        const nowStats = await readStats();
+        if (!root.isConnected || leaving()) return;
+        total = nowStats.total_memories ?? total;
+        sub.textContent = countsLine(nowStats);
+        more = served < total;
+      } else {
+        const { stats: nowStats, page } = await steadyRead(readStats, () => api.getRecentMemories(PAGE, 0, false, mine));
+        if (!root.isConnected || leaving()) return;
+        const took = takeNewest(loaded, page);
+        loaded = took.loaded;
+        // The list is an unbroken run from the newest again, so its length is where the
+        // next page starts.
+        served = loaded.length;
+        if (took.restarted) more = page.length === PAGE;
+        total = nowStats.total_memories ?? total;
+        sub.textContent = countsLine(nowStats);
+        index();
+        const anew = drawStream();
+        showAllBtns();
+        body.scrollTop = 0;
+        settle(anew);
+        // The open trees that stayed are read again: what is new may be in them, or have
+        // moved their numbers on.
+        const fresh = new Set(anew);
+        for (const t of stream.querySelectorAll('.s-thread')) if (open.has(t.dataset.key) && !fresh.has(t)) drawTree(t);
+      }
+      newBtn.hidden = true;
+      showPager();
+    } catch (e) {
+      // The next count, 15 seconds on, tries again.
+      console.error('[geniuz] showing new memories failed:', e);
+      return;
+    } finally {
+      following = false;
+    }
+    if (!root.isConnected) return;
+    if (oldestFirst && asked) {
+      // Asked for: bring every one of them, a page at a time, and go to where they are.
+      while (more) {
+        while (loading) await pause(50);
+        if (!(await loadMore())) break;
+      }
+      body.scrollTop = body.scrollHeight;
+    } else if (more && pagerNear()) {
+      loadMore();
+    }
+  }
+  newBtn.addEventListener('click', () => showNew(true));
+
+  function onCounts(ev) {
+    // Another page is showing now: this list is gone, and so is its interest.
+    if (!root.isConnected) { document.removeEventListener('geniuz:folder-counts', onCounts); return; }
+    if (leaving()) return;
+    const now = (ev.detail || []).find((f) => f.uuid === folder?.uuid)?.memories;
+    switch (onCount({ now, total, oldestFirst, more, reading: reading() })) {
+      case 'count':
+        // Past pages not yet read, so nothing on screen changes but the number.
+        total = now;
+        readStats()
+          .then((s) => { if (root.isConnected && !leaving()) sub.textContent = countsLine(s); })
+          .catch((e) => console.error('[geniuz] reading the folder\'s counts failed:', e));
+        showPager();
+        break;
+      case 'show':
+        showNew();
+        break;
+      case 'tell':
+        // Pointing to where they are: the top of the list, or oldest first its end.
+        newBtn.innerHTML = `${oldestFirst ? arrowDown : arrowUp}<span>${escapeHtml(newLabel(now - total))}</span>`;
+        newBtn.hidden = false;
+        break;
+      default:
+        break;
+    }
+  }
+  document.addEventListener('geniuz:folder-counts', onCounts);
+  stopFollowing = () => document.removeEventListener('geniuz:folder-counts', onCounts);
 
   container.innerHTML = '';
   container.appendChild(root);
 }
 
 // ---- helpers ---------------------------------------------------------------
+
+/** "1,135 memories · 216 this week": how many, and how lately. */
+function countsLine(s) {
+  return `${fmt.number(s.total_memories)} ${s.total_memories === 1 ? 'memory' : 'memories'} · ${fmt.number(s.this_week)} this week`;
+}
 
 function escapeHtml(s) {
   return String(s ?? '')

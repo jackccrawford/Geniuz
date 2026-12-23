@@ -29,7 +29,7 @@ use crate::db::MemoryEntry;
 use crate::embedding::EmbeddingBackend;
 use crate::window::Window;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const DB_FILE: &str = "memory.db";
@@ -65,6 +65,13 @@ const KEY_NAME: &str = "folder_name";
 const KEY_DESCRIPTION: &str = "folder_description";
 const KEY_CREATED: &str = "folder_created";
 const KEY_FACE: &str = "folder_face";
+const KEY_TINT: &str = "folder_tint";
+
+/// The colours a folder's face can be given, by name. A name and not a colour value:
+/// each surface draws it in its own palette, in light and in dark, and one that knows
+/// no colours (the command line, a Geniuz from before 5.4.0) shows the face as it
+/// always has. A name not on this list, in a file written elsewhere, is read as none.
+pub const TINTS: &[&str] = &["teal", "moss", "amber", "coral", "rose", "plum", "sky", "slate"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Folder {
@@ -73,6 +80,8 @@ pub struct Folder {
     pub description: String,
     /// One emoji its writer chose to show beside its name. Empty when none was chosen.
     pub face: String,
+    /// The colour of its face, one of [`TINTS`]. Empty when none was chosen.
+    pub tint: String,
     pub created: String,
     pub db_path: PathBuf,
 }
@@ -484,7 +493,8 @@ impl Registry {
             .unwrap_or_default()
     }
 
-    /// Pin a folder to the top of every list, or stop.
+    /// Put a folder first in this list, or back in its place. The dashboard's sidebar has
+    /// its own orders and holds nothing on top.
     pub fn set_pinned(&self, query: &str, on: bool) -> Result<Folder, String> {
         self.with_registry_lock(|| {
             let folder = self.find_now(query)?;
@@ -503,7 +513,19 @@ impl Registry {
     /// characters of its UUID. A name or UUID that matches nothing is an error:
     /// a typo must never send a memory somewhere else.
     pub fn find(&self, query: &str) -> Result<Folder, String> {
-        let found = self.find_now(query);
+        self.find_with(query, None)
+    }
+
+    /// The same, for a program that asks again and again (the desktop window looks its
+    /// folder up for everything it shows): a folder's file is opened only when it has
+    /// changed since `seen` last read it, as in [`Registry::scan_remembering`]. What is
+    /// found is still to be opened through [`open_found`], which reads the file's own ID.
+    pub fn find_remembering(&self, query: &str, seen: &mut Remembered) -> Result<Folder, String> {
+        self.find_with(query, Some(seen))
+    }
+
+    fn find_with(&self, query: &str, mut seen: Option<&mut Remembered>) -> Result<Folder, String> {
+        let found = find_in(&self.scan_with(seen.as_deref_mut()), query);
         // Looked at in the instant it is moved, a folder is in neither place: told it
         // isn't here, an agent may make another of that name. So before that is said, a
         // change under way is waited for, and the folders are looked at again.
@@ -511,14 +533,14 @@ impl Registry {
             return found;
         }
         if self.change_under_way(CHANGE_WAIT) {
-            return self.find_now(query).map_err(|e| {
+            return find_in(&self.scan_with(seen), query).map_err(|e| {
                 if !e.starts_with("No folder called") {
                     return e;
                 }
                 format!("The folders are being changed just now, so \"{}\" couldn't be looked up. Try again in a moment.", query.trim())
             });
         }
-        self.find_now(query)
+        find_in(&self.scan_with(seen), query)
     }
 
     /// Wait, for `at_most`, until no other program is changing the folders, and say
@@ -538,54 +560,7 @@ impl Registry {
     /// [`Registry::find`], as the folders are at this moment: for a change that holds the
     /// folders' lock itself, and would wait for its own.
     fn find_now(&self, query: &str) -> Result<Folder, String> {
-        let scan = self.scan();
-        let q = query.trim().to_lowercase();
-        let id_hit = |uuid: &str| {
-            let u = uuid.to_lowercase();
-            u == q || (q.len() == SHORT_ID && u.starts_with(&q))
-        };
-        let blocked = |b: &Blocked| {
-            Err(format!(
-                "\"{}\" {}: {} and {}. Move one of them out of Geniuz's reach first.",
-                b.name,
-                b.reason,
-                b.db_path.display(),
-                b.other.display()
-            ))
-        };
-        // IDs first, the short form too: a persisted ID must always mean that folder,
-        // whatever anything else is named. A name is read from its file, which anyone
-        // who can write to an added directory can change.
-        if let Some(b) = scan.blocked.iter().find(|b| id_hit(&b.uuid)) {
-            return blocked(b);
-        }
-        if let Some(f) = scan.folders.iter().find(|f| f.uuid.to_lowercase() == q) {
-            return Ok(f.clone());
-        }
-        if q.len() == SHORT_ID {
-            let hits: Vec<_> = scan.folders.iter().filter(|f| f.uuid.to_lowercase().starts_with(&q)).collect();
-            match hits.as_slice() {
-                [one] => return Ok((*one).clone()),
-                [] => {}
-                _ => return Err(format!("\"{}\" matches more than one folder. Use its name.", query)),
-            }
-        }
-        if let Some(b) = scan.blocked.iter().find(|b| name_key(&b.name) == name_key(query)) {
-            return blocked(b);
-        }
-        let named: Vec<_> = scan.folders.iter().filter(|f| name_key(&f.name) == name_key(query)).collect();
-        match named.as_slice() {
-            [one] => return Ok((*one).clone()),
-            [] => {}
-            _ => return Err(format!(
-                "More than one folder is called \"{}\". Use an ID from `geniuz folder list`, and rename one of them.",
-                query
-            )),
-        }
-        Err(format!(
-            "No folder called \"{}\". Run `geniuz folder list` to see them.",
-            query
-        ))
+        find_in(&self.scan(), query)
     }
 
     /// Which database a command reads. In order: the `--in` flag, the `GENIUZ_DB`
@@ -924,13 +899,29 @@ impl Registry {
     /// Set the face shown beside a folder's name, or clear it with an empty one.
     /// Earlier faces are kept, as earlier names and descriptions are.
     pub fn set_face(&self, query: &str, face: &str) -> Result<Folder, String> {
-        let face = validate_face(face)?;
+        self.set_look(query, Some(face), None)
+    }
+
+    /// Set the colour of a folder's face, one of [`TINTS`], or clear it with an empty one.
+    pub fn set_tint(&self, query: &str, tint: &str) -> Result<Folder, String> {
+        self.set_look(query, None, Some(tint))
+    }
+
+    /// Set a folder's face, its colour, or both; `None` leaves one as it is. Both are
+    /// checked before either is written, so a colour that is refused leaves the face
+    /// unchanged too. Earlier ones are kept, as earlier names and descriptions are.
+    pub fn set_look(&self, query: &str, face: Option<&str>, tint: Option<&str>) -> Result<Folder, String> {
+        let face = face.map(validate_face).transpose()?;
+        let tint = tint.map(validate_tint).transpose()?;
         // Under the lock, so a move or an archive can't take the folder from
         // under the write.
         self.with_registry_lock(|| {
             let folder = self.find_now(query)?;
-            if face != folder.face {
+            if let Some(face) = face.filter(|f| *f != folder.face) {
                 replace_meta(&folder.db_path, KEY_FACE, &face)?;
+            }
+            if let Some(tint) = tint.filter(|t| *t != folder.tint) {
+                replace_meta(&folder.db_path, KEY_TINT, &tint)?;
             }
             self.find_now(&folder.uuid)
         })
@@ -981,12 +972,38 @@ impl Registry {
             .open(&path)
             .map_err(|e| format!("Couldn't open {}: {}", path.display(), e))?;
         lock.lock().map_err(|e| format!("Couldn't lock {}: {}", path.display(), e))?;
+        // Noted for as long as the change runs, however it ends: a scan made inside the
+        // change can't take this lock a second time, and doesn't wait to try.
+        HOLDS.with(|held| *held.borrow_mut() = Some(self.home.clone()));
+        let _noted = Held;
         change()
+    }
+
+    /// Whether this thread is inside a change to this data directory's folders, and so
+    /// holds their lock. A lock is refused to a second holder in the same program, so
+    /// whoever asks while this is true would only be refused.
+    pub(super) fn holds_folders_lock(&self) -> bool {
+        HOLDS.with(|held| held.borrow().as_deref() == Some(self.home.as_path()))
     }
 
     fn write_added(&self, dirs: &[PathBuf]) -> Result<(), String> {
         let body: String = dirs.iter().map(|d| format!("{}\n", d.display())).collect();
         write_atomic(&self.added_path(), &body)
+    }
+}
+
+thread_local! {
+    /// The data directory whose folders' lock this thread holds now, inside
+    /// `with_registry_lock`. One at a time: the lock is never nested.
+    static HOLDS: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Takes the note in [`HOLDS`] away when the change ends, by returning or by a panic.
+struct Held;
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        HOLDS.with(|held| *held.borrow_mut() = None);
     }
 }
 
@@ -1031,7 +1048,74 @@ fn validate_description(description: &str) -> Result<String, String> {
     Ok(description.trim().to_string())
 }
 
-/// A name is short, one line, and can't be mistaken for an address or a path.
+/// The folder `query` means among what a scan found: by name (ignoring case), UUID, or
+/// the first eight characters of its UUID.
+fn find_in(scan: &Scan, query: &str) -> Result<Folder, String> {
+    let q = query.trim().to_lowercase();
+    let id_hit = |uuid: &str| {
+        let u = uuid.to_lowercase();
+        u == q || (q.len() == SHORT_ID && u.starts_with(&q))
+    };
+    let blocked = |b: &Blocked| {
+        Err(format!(
+            "\"{}\" {}: {} and {}. Move one of them out of Geniuz's reach first.",
+            b.name,
+            b.reason,
+            b.db_path.display(),
+            b.other.display()
+        ))
+    };
+    // IDs first, the short form too: a persisted ID must always mean that folder,
+    // whatever anything else is named. A name is read from its file, which anyone
+    // who can write to an added directory can change.
+    if let Some(b) = scan.blocked.iter().find(|b| id_hit(&b.uuid)) {
+        return blocked(b);
+    }
+    if let Some(f) = scan.folders.iter().find(|f| f.uuid.to_lowercase() == q) {
+        return Ok(f.clone());
+    }
+    if q.len() == SHORT_ID {
+        let hits: Vec<_> = scan.folders.iter().filter(|f| f.uuid.to_lowercase().starts_with(&q)).collect();
+        match hits.as_slice() {
+            [one] => return Ok((*one).clone()),
+            [] => {}
+            _ => return Err(format!("\"{}\" matches more than one folder. Use its name.", query)),
+        }
+    }
+    if let Some(b) = scan.blocked.iter().find(|b| name_key(&b.name) == name_key(query)) {
+        return blocked(b);
+    }
+    let named: Vec<_> = scan.folders.iter().filter(|f| name_key(&f.name) == name_key(query)).collect();
+    match named.as_slice() {
+        [one] => return Ok((*one).clone()),
+        [] => {}
+        _ => return Err(format!(
+            "More than one folder is called \"{}\". Use an ID from `geniuz folder list`, and rename one of them.",
+            query
+        )),
+    }
+    Err(format!(
+        "No folder called \"{}\". Run `geniuz folder list` to see them.",
+        query
+    ))
+}
+
+/// A colour for a folder's face: one of [`TINTS`], in any case, or empty for none.
+pub fn validate_tint(tint: &str) -> Result<String, String> {
+    let tint = tint.trim().to_lowercase();
+    if tint.is_empty() || TINTS.contains(&tint.as_str()) {
+        return Ok(tint);
+    }
+    Err(format!("A folder's colour is one of: {}. Leave it out for none.", TINTS.join(", ")))
+}
+
+/// A colour as it is shown: one of [`TINTS`], or none. A file written elsewhere can
+/// hold anything under the key, and what is read goes into a page's markup.
+pub(super) fn shown_tint(stored: &str) -> String {
+    let tint = stored.trim().to_lowercase();
+    if TINTS.contains(&tint.as_str()) { tint } else { String::new() }
+}
+
 /// A face is one emoji. Letters are refused: a letter on a tile says nothing a
 /// name doesn't, and the name is the place for words.
 pub fn validate_face(face: &str) -> Result<String, String> {
@@ -1060,6 +1144,7 @@ pub fn validate_face(face: &str) -> Result<String, String> {
     Ok(face.to_string())
 }
 
+/// A name is short, one line, and can't be mistaken for an address or a path.
 pub fn validate_name(name: &str) -> Result<String, String> {
     let name = name.trim();
     if name_key(name).is_empty() {
@@ -1427,7 +1512,7 @@ mod remembered;
 pub use across::*;
 pub use check::{check_file, guards, not_checked, Checked, MOST_PROBLEMS};
 pub use identity::identity_at;
-pub use first::{other_geniuz_programs, say_moved, AtRoot, FirstMove, FirstWait, InTheWay, MoveFirstReport, Running, refused_as_in_use, SERVER_MOVES_UP_TO, BACKUP_DIR, MOVE_FIRST, OTHERS_RUNNING};
+pub use first::{other_geniuz_programs, servers_running, Servers, say_moved, AtRoot, FirstMove, FirstWait, InTheWay, MoveFirstReport, Running, refused_as_in_use, SERVER_MOVES_UP_TO, BACKUP_DIR, MOVE_FIRST, OTHERS_RUNNING};
 pub use import::Imported;
 pub use moving::{backup_to, is_a_folders_own_file};
 pub use remembered::Remembered;

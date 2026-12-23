@@ -90,7 +90,7 @@ pub fn claude_desktop_config_path() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     return Some(home.join("Library/Application Support/Claude/claude_desktop_config.json"));
     #[cfg(target_os = "windows")]
-    return Some(home.join("AppData/Roaming/Claude/claude_desktop_config.json"));
+    return Some(home.join("AppData").join("Roaming").join("Claude").join("claude_desktop_config.json"));
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = home;

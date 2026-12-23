@@ -56,6 +56,15 @@ export function dayKey(at) {
   return d ? `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}` : '';
 }
 
+/** The time of a memory shown under the day `under` (a dayKey): with its own date where that is another. */
+export function timeUnder(at, under) {
+  const d = parseSqliteIso(at);
+  if (!d || dayKey(at) === under) return timeShort(at);
+  const opts = { month: 'short', day: 'numeric' };
+  if (d.getFullYear() !== new Date().getFullYear()) opts.year = 'numeric';
+  return `${d.toLocaleDateString(undefined, opts)}, ${timeShort(at)}`;
+}
+
 export function dayLabel(at) {
   const d = parseSqliteIso(at);
   if (!d) return '';

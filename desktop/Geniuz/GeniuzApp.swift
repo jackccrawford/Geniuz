@@ -46,11 +46,31 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var service: GeniuzService!
     var globalEventMonitor: Any?
 
+    /// Whether this copy went on to run as Geniuz: its service, its menu bar item.
+    private(set) static var startedGeniuz = false
+
+    /// True in a copy of the app that tests started: the one Xcode runs the unit tests
+    /// inside, which Xcode marks, and one a UI test launches, which says so itself
+    /// (GENIUZ_STARTED_BY_TESTS). Such a copy must not act as Geniuz: started as usual
+    /// it reads and writes the person's own data directory, and, not being a login
+    /// item itself, it wrote "launch at login: off" into their settings, which the
+    /// installed app then obeyed (seen on 19 Dec 2026). The tests need none of it.
+    static var startedByTests: Bool { startedByTests(ProcessInfo.processInfo.environment) }
+
+    /// The same, of an environment handed in: any one of the four names says so.
+    static func startedByTests(_ env: [String: String]) -> Bool {
+        ["XCTestConfigurationFilePath", "XCTestBundlePath", "XCTestSessionIdentifier", "GENIUZ_STARTED_BY_TESTS"]
+            .contains { env[$0] != nil }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Menubar-only: no dock icon. The dashboard is launched as a
         // separate process by menu action — it appears in the dock while
         // open, leaving the menubar item as the always-on Geniuz presence.
         NSApp.setActivationPolicy(.accessory)
+
+        // Before everything else here: what follows asks, moves, reads and writes.
+        if AppDelegate.startedByTests { return }
 
         if ApplicationsMover.isNeeded {
             ApplicationsMover.offer()
@@ -62,6 +82,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        AppDelegate.startedGeniuz = true
         service = GeniuzService()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -84,6 +105,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         service.onStateChange = { [weak self] in
             self?.statusItem.button?.toolTip = self?.service.tooltipText()
         }
+        // A click in the menu that opens the dashboard closes the menu: the dashboard is
+        // where the person is looking next.
+        service.closeMenu = { [weak self] in
+            guard let self = self, self.popover.isShown else { return }
+            self.popover.performClose(nil)
+        }
 
         // NSPopover.transient is supposed to close when the user interacts
         // outside the popover, but it has a long-standing gap with system
@@ -105,7 +132,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if popover.isShown {
             popover.performClose(nil)
         } else {
-            service.refresh()
+            // What the menu shows should be what is there now, so the folders are asked for again.
+            service.refresh(relist: true)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
     }

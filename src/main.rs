@@ -2,7 +2,6 @@ mod adapter;
 mod cli;
 mod folder_cli;
 mod mcp;
-mod tui;
 
 use clap::FromArgMatches;
 use cli::{Cli, Command};
@@ -1255,12 +1254,9 @@ fn run_command(cli: Cli) -> Result<String, String> {
 
         Command::Folder(cmd) => folder_cli::run(cmd),
 
-        Command::Tui => {
-            // Said before it starts, on stderr, so it is read once and not drawn over.
-            eprintln!("geniuz tui goes away in the next version. The dashboard (geniuz dashboard) and recall do what it does.");
-            tui::run()?;
-            Ok(String::new())
-        }
+        // The terminal app is gone (5.4.0). The word still answers, so that a habit or a
+        // script is told what took its place instead of that there is no such command.
+        Command::Tui => Err("geniuz tui was removed in 5.4.0. The dashboard (geniuz dashboard) shows your folders and memories, and geniuz recall reads them in a terminal.".to_string()),
 
         Command::Dashboard => {
             launch_dashboard()?;

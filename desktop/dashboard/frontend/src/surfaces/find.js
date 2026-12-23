@@ -10,15 +10,16 @@
 // Mirrors recent.js's discipline: mount(container) signature, escapeHtml,
 // handle loading / empty / error states inside the result region.
 
+import { byName } from '../folderOrder.js';
 import * as api from '../api.js';
 import * as fmt from '../format.js';
-import { getState, setState, navigate } from '../store.js';
+import { getState, setState } from '../store.js';
 import { openMemory } from '../components/memoryModal.js';
+import { faceTile } from '../face.js';
 
 // One search (5.1.6): it reads the query by meaning and by its words together, so
 // there is no mode to choose. Capitalized names and "quoted phrases" still match
 // exactly and come first.
-const PLACEHOLDER = 'Search… (Capitalized names and "quoted phrases" match exactly)';
 
 // The time window: a value the CLI's --since takes, or null for all time.
 const WINDOWS = [
@@ -28,7 +29,6 @@ const WINDOWS = [
   { label: '30 days', since: '30d' },
 ];
 
-const DEBOUNCE_MS = 250;
 // Up to this many folders, chips; past it, the picker (a wall of chips stops
 // being readable somewhere around a screenful).
 const PICKER_FROM = 8;
@@ -39,18 +39,21 @@ export async function mount(container) {
   // router replaces this surface mid-flight.
   let mounted = true;
   const mode = 'meaning';
-  let since = null;
+  let since = getState().searchSince || null;
   let query = (getState().searchQuery || '');
-  let debounceTimer = null;
   let inFlight = 0; // monotonic ticket; ignore replies older than the latest.
-  // Which folders to search: the one on screen, until someone chooses. The choice
-  // lasts while the app is open, like the query.
-  const allFolders = getState().folders?.folders || [];
-  const onScreen = allFolders.find((f) => f.current)?.uuid;
+  // Which folders to search: all of them, until someone chooses. What is looked for
+  // is seldom known to be in the folder on screen, and with many folders that one is
+  // a small part of what there is. The choice lasts while the app is open, like the query.
+  const allFolders = [...(getState().folders?.folders || [])].sort(byName);
+  // Asked when it is needed: another folder can be shown while this page is open.
+  const onScreen = () => (getState().folders?.folders || []).find((f) => f.current)?.uuid;
+  const everyFolder = allFolders.map((f) => f.uuid);
   let chosen = new Set(
-    (getState().searchFolders || [onScreen]).filter((id) => allFolders.some((f) => f.uuid === id)),
+    (getState().searchFolders || everyFolder).filter((id) => allFolders.some((f) => f.uuid === id)),
   );
-  if (chosen.size === 0 && onScreen) chosen.add(onScreen);
+  // A choice whose folders are all gone since is no choice.
+  if (chosen.size === 0) chosen = new Set(everyFolder);
 
   // ---- Scaffold -------------------------------------------------------
   const root = document.createElement('main');
@@ -68,23 +71,11 @@ export async function mount(container) {
   body.className = 'main-body';
   root.appendChild(body);
 
-  // ---- Input + submit + mode toggle ----------------------------------
-  const inputWrap = document.createElement('form');
-  inputWrap.className = 'find-input-wrap';
-  inputWrap.setAttribute('role', 'search');
-  const input = document.createElement('input');
-  input.type = 'text';
-  input.className = 'find-input';
-  input.placeholder = PLACEHOLDER;
-  input.value = query;
-  input.autocomplete = 'off';
-  input.spellcheck = false;
-  inputWrap.appendChild(input);
-  const submitBtn = document.createElement('button');
-  submitBtn.type = 'submit';
-  submitBtn.className = 'find-submit';
-  submitBtn.textContent = 'Search';
-  inputWrap.appendChild(submitBtn);
+  // What is looked for is typed in the box at the top of the sidebar, which is there on
+  // every page. A second box here, with a button, read as something still to be pressed.
+  const sayQuery = () => {
+    header.querySelector('.main-header__sub').textContent = query.trim() ? `Results for \u201c${query.trim()}\u201d` : 'Type in the box at the top of the sidebar, then press Return.';
+  };
 
   const controls = document.createElement('div');
   controls.className = 'find-controls';
@@ -101,8 +92,9 @@ export async function mount(container) {
     btn.addEventListener('click', () => {
       if (since === w.since) return;
       since = w.since;
+      setState({ searchSince: since });
       windowButtons.forEach((b, i) => b.classList.toggle('is-active', WINDOWS[i].since === since));
-      runSearch(query, /* immediate */ true);
+      runSearch(query);
     });
     windowButtons.push(btn);
     windowToggle.appendChild(btn);
@@ -118,7 +110,7 @@ export async function mount(container) {
       setChosen: (next) => {
         chosen = next;
         setState({ searchFolders: [...chosen] });
-        runSearch(input.value, /* immediate */ true);
+        runSearch(query);
       },
       onScreen,
     }));
@@ -143,7 +135,7 @@ export async function mount(container) {
     const choose = () => {
       setState({ searchFolders: [...chosen] });
       paint();
-      runSearch(input.value, /* immediate */ true);
+      runSearch(query);
     };
     const makeChip = (text, id, onClick) => {
       const btn = document.createElement('button');
@@ -157,7 +149,7 @@ export async function mount(container) {
     makeChip('All', null, () => {
       // All on; from all, back to the folder on screen. Never none.
       chosen = chosen.size === allFolders.length
-        ? new Set(onScreen ? [onScreen] : [allFolders[0].uuid])
+        ? new Set(onScreen() ? [onScreen()] : [allFolders[0].uuid])
         : new Set(allFolders.map((f) => f.uuid));
       choose();
     });
@@ -191,35 +183,19 @@ export async function mount(container) {
   }
 
   body.appendChild(controls);
-  body.appendChild(inputWrap);
 
   // ---- Results region -------------------------------------------------
   const resultsEl = document.createElement('div');
   resultsEl.className = 'find-results';
   body.appendChild(resultsEl);
 
-  // ---- Input wiring ---------------------------------------------------
-  // No per-keystroke search — at large db sizes that pays the embed/SQL cost
-  // for every character. Submit on Enter or click; track the query in state
-  // so navigating away and back restores it.
-  input.addEventListener('input', (e) => {
-    query = e.target.value;
-    setState({ searchQuery: query });
-  });
-  inputWrap.addEventListener('submit', (e) => {
-    e.preventDefault();
-    runSearch(input.value, /* immediate */ true);
-  });
-
   // ---- Paint ----------------------------------------------------------
   container.innerHTML = '';
   container.appendChild(root);
 
-  // Focus and place cursor at end of any restored query.
-  input.focus();
+  sayQuery();
   if (query) {
-    input.setSelectionRange(query.length, query.length);
-    runSearch(query, /* immediate */ true);
+    runSearch(query);
   } else {
     renderHint();
   }
@@ -228,18 +204,13 @@ export async function mount(container) {
   const observer = new MutationObserver(() => {
     if (!root.isConnected) {
       mounted = false;
-      if (debounceTimer) clearTimeout(debounceTimer);
       observer.disconnect();
     }
   });
   if (container.parentNode) observer.observe(container.parentNode, { childList: true, subtree: true });
 
   // ---- Search ---------------------------------------------------------
-  async function runSearch(rawQ, immediate = false) {
-    if (immediate && debounceTimer) {
-      clearTimeout(debounceTimer);
-      debounceTimer = null;
-    }
+  async function runSearch(rawQ) {
     const q = (rawQ || '').trim();
     if (!q) {
       renderHint();
@@ -263,7 +234,7 @@ export async function mount(container) {
   function renderHint() {
     resultsEl.innerHTML = `
       <div class="surface-empty">
-        Type to search. Memories are found by what they mean and by the words
+        Memories are found by what they mean and by the words
         they hold, together. Capitalized names and "quoted phrases" are matched
         exactly and come first.
       </div>
@@ -314,12 +285,23 @@ export async function mount(container) {
       row.type = 'button';
       row.className = 'memory-row';
       // Category lives inline in the gist (formatGist bolds the prefix).
-      // No separate chip — one visual anchor per row, matching Recent and TUI.
+      // No separate chip — one visual anchor per row, matching Recent.
+      // Found in one of several folders: its folder's face stands beside it, as on the
+      // Lately page, and the folder's name under the gist. Searching one folder, every
+      // row would say the same, so none does.
+      const several = chosen.size > 1 && m.folder_name;
       row.innerHTML = `
-        <span class="memory-row__gist">${formatGist(m.gist || '(no gist)')}</span>
-        ${from(m.folder_name)}
+        <span class="find-hit__main">
+          <span class="memory-row__gist">${formatGist(m.gist || '(no gist)')}</span>
+          ${several ? `<span class="find-hit__where">${escapeHtml(m.folder_name)}</span>` : ''}
+        </span>
         <span class="memory-row__time">${fmt.ago(m.created_at)}</span>
       `;
+      row.classList.add('find-hit');
+      if (several) {
+        const folder = allFolders.find((f) => f.uuid === m.folder) || { uuid: m.folder, name: m.folder_name };
+        row.prepend(faceTile(folder, 'find-hit__face'));
+      }
       row.addEventListener('click', () => openMemory(m.uuid, { folder: m.folder }));
       list.appendChild(row);
     }
@@ -341,10 +323,8 @@ export async function mount(container) {
           chip.textContent = n;
           chip.title = `Search for ${n}`;
           chip.addEventListener('click', () => {
-            input.value = n;
-            query = n;
-            setState({ searchQuery: query });
-            runSearch(n, true);
+            // Asked as the sidebar's box asks, so the box shows it too.
+            document.dispatchEvent(new CustomEvent('geniuz:find', { detail: { query: n, folders: getState().searchFolders, since } }));
           });
           next.appendChild(chip);
         }
@@ -386,7 +366,7 @@ export async function mount(container) {
 // ---- helpers ---------------------------------------------------------------
 
 function formatGist(gist) {
-  // Find the earliest separator: |, ;, or :. Matches recent.js and the TUI.
+  // Find the earliest separator: |, ;, or :. Matches recent.js.
   const positions = ['|', ';', ':']
     .map((c) => gist.indexOf(c))
     .filter((i) => i > 0 && i < 40);
@@ -519,7 +499,7 @@ function scopePicker({ allFolders, getChosen, setChosen, onScreen }) {
       const cur = getChosen();
       let next;
       if (!id) {
-        next = all() ? new Set(onScreen ? [onScreen] : [allFolders[0].uuid]) : new Set(allFolders.map((f) => f.uuid));
+        next = all() ? new Set(onScreen() ? [onScreen()] : [allFolders[0].uuid]) : new Set(allFolders.map((f) => f.uuid));
       } else {
         next = new Set(cur);
         if (next.has(id)) { if (next.size === 1) return; next.delete(id); } else next.add(id);

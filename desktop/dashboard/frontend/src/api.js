@@ -58,13 +58,52 @@ export function archiveFolder(uuid) {
 export function restoreFolder(uuid) {
   return invoke('restore_folder', { uuid });
 }
+/** The faces laid out to choose from: { tints: [name], groups: [{ name, choices: [{ emoji, tint, words }] }] }. */
+export function faceChoices() {
+  return invoke('face_choices');
+}
 
-export function pinFolder(uuid, on) {
-  return invoke('pin_folder', { uuid, on });
+/**
+ * Give a folder a face (one emoji), a colour (a name from faceChoices().tints), or
+ * both. `null` leaves one as it is and '' clears it. Answers the folder list.
+ */
+export function setFolderLook(uuid, face = null, tint = null) {
+  return invoke('set_folder_look', { uuid, face, tint });
+}
+
+/** { face, tint } picked for a folder from what it is for: the nth best, 0 first. Changes nothing. */
+export function pickFolderLook(uuid, nth = 0) {
+  return invoke('pick_folder_look', { uuid, nth });
 }
 
 export function resolveAddress(address) {
   return invoke('resolve_address', { address });
+}
+
+/** { running, older, unsure, command }: the Geniuz servers AI apps are running, those from before the last
+    update, more that may be, and the geniuz command's version where that is older than this window. */
+export function serversRunning() {
+  return invoke('servers_running');
+}
+
+/** True when a Geniuz has been installed over the one this window is running. */
+export function windowOutdated() {
+  return invoke('window_outdated');
+}
+
+/** Open the window again as the Geniuz installed over it. Doesn't answer when it does. */
+export function reopenWindow() {
+  return invoke('reopen_window');
+}
+
+/** { days: [{ date: "2026-12-21", count }], unread }: what was kept on each day, in every folder together. */
+export function keptByDay(days = 372) {
+  return invoke('kept_by_day', { days });
+}
+
+/** How many memories have been kept after `at` (a memory's `created_at`), in every folder together. */
+export function keptAfter(at) {
+  return invoke('kept_after', { at });
 }
 
 export function takeStartupNav() {
@@ -87,13 +126,20 @@ export function refreshMenu(shortcuts = true) {
   return invoke('refresh_menu', { shortcuts });
 }
 
-export function getFolderStats() {
-  return invoke('get_folder_stats');
+/**
+ * A folder's counts. A page gives its own folder's ID: the window may have gone on to
+ * another folder while the page is still reading. With none, the folder the window shows.
+ */
+export function getFolderStats(folder = null) {
+  return invoke('get_folder_stats', { folder });
 }
 
-/** One page of the folder: `oldestFirst` reads from the oldest, `offset` memories in. */
-export function getRecentMemories(limit = 24, offset = 0, oldestFirst = false) {
-  return invoke('get_recent_memories', { limit, offset, oldestFirst });
+/**
+ * One page of a folder: `oldestFirst` reads from the oldest, `offset` memories in.
+ * `folder` is the ID of the folder the page is of; with none, the one the window shows.
+ */
+export function getRecentMemories(limit = 24, offset = 0, oldestFirst = false, folder = null) {
+  return invoke('get_recent_memories', { limit, offset, oldestFirst, folder });
 }
 
 /**
@@ -102,6 +148,15 @@ export function getRecentMemories(limit = 24, offset = 0, oldestFirst = false) {
  */
 export function rememberMemory(gist, content, folder, parent = null, images = []) {
   return invoke('remember_memory', { gist: gist || null, content, folder: folder || null, parent: parent || null, images });
+}
+
+/**
+ * { memories, total, folders, unread }: the newest memories of every folder together,
+ * each with its folder. `after` is where the last page ended, { at, shown }: the time
+ * of its oldest memory, and the IDs of those on it kept in that second.
+ */
+export function recentEverywhere(limit = 40, after = null) {
+  return invoke('recent_everywhere', { limit, afterAt: after?.at ?? null, afterShown: after?.shown ?? null });
 }
 
 export function getActivity(days = 14) {
@@ -157,8 +212,8 @@ export function getMemoryDetail(uuid, folder = null) {
  * Fetch all memories in the same thread as `uuid`, ordered oldest-first.
  * Returns: Array<{ uuid, gist, content, created_at, parent_uuid }>
  */
-export function getThreadChain(uuid, limit = 100) {
-  return invoke('get_thread_chain', { uuid, limit });
+export function getThreadChain(uuid, limit = 100, folder = null) {
+  return invoke('get_thread_chain', { uuid, limit, folder });
 }
 
 /**

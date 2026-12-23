@@ -17,6 +17,8 @@
   --s-deep: #1A6E7C;
   --s-ground: #12414B;
   --s-terra: #CF5535;
+  --s-today: #52FF97; /* the green of what is new: two greens side by side made one look dull */
+  --s-dot: #E2643F; /* the dot: a shade lighter, to be seen on the dark teal too */
   --s-name: "Hanken Grotesk", var(--font-ui);
 }
 @media (prefers-color-scheme: dark) {
@@ -47,6 +49,8 @@ html.os-linux .sidebar {
   --bg-active: #237483;
   --hairline-1: rgba(255, 255, 255, 0.10);
   --accent: #FFFFFF;
+  --accent-ink: #FFFFFF;
+  --focus: #FFFFFF;
   background: var(--s-ground);
   color: var(--ink-1);
   border-right: 0;
@@ -109,8 +113,10 @@ html.os-linux .sidebar {
 .smsg__text {
   margin-top: 3px; font-size: 15px; line-height: 1.47; color: var(--s-ink);
   overflow-wrap: anywhere;
-  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 6; overflow: hidden;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden;
 }
+/* "Read all": the whole of it, where it is. */
+.smsg__text.is-whole { display: block; -webkit-line-clamp: none; overflow: visible; }
 .smsg__text code {
   font-family: var(--font-mono); font-size: 12.5px; padding: 1px 5px; border-radius: 4px;
   background: var(--s-paper-2); border: 1px solid var(--s-line); color: var(--s-terra);
@@ -125,7 +131,7 @@ html.os-linux .sidebar {
   font-family: var(--font-mono); font-size: 12px; padding: 1px 6px; border-radius: 5px;
   background: color-mix(in oklab, var(--s-deep) 10%, transparent); color: var(--s-deep);
 }
-.smsg__more { margin-top: 2px; padding: 0; border: 0; background: none; color: var(--s-deep); font-weight: 600; font-size: 13px; cursor: pointer; }
+.smsg__more { margin: 2px 14px 0 0; padding: 0; border: 0; background: none; color: var(--s-deep); font-weight: 600; font-size: 13px; cursor: pointer; }
 .smsg__more[hidden] { display: none; }
 .smsg__replies { margin-top: 4px; font-size: 13px; font-weight: 700; color: var(--s-deep); }
 

@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{Emitter, Manager};
 
+mod faces;
+
 /// The folder this window works in. Resolved every time, because a folder can
 /// move while the window is open.
 fn db_path() -> Result<String, String> {
@@ -24,17 +26,34 @@ fn shown_folder() -> Result<Found, String> {
     let shown = SHOWN.lock().map_err(|_| "The app is in a bad state.".to_string())?.clone();
     match shown {
         // The path, afresh: the folder may have moved, but it's still the one on screen.
-        Shown::Folder(uuid) => reg.find(&uuid).map(Found::from),
+        Shown::Folder(uuid) => find_folder(&reg, &uuid).map(Found::from),
         Shown::Failed(why) => Err(why),
         // The folder a new window opens on (see `first_uuid`).
-        Shown::NotYet => first_uuid(&reg).and_then(|u| reg.find(&u)).map(Found::from),
+        Shown::NotYet => first_uuid(&reg).and_then(|u| find_folder(&reg, &u)).map(Found::from),
     }
+}
+
+/// A folder, by its ID or its name, looked up as the folder list is: a folder's file
+/// is opened only when it has changed since it was last read (see `REMEMBERED`).
+/// Everything a page shows looks its folder up first, and a plain lookup opens every
+/// folder's file: with 270 folders that was a quarter of a second before each thing a
+/// page asked for, and a search of every folder looked each one up that way in turn.
+/// What is found is opened through `open_found`, which reads the file's own ID.
+fn find_folder(reg: &Registry, query: &str) -> Result<Folder, String> {
+    let mut kept = REMEMBERED.lock().unwrap_or_else(|e| e.into_inner());
+    reg.find_remembering(query, kept.get_or_insert_with(Remembered::default))
+}
+
+/// The folders in use, read the same way.
+fn folders_now(reg: &Registry) -> Vec<Folder> {
+    let mut kept = REMEMBERED.lock().unwrap_or_else(|e| e.into_inner());
+    reg.scan_remembering(kept.get_or_insert_with(Remembered::default)).folders
 }
 
 /// A folder chosen on the page, by its ID: opened only if it is that folder.
 fn open_folder(uuid: &str) -> Result<DatabaseManager, String> {
     let reg = Registry::from_env();
-    open_found(|| reg.find(uuid).map(Found::from))
+    open_found(|| find_folder(&reg, uuid).map(Found::from))
 }
 
 /// The folder this window is showing, set when the page loads. Every read and
@@ -59,14 +78,14 @@ fn first_uuid(reg: &Registry) -> Result<String, String> {
     match reg.resolve(None, None, None) {
         Ok(p) => {
             let using = std::fs::canonicalize(&p).unwrap_or(p);
-            reg.scan().folders.iter()
+            folders_now(reg).iter()
                 .find(|f| std::fs::canonicalize(&f.db_path).unwrap_or_else(|_| f.db_path.clone()) == using)
                 .map(|f| f.uuid.clone())
                 .ok_or_else(|| "My memory isn't available.".to_string())
         }
         // The first in the order every list shows (pinned, then by name as Geniuz sorts
         // names), so a new window opens on the folder at the top of its own list.
-        Err(e) if e == geniuz::folders::NO_FOLDER_NAMED => reg.scan().folders.first()
+        Err(e) if e == geniuz::folders::NO_FOLDER_NAMED => folders_now(reg).first()
             .map(|f| f.uuid.clone())
             .ok_or_else(|| NO_FOLDERS_YET.to_string()),
         Err(e) => Err(e),
@@ -194,9 +213,102 @@ struct StatusReport {
     embedding_model: Option<String>,
     data_dir: String,
     data_dir_bytes: u64,
+    /// The part of it that is the model memories are found by meaning with.
+    models_bytes: u64,
     claude_desktop_configured: bool,
     claude_desktop_has_geniuz: bool,
     claude_desktop_config_path: Option<String>,
+    /// The data directory Claude Desktop's entry gives Geniuz (its GENIUZ_HOME), where
+    /// it names one. Claude's Geniuz then keeps and finds there, which need not be
+    /// the directory this window shows.
+    claude_desktop_home: Option<String>,
+    /// True when the program this window runs from has been replaced on disk since it
+    /// started: a newer Geniuz was installed, and this window is still the older one.
+    replaced_since_start: bool,
+}
+
+/// What Claude Desktop's settings say of Geniuz: whether there is an entry for it,
+/// and the data directory that entry names, if it names one. The entry is the one
+/// called Geniuz, in any capitals; a name that only contains the word is another
+/// program's.
+fn claude_entry(config: &serde_json::Value) -> (bool, Option<String>) {
+    let entry = config.get("mcpServers").and_then(|m| m.as_object()).and_then(|servers| {
+        servers.get("Geniuz").or_else(|| servers.iter().find(|(k, _)| k.eq_ignore_ascii_case("geniuz")).map(|(_, v)| v))
+    });
+    let home = entry
+        .and_then(|e| e.get("env"))
+        .and_then(|env| env.as_object())
+        .and_then(|env| env.iter().find(|(k, _)| k.as_str() == "GENIUZ_HOME" || (cfg!(windows) && k.eq_ignore_ascii_case("GENIUZ_HOME"))))
+        .and_then(|(_, v)| v.as_str())
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    (entry.is_some(), home)
+}
+
+/// A file as it was at one moment: enough to tell that another has since taken its place.
+#[derive(Clone, Debug, PartialEq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        inode: std::os::unix::fs::MetadataExt::ino(&meta),
+    })
+}
+
+/// The program this window was started from, as it was then. Installing a newer
+/// Geniuz puts another file at that path while this window goes on running the old
+/// one; the Status page says so, where it would otherwise call itself up to date.
+static STARTED_FROM: std::sync::OnceLock<Option<(std::path::PathBuf, FileStamp)>> = std::sync::OnceLock::new();
+
+fn note_started_from() {
+    STARTED_FROM.get_or_init(|| {
+        let path = started_path(std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR"), std::env::current_exe().ok())?;
+        let stamp = file_stamp(&path)?;
+        Some((path, stamp))
+    });
+}
+
+/// The file an install replaces: the program itself, except in an AppImage. There the
+/// program runs from inside the image, mounted under a temporary directory, where
+/// nothing is ever replaced; the image itself is what a newer one takes the place of,
+/// and the system that runs it names it in APPIMAGE and its mount in APPDIR. Both are
+/// handed down to every program started from the image, so they are believed only
+/// where this program is itself inside that mount.
+fn started_path(
+    appimage: Option<std::ffi::OsString>,
+    appdir: Option<std::ffi::OsString>,
+    exe: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    let exe = exe?;
+    match (appimage, appdir) {
+        (Some(image), Some(mount)) if !image.is_empty() && !mount.is_empty() && exe.starts_with(&mount) => Some(image.into()),
+        _ => Some(exe),
+    }
+}
+
+/// Whether the file at `path` is no longer the one `then` describes: replaced, or gone.
+fn replaced(path: &std::path::Path, then: &FileStamp) -> bool {
+    file_stamp(path).as_ref() != Some(then)
+}
+
+fn replaced_since_start() -> bool {
+    matches!(STARTED_FROM.get(), Some(Some((path, then))) if replaced(path, then))
+}
+
+/// Whether this window is running a Geniuz that has since been installed over: a
+/// look at one file's date and size, cheap enough to ask whenever the page is drawn.
+#[tauri::command]
+fn window_outdated() -> bool {
+    replaced_since_start()
 }
 
 #[derive(Deserialize)]
@@ -212,8 +324,18 @@ struct SettingsPatch {
 // -------------------------------------------------------------------------
 
 #[tauri::command]
-fn get_app_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+fn get_app_version() -> String {
+    version_shown(env!("CARGO_PKG_VERSION"), option_env!("GENIUZ_TEST_BUILD"))
+}
+
+/// The version as the window shows it. A build made to be tried names itself, by what
+/// GENIUZ_TEST_BUILD held when it was compiled ("5.4.0 test5"): two of them are otherwise
+/// the same to look at. A release is made without it. For showing only; nothing compares it.
+fn version_shown(version: &str, test_build: Option<&str>) -> String {
+    match test_build.map(str::trim).filter(|b| !b.is_empty()) {
+        Some(b) => format!("{version} {b}"),
+        None => version.to_string(),
+    }
 }
 
 /// A newer release, if the last check found one. The Mac menu bar (or, on
@@ -269,33 +391,53 @@ fn get_update() -> Option<UpdateStatus> {
 }
 
 /// A page asked for from outside the window: the Mac menu bar app opens the
-/// dashboard with `geniuz://settings`. Kept until the page reads it, because on a
-/// cold start the link arrives before the page is listening.
-static PENDING_NAV: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+/// dashboard with `geniuz://settings`, or with a memory's address for one of its
+/// rows. Kept until the page reads it, because on a cold start the link arrives
+/// before the page is listening.
+static PENDING_NAV: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Whether the page has started listening. Before that, a link is held for it;
 /// after, it is delivered and not kept, so a later reload of the page doesn't
 /// jump back to wherever the last link pointed.
 static PAGE_LISTENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The page a `geniuz://` link names, as the id the page's navigation takes. Only
-/// these four: a link can't make the window do anything else.
-fn nav_for_link(url: &str) -> Option<&'static str> {
+/// What a `geniuz://` link asks for, as the id the page's navigation takes. Only
+/// these: one of four pages, or one memory shown as the page shows any memory. A
+/// link can't make the window do anything else, and it changes nothing.
+///
+/// Any program on the computer can open such a link, so a memory's link is taken
+/// only in one shape, `geniuz://memory/<folder>/<memory>`, each part an ID as Geniuz
+/// writes them (see `link_id`). Whether there is such a folder and such a memory is
+/// the page's to find out, and it says so when there isn't.
+fn nav_for_link(url: &str) -> Option<String> {
     let rest = url.strip_prefix("geniuz://")?;
     // Query and fragment off first, then the trailing slash: "settings/?x=1" is Settings.
-    match rest.split(['?', '#']).next()?.trim_end_matches('/') {
-        "settings" => Some("tray_settings"),
-        "status" => Some("tray_status"),
-        "find" => Some("tray_find"),
-        "memories" => Some("tray_recent"),
-        _ => None,
-    }
+    let path = rest.split(['?', '#']).next()?.trim_end_matches('/');
+    let page = match path {
+        "settings" => "tray_settings",
+        "status" => "tray_status",
+        "find" => "tray_find",
+        "memories" => "tray_recent",
+        _ => {
+            let mut parts = path.strip_prefix("memory/")?.split('/');
+            let (folder, memory) = (link_id(parts.next()?)?, link_id(parts.next()?)?);
+            return parts.next().is_none().then(|| format!("memory:{folder}:{memory}"));
+        }
+    };
+    Some(page.to_string())
+}
+
+/// An ID as a link may carry it: 8 to 36 characters, each a hexadecimal digit or a
+/// hyphen. That is every folder's ID and every memory's ID Geniuz makes, whole or
+/// as its first eight, and nothing a path, a query or a page could read as anything else.
+fn link_id(part: &str) -> Option<&str> {
+    ((8..=36).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')).then_some(part)
 }
 
 /// The page asked for before the window was ready, once. The page calls this
 /// when it has started listening, and from then on links reach it directly.
 #[tauri::command]
-fn take_startup_nav() -> Option<&'static str> {
+fn take_startup_nav() -> Option<String> {
     PAGE_LISTENING.store(true, std::sync::atomic::Ordering::SeqCst);
     PENDING_NAV.lock().ok()?.take()
 }
@@ -373,15 +515,28 @@ fn remember_memory(
         .map(|r| r.uuid)
 }
 
+/// The folder a page names by its ID, else the one this window shows. A page names its
+/// own: the window can have gone on to another folder while a page that is leaving, or
+/// one not yet shown, is still reading, and what it read from "the folder on screen"
+/// was then the next folder's, under this one's name.
+fn named_or_shown(folder: Option<&str>) -> Result<Found, String> {
+    match folder.map(str::trim).filter(|f| !f.is_empty()) {
+        Some(id) => find_folder(&Registry::from_env(), id).map(Found::from),
+        None => shown_folder(),
+    }
+}
+
 #[tauri::command]
-fn get_folder_stats() -> Result<FolderStats, String> {
-    let db = open_db()?;
+fn get_folder_stats(folder: Option<String>) -> Result<FolderStats, String> {
+    // Where it was found is noted, so that its size is not a second look for it.
+    let at = std::cell::RefCell::new(std::path::PathBuf::new());
+    let db = open_found(|| named_or_shown(folder.as_deref()).inspect(|f| *at.borrow_mut() = f.path.clone()))?;
     let total_memories = db.count()?;
     let this_week = db.count_since_days(7)?;
     let recent_30 = db.count_since_days(30)?;
     let daily_average_recent = (recent_30 as f64) / 30.0;
     let last_write_iso = db.last_write_timestamp()?;
-    let storage_bytes = std::fs::metadata(db_path()?).map(|m| m.len()).unwrap_or(0);
+    let storage_bytes = std::fs::metadata(at.into_inner()).map(|m| m.len()).unwrap_or(0);
 
     Ok(FolderStats {
         total_memories,
@@ -397,20 +552,136 @@ fn get_recent_memories(
     limit: Option<u32>,
     offset: Option<u32>,
     oldest_first: Option<bool>,
+    folder: Option<String>,
 ) -> Result<Vec<RecentMemory>, String> {
-    let db = open_db()?;
+    let db = open_found(|| named_or_shown(folder.as_deref()))?;
     let mut entries = db.page(
         oldest_first.unwrap_or(false),
         offset.unwrap_or(0) as usize,
         limit.unwrap_or(24) as usize,
     )?;
-    // recent() returns gists only; the stream reads each memory in place, so
-    // fetch the words for the ones it shows (as get_thread_chain does).
-    for e in &mut entries {
-        e.content = db.get_full_content(&e.memory_uuid).ok().flatten();
-    }
+    // A page holds gists only, and the list shows each memory's words in place.
+    db.fill_words(&mut entries)?;
     db.mark_images(&mut entries);
     Ok(entries.into_iter().map(map_recent).collect())
+}
+
+/// What was kept lately, in every folder together.
+#[derive(Serialize)]
+struct Lately {
+    /// Newest first, each with the folder it is in.
+    memories: Vec<RecentMemory>,
+    /// How many memories there are in all the folders.
+    total: i64,
+    /// How many folders hold one.
+    folders: usize,
+    /// Folders that hold memories and couldn't be read just now.
+    unread: usize,
+}
+
+/// How much of a memory's words a row of the list is sent: a row shows a few lines, and
+/// the whole is read when the memory is opened.
+const LATELY_WORDS: usize = 600;
+
+/// The newest `limit` memories of all the folders, or the `limit` after a page that
+/// ended at `after`, read as the core reads them: when each folder was last written to
+/// comes from what the folder list remembers, and a folder is opened only when it may
+/// hold something newer than what has been found.
+///
+/// `REMEMBERED` is held only while the folders are listed. Every lookup in the window
+/// waits on it, and most of them are commands that run on the window's own thread: held
+/// while the folders were read, it kept the window from showing a folder or opening a
+/// memory for as long as the read took (measured by a reviewer on 100 busy folders: 0.6 s
+/// for the first page).
+fn lately(reg: &Registry, limit: usize, after: Option<&geniuz::folders::After>) -> Lately {
+    lately_with(reg, limit, after, |_| {})
+}
+
+/// The same, telling `each` the folder about to be read.
+fn lately_with(reg: &Registry, limit: usize, after: Option<&geniuz::folders::After>, each: impl FnMut(&Folder)) -> Lately {
+    let written = {
+        let mut kept = REMEMBERED.lock().unwrap_or_else(|e| e.into_inner());
+        geniuz::folders::last_written(reg, kept.get_or_insert_with(Remembered::default))
+    };
+    let newest = geniuz::folders::newest_of_with(&written, after, limit, LATELY_WORDS, each);
+    Lately {
+        memories: newest
+            .hits
+            .into_iter()
+            .map(|h| RecentMemory { folder: Some(h.folder.uuid.clone()), folder_name: Some(h.folder.name.clone()), ..map_recent(h.entry) })
+            .collect(),
+        total: newest.memories,
+        folders: newest.folders,
+        unread: newest.skipped.len(),
+    }
+}
+
+/// What the mosaic of days was last made from, so that only what has changed is read.
+static DAYS: std::sync::Mutex<Option<geniuz::folders::DaysSeen>> = std::sync::Mutex::new(None);
+
+/// What was kept day by day, and how many folders that count leaves out because they
+/// couldn't be read just now.
+#[derive(Serialize)]
+struct KeptByDay {
+    days: Vec<DailyCount>,
+    unread: usize,
+}
+
+/// How many memories were kept on each of the last `days` days, in every folder
+/// together, by this computer's own days; a day with none is left out. Off the main
+/// thread: the first time, every folder written that lately is opened.
+#[tauri::command(async)]
+fn kept_by_day(days: Option<u32>) -> KeptByDay {
+    let written = {
+        let mut kept = REMEMBERED.lock().unwrap_or_else(|e| e.into_inner());
+        geniuz::folders::last_written(&Registry::from_env(), kept.get_or_insert_with(Remembered::default))
+    };
+    // From the start of a day, so that what was read holds until the next.
+    let since = (chrono::Utc::now() - chrono::Duration::days(days.unwrap_or(183).clamp(1, 1100) as i64)).format("%Y-%m-%d 00:00:00").to_string();
+    let mut seen = DAYS.lock().unwrap_or_else(|e| e.into_inner());
+    let (by_day, unread) = geniuz::folders::kept_by_day(&written, &since, seen.get_or_insert_with(Default::default));
+    KeptByDay { days: by_day.into_iter().map(|(date, n)| DailyCount { date, count: n as usize }).collect(), unread }
+}
+
+/// How many memories have been kept after `at` (a stored time), in every folder together.
+#[tauri::command(async)]
+fn kept_after(at: String) -> i64 {
+    let written = {
+        let mut kept = REMEMBERED.lock().unwrap_or_else(|e| e.into_inner());
+        geniuz::folders::last_written(&Registry::from_env(), kept.get_or_insert_with(Remembered::default))
+    };
+    geniuz::folders::kept_after(&written, &at)
+}
+
+/// Open this window again as the Geniuz that has been installed over it. The page has
+/// put aside what it was showing. Only then: a window that is not outdated has nothing
+/// to be opened again for, and one whose program is gone for a moment (an install under
+/// way) would close and not come back.
+#[tauri::command(async)]
+fn reopen_window(app: tauri::AppHandle) -> Result<(), String> {
+    match STARTED_FROM.get() {
+        Some(Some((path, then))) if replaced(path, then) => {
+            if !path.is_file() {
+                return Err("The new Geniuz isn't in place yet. Try again in a moment.".to_string());
+            }
+        }
+        _ => return Err("This window is already the Geniuz that is installed.".to_string()),
+    }
+    app.request_restart();
+    Ok(())
+}
+
+/// How many memories one page of the list can hold.
+const LATELY_PAGE_AT_MOST: u32 = 200;
+
+/// Off the main thread: several folders may be opened. `after_at` and `after_shown` say
+/// where the last page ended (the time of its oldest memory, and the IDs of the memories
+/// on it that were kept in that second); without them, the newest are given.
+#[tauri::command(async)]
+fn recent_everywhere(limit: Option<u32>, after_at: Option<String>, after_shown: Option<Vec<String>>) -> Lately {
+    let shown = after_shown.unwrap_or_default();
+    let after = after_at.as_deref().map(str::trim).filter(|at| !at.is_empty()).map(|at| geniuz::folders::After { at, shown: &shown });
+    lately(&Registry::from_env(), limit.unwrap_or(40).clamp(1, LATELY_PAGE_AT_MOST) as usize, after.as_ref())
 }
 
 #[tauri::command]
@@ -460,11 +731,20 @@ fn find(
     let limit = limit.unwrap_or(if mode == "exact" { 100 } else { 40 }) as usize;
 
     let targets: Vec<Folder> = match folders.filter(|f| !f.is_empty()) {
-        Some(ids) => ids.iter().map(|id| reg.find(id)).collect::<Result<_, _>>()?,
+        // Read once, and each ID looked up in that: a search of every folder names them all.
+        Some(ids) => {
+            let all = folders_now(&reg);
+            ids.iter()
+                .map(|id| match all.iter().find(|f| f.uuid.eq_ignore_ascii_case(id.trim())) {
+                    Some(f) => Ok(f.clone()),
+                    // A short ID, a name, or a folder that can't be used: said as a lookup says it.
+                    None => find_folder(&reg, id),
+                })
+                .collect::<Result<_, _>>()?
+        }
         None => {
             let shown = std::fs::canonicalize(db_path()?).map_err(|e| e.to_string())?;
-            reg.scan()
-                .folders
+            folders_now(&reg)
                 .into_iter()
                 .filter(|f| std::fs::canonicalize(&f.db_path).ok().as_deref() == Some(shown.as_path()))
                 .collect()
@@ -553,7 +833,7 @@ fn find(
     let mut pointer_targets = std::collections::HashMap::new();
     for p in &pointers {
         let found = match geniuz::folders::parse_address(p) {
-            Some((folder, memory)) => reg.find(&folder).ok().and_then(|f| {
+            Some((folder, memory)) => find_folder(&reg, &folder).ok().and_then(|f| {
                 let here = open(&f).ok()?.get_by_uuid_prefix(&memory).ok().flatten()?;
                 Some(PointerTarget { folder: f.uuid, uuid: here.memory_uuid })
             }),
@@ -643,16 +923,74 @@ fn get_image(id: String, folder: Option<String>) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn get_thread_chain(uuid: String, limit: Option<u32>) -> Result<Vec<RecentMemory>, String> {
-    let db = open_db()?;
+fn get_thread_chain(uuid: String, limit: Option<u32>, folder: Option<String>) -> Result<Vec<RecentMemory>, String> {
+    let db = open_found(|| named_or_shown(folder.as_deref()))?;
     // thread_in, not the memory_chains view: the view loses a thread whose
     // root names a parent that is not in this store.
     let mut thread = db.thread_in(&uuid, &geniuz::window::Window::all(), limit.unwrap_or(100) as usize)?;
-    for e in &mut thread.entries {
-        e.content = db.get_full_content(&e.memory_uuid).ok().flatten();
-    }
+    db.fill_words(&mut thread.entries)?;
     db.mark_images(&mut thread.entries);
     Ok(thread.entries.into_iter().map(map_recent).collect())
+}
+
+/// How many Geniuz servers AI apps are running, and how many are of the Geniuz from
+/// before the last update. Off the main thread: it asks the system for its programs.
+#[tauri::command]
+async fn servers_running() -> Result<ServersRunning, String> {
+    Ok(ServersRunning { servers: geniuz::folders::servers_running()?, command: older_command_here() })
+}
+
+#[derive(Serialize)]
+struct ServersRunning {
+    #[serde(flatten)]
+    servers: geniuz::folders::Servers,
+    /// The version of the `geniuz` command, where that is older than this window. AI apps
+    /// run the command, and on Linux it and the window are installed each by itself.
+    command: Option<String>,
+}
+
+/// Only on Linux: a Mac's command is the app's own, and Windows installs the two together.
+fn older_command_here() -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let command = geniuz::data_dir().join("bin").join("geniuz");
+    older_command(&said_within(&command, std::time::Duration::from_secs(3))?, env!("CARGO_PKG_VERSION"))
+}
+
+/// What `<command> --version` says, or nothing where it hasn't ended in time: Status
+/// waits for it, and must not wait for good.
+fn said_within(command: &std::path::Path, limit: std::time::Duration) -> Option<String> {
+    use std::io::{BufRead, Read};
+    let mut child = std::process::Command::new(command)
+        .arg("--version")
+        // From an AppImage this window has libraries of its own to look in first.
+        .env_remove("LD_LIBRARY_PATH")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let end = std::time::Instant::now() + limit;
+    while child.try_wait().ok()?.is_none() {
+        if std::time::Instant::now() >= end {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // A line, far less than a pipe holds, so it ended without anyone reading. Only the line:
+    // the end of the output would be waited for, were a program left behind holding it.
+    let mut said = String::new();
+    std::io::BufReader::new(child.stdout.take()?.take(4096)).read_line(&mut said).ok()?;
+    Some(said)
+}
+
+/// "geniuz 5.3.0", as `geniuz --version` says it, where that is older than `window`.
+fn older_command(said: &str, window: &str) -> Option<String> {
+    let version = said.trim().strip_prefix("geniuz ")?.trim();
+    (version.starts_with(|c: char| c.is_ascii_digit()) && version_newer(window, version)).then(|| version.to_string())
 }
 
 #[tauri::command]
@@ -676,28 +1014,26 @@ fn get_status() -> Result<StatusReport, String> {
     let data_dir = geniuz::data_dir().to_string_lossy().into_owned();
     let data_dir_bytes = dir_size(&geniuz::data_dir()).unwrap_or(0);
 
+    let models_bytes = dir_size(&geniuz::data_dir().join("models")).unwrap_or(0);
+
     // Claude Desktop check
     let config_path = geniuz::claude_desktop_config_path();
-    let (claude_desktop_configured, claude_desktop_has_geniuz, claude_desktop_config_path) =
+    let (claude_desktop_configured, claude_desktop_has_geniuz, claude_desktop_home, claude_desktop_config_path) =
         match &config_path {
             Some(p) => {
                 let exists = p.exists();
-                let has_geniuz = if exists {
-                    std::fs::read_to_string(p)
-                        .ok()
-                        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                        .and_then(|v| {
-                            v.get("mcpServers")
-                                .and_then(|m| m.as_object())
-                                .map(|obj| obj.keys().any(|k| k.to_lowercase().contains("geniuz")))
-                        })
-                        .unwrap_or(false)
-                } else {
-                    false
-                };
-                (exists, has_geniuz, Some(p.to_string_lossy().into_owned()))
+                let (has_geniuz, home) = std::fs::read_to_string(p)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .map(|v| claude_entry(&v))
+                    .unwrap_or((false, None));
+                // An entry that names no data location uses the usual one: worth saying when
+                // this window is on another.
+                let usual = geniuz::default_data_dir();
+                let home = home.or_else(|| (has_geniuz && usual != geniuz::data_dir()).then(|| usual.to_string_lossy().into_owned()));
+                (exists, has_geniuz, home, Some(p.to_string_lossy().into_owned()))
             }
-            None => (false, false, None),
+            None => (false, false, None, None),
         };
 
     Ok(StatusReport {
@@ -707,9 +1043,12 @@ fn get_status() -> Result<StatusReport, String> {
         embedding_model,
         data_dir,
         data_dir_bytes,
+        models_bytes,
         claude_desktop_configured,
         claude_desktop_has_geniuz,
         claude_desktop_config_path,
+        claude_desktop_home,
+        replaced_since_start: replaced_since_start(),
     })
 }
 
@@ -755,7 +1094,7 @@ fn changed_onto(now: Settings, loaded: &Settings, edited: &Settings) -> Result<S
 #[tauri::command]
 fn export_memory_db_to(target_path: String, folder: Option<String>) -> Result<u64, String> {
     let source = match folder.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
-        Some(q) => Registry::from_env().find(q)?.db_path,
+        Some(q) => find_folder(&Registry::from_env(), q)?.db_path,
         None => std::path::PathBuf::from(db_path()?),
     };
     geniuz::folders::backup_to(&source, std::path::Path::new(&target_path))
@@ -764,7 +1103,7 @@ fn export_memory_db_to(target_path: String, folder: Option<String>) -> Result<u6
 /// A folder's size on disk: its memory.db and the -wal beside it.
 #[tauri::command]
 fn folder_disk_bytes(folder: String) -> Result<u64, String> {
-    let db = Registry::from_env().find(&folder)?.db_path;
+    let db = find_folder(&Registry::from_env(), &folder)?.db_path;
     let size = |p: std::path::PathBuf| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     Ok(size(db.clone()) + size(db.with_extension("db-wal")))
 }
@@ -777,6 +1116,8 @@ struct FolderRow {
     description: String,
     /// One emoji its writer chose, or empty.
     face: String,
+    /// The colour of its face, by name (one of the core's `TINTS`), or empty.
+    tint: String,
     memories: i64,
     last_written: Option<String>,
     location: String,
@@ -797,6 +1138,8 @@ struct FolderList {
     archived: Vec<FolderRow>,
     blocked: usize,
     unavailable: usize,
+    /// There and can't be opened: damaged, unreadable, or from before Geniuz 4.0.
+    unusable: usize,
 }
 
 fn folder_row(f: &Folder, current: Option<&str>, pinned: bool, seen: &mut Remembered) -> FolderRow {
@@ -809,6 +1152,7 @@ fn folder_row(f: &Folder, current: Option<&str>, pinned: bool, seen: &mut Rememb
         name: f.name.clone(),
         description: f.description.clone(),
         face: f.face.clone(),
+        tint: f.tint.clone(),
         memories,
         last_written,
         location: dir.to_string_lossy().into_owned(),
@@ -856,7 +1200,9 @@ fn folder_list(reg: &Registry, current: Option<&str>) -> FolderList {
         folders,
         archived: archived.iter().map(|f| folder_row(f, None, false, seen)).collect(),
         blocked: scan.blocked.len(),
-        unavailable: scan.unavailable.len() + scan.pending_moves.len(),
+        // A first folder with a problem is among these too, and is counted with those below.
+        unavailable: (scan.unavailable.len() + scan.pending_moves.len()).saturating_sub(usize::from(scan.first_folder_problem.is_some())),
+        unusable: scan.unreadable.len() + scan.old_format.len() + usize::from(scan.first_folder_problem.is_some()),
     }
 }
 
@@ -865,7 +1211,7 @@ fn folder_list(reg: &Registry, current: Option<&str>) -> FolderList {
 #[tauri::command]
 fn bind_current_folder() -> Result<FolderList, String> {
     let reg = Registry::from_env();
-    let viewed = VIEW.lock().ok().and_then(|v| v.clone()).and_then(|u| reg.find(&u).ok()).map(|f| f.uuid);
+    let viewed = VIEW.lock().ok().and_then(|v| v.clone()).and_then(|u| find_folder(&reg, &u).ok()).map(|f| f.uuid);
     if let Some(uuid) = viewed {
         let mut slot = SHOWN.lock().map_err(|_| "The app is in a bad state.".to_string())?;
         *slot = Shown::Folder(uuid.clone());
@@ -892,7 +1238,7 @@ fn bind_current_folder() -> Result<FolderList, String> {
 /// Show this folder in this window. Changes nothing anywhere else.
 #[tauri::command]
 fn view_folder(uuid: String) -> Result<(), String> {
-    let f = Registry::from_env().find(&uuid)?;
+    let f = find_folder(&Registry::from_env(), &uuid)?;
     *VIEW.lock().map_err(|_| "The app is in a bad state.".to_string())? = Some(f.uuid);
     Ok(())
 }
@@ -909,7 +1255,7 @@ fn create_folder(name: String, description: String) -> Result<(), String> {
 #[tauri::command]
 fn update_folder(uuid: String, name: String, description: String) -> Result<(), String> {
     let reg = Registry::from_env();
-    let f = reg.find(&uuid)?;
+    let f = find_folder(&reg, &uuid)?;
     if f.name != name.trim() {
         reg.rename(&uuid, &name)?;
     }
@@ -940,16 +1286,61 @@ fn archive_folder(uuid: String) -> Result<String, String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
+/// The faces laid out to choose from in the window, and the colours.
 #[tauri::command]
-fn pin_folder(uuid: String, on: bool) -> Result<(), String> {
-    Registry::from_env().set_pinned(&uuid, on).map(|_| ())
+fn face_choices() -> faces::FaceChoices {
+    faces::choices()
+}
+
+/// A face and its colour.
+#[derive(Serialize, Clone)]
+struct Look {
+    face: String,
+    tint: String,
+}
+
+/// Give a folder a face, a colour, or both: what is left out stays as it is, and an
+/// empty one clears it. Answers the folder list, so the page shows what the folder now
+/// holds and not what it asked for.
+#[tauri::command]
+fn set_folder_look(uuid: String, face: Option<String>, tint: Option<String>) -> Result<FolderList, String> {
+    let reg = Registry::from_env();
+    reg.set_look(&uuid, face.as_deref(), tint.as_deref())?;
+    let shown = shown_uuid(&reg);
+    Ok(folder_list(&reg, shown.as_deref()))
+}
+
+/// The order last worked out for a folder, by its ID, name and description: asking
+/// again for the next one doesn't load the search model again.
+static PICKED: std::sync::Mutex<Option<(String, Vec<usize>)>> = std::sync::Mutex::new(None);
+
+/// A face and colour picked for a folder from what it is for: the `nth` best (0 is the
+/// best), so that asking again offers another. Changes nothing. Off the main thread:
+/// the first time, the search model is loaded, which takes a moment. The model is
+/// never fetched for this: without it, the folder's words choose.
+#[tauri::command(async)]
+fn pick_folder_look(uuid: String, nth: u32) -> Result<Look, String> {
+    let f = find_folder(&Registry::from_env(), &uuid)?;
+    let key = format!("{}\n{}\n{}", f.uuid, f.name, f.description);
+    let kept = PICKED.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|(k, _)| *k == key);
+    let order = match kept {
+        Some((_, order)) => order,
+        None => {
+            let model = geniuz::embedding::create_backend_without_download().ok();
+            let order = faces::ranked(&f.name, &f.description, &f.uuid, model.as_deref());
+            *PICKED.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, order.clone()));
+            order
+        }
+    };
+    let (face, tint, _) = faces::all()[order[nth as usize % order.len()]];
+    Ok(Look { face: face.into(), tint: tint.into() })
 }
 
 /// Where an address points, so a click on one can open it from anywhere.
 #[tauri::command]
 fn resolve_address(address: String) -> Option<PointerTarget> {
     let (folder, memory) = geniuz::folders::parse_address(&address)?;
-    let f = Registry::from_env().find(&folder).ok()?;
+    let f = find_folder(&Registry::from_env(), &folder).ok()?;
     let db = DatabaseManager::open_existing(&f.db_path.to_string_lossy()).ok()?;
     let here = db.get_by_uuid_prefix(&memory).ok().flatten()?;
     Some(PointerTarget { folder: f.uuid, uuid: here.memory_uuid })
@@ -961,9 +1352,10 @@ fn resolve_address(address: String) -> Option<PointerTarget> {
 // fixed list of fields, so anything else in it would be lost.
 
 /// Every action with a shortcut: menu ID, what it's called, and its default.
-const SHORTCUTS: [(&str, &str, &str); 12] = [
+const SHORTCUTS: [(&str, &str, &str); 13] = [
     ("menu_keep", "Keep", "CmdOrCtrl+N"),
     ("menu_find", "Find", "CmdOrCtrl+K"),
+    ("menu_lately", "Lately", "CmdOrCtrl+L"),
     ("menu_recent", "Memories", "CmdOrCtrl+0"),
     ("menu_new_folder", "New folder", "CmdOrCtrl+Shift+N"),
     ("menu_sidebar", "Toggle sidebar", "CmdOrCtrl+B"),
@@ -1039,13 +1431,17 @@ fn saved_shortcuts() -> std::collections::HashMap<String, String> {
         .unwrap_or_default()
 }
 
-/// The keys for this action, or none if the person cleared them.
+/// The keys for this action, or none if the person cleared them. An action nobody
+/// has set keys for has its default, unless the person gave those keys to another
+/// action: an action that arrives with a new version (Lately, in 5.4.0) must not take
+/// keys already in use, which would put two menu items on one key without a word.
+/// It then has none, and the shortcuts list shows it so.
 fn shortcut_for(saved: &std::collections::HashMap<String, String>, id: &str) -> Option<String> {
     let default = SHORTCUTS.iter().find(|s| s.0 == id).map(|s| s.2.to_string());
     match saved.get(id) {
         Some(keys) if keys.is_empty() => None,
         Some(keys) => Some(keys.clone()),
-        None => default,
+        None => default.filter(|d| !saved.iter().any(|(other, keys)| other != id && keys.eq_ignore_ascii_case(d))),
     }
 }
 
@@ -1140,7 +1536,7 @@ fn is_geniuz_dir(asked: &std::path::Path, home: &std::path::Path, dbs: &[std::pa
 #[tauri::command]
 fn open_folder_dir(app: tauri::AppHandle, path: String) -> Result<(), String> {
     let asked = std::fs::canonicalize(&path).map_err(|_| format!("That folder isn't there any more: {path}"))?;
-    let dbs: Vec<std::path::PathBuf> = Registry::from_env().scan().folders.into_iter().map(|f| f.db_path).collect();
+    let dbs: Vec<std::path::PathBuf> = folders_now(&Registry::from_env()).into_iter().map(|f| f.db_path).collect();
     if !is_geniuz_dir(&asked, &geniuz::data_dir(), &dbs) {
         return Err(format!("Not a Geniuz folder: {path}"));
     }
@@ -1205,6 +1601,7 @@ fn build_menu(app: &tauri::AppHandle, shortcuts: bool) -> tauri::Result<Menu<tau
 
     let mi_keep = item("menu_keep", "Keep…")?;
     let mi_find = item("menu_find", "Find…")?;
+    let mi_lately = item("menu_lately", "Lately")?;
     let mi_recent = item("menu_recent", "Memories")?;
     let mi_status = item("menu_status", "Status")?;
     let mi_settings = item("menu_settings", "Settings…")?;
@@ -1217,6 +1614,7 @@ fn build_menu(app: &tauri::AppHandle, shortcuts: bool) -> tauri::Result<Menu<tau
         &[
             &mi_keep,
             &mi_find,
+            &mi_lately,
             &mi_recent,
             &mi_status,
             &PredefinedMenuItem::separator(app)?,
@@ -1243,10 +1641,12 @@ fn build_menu(app: &tauri::AppHandle, shortcuts: bool) -> tauri::Result<Menu<tau
     folders_menu.append(&MenuItem::with_id(app, "menu_archived", "Archived", true, None::<&str>)?)?;
     folders_menu.append(&PredefinedMenuItem::separator(app)?)?;
     // With many folders a menu of all of them is a wall: show the one on screen,
-    // the pinned ones and the week's (newest first, up to ten), then All Folders….
+    // and the week's (newest first, up to ten), then All Folders….
     const MENU_ALL_UP_TO: usize = 20;
     let shown: Vec<&FolderRow> = if list.folders.len() <= MENU_ALL_UP_TO {
-        list.folders.iter().collect()
+        let mut all: Vec<&FolderRow> = list.folders.iter().collect();
+        all.sort_by_key(|f| f.name.to_lowercase());
+        all
     } else {
         let week_ago = (chrono::Utc::now() - chrono::Duration::days(7)).format("%Y-%m-%d %H:%M:%S").to_string();
         let mut recent: Vec<&FolderRow> = list.folders.iter()
@@ -1254,9 +1654,8 @@ fn build_menu(app: &tauri::AppHandle, shortcuts: bool) -> tauri::Result<Menu<tau
             .collect();
         recent.sort_by(|a, b| b.last_written.cmp(&a.last_written));
         let mut out: Vec<&FolderRow> = Vec::new();
-        // The folder on screen first (what this window shows), then pinned, then recent.
+        // The folder on screen first (what this window shows), then recent.
         for f in list.folders.iter().filter(|f| f.current)
-            .chain(list.folders.iter().filter(|f| f.pinned))
             .chain(recent.into_iter().take(10))
         {
             if !out.iter().any(|o| o.uuid == f.uuid) { out.push(f); }
@@ -1377,6 +1776,7 @@ pub fn run() {
     geniuz::private::by_default();
     // In the throwaway copy that checks the search engine, this runs the check and exits.
     geniuz::engine::answer_check_if_asked();
+    note_started_from();
     let context = tauri::generate_context!();
     // As in the command-line program: a GENIUZ_HOME that is not a full path is refused
     // before anything is read or written under whatever directory this started in.
@@ -1411,7 +1811,10 @@ pub fn run() {
                 let _ = window.set_focus();
             }
         }))
-        .plugin(tauri_plugin_opener::init())
+        // The plugin is used from Rust only (open_folder_dir, open_link). Its own script
+        // for the page, which opens links through a command the page is not granted, is
+        // left out: one thing fewer runs in the window.
+        .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_deep_link::init())
         .invoke_handler(tauri::generate_handler![
@@ -1420,6 +1823,11 @@ pub fn run() {
             open_update,
             check_update_now,
             take_startup_nav,
+            window_outdated,
+            servers_running,
+            reopen_window,
+            kept_by_day,
+            kept_after,
             get_image,
             get_app_version,
             get_update,
@@ -1440,6 +1848,10 @@ pub fn run() {
             folder_disk_bytes,
             get_data_dir,
             list_folders,
+            recent_everywhere,
+            face_choices,
+            set_folder_look,
+            pick_folder_look,
             bind_current_folder,
             create_folder,
             update_folder,
@@ -1447,7 +1859,6 @@ pub fn run() {
             move_folder,
             archive_folder,
             restore_folder,
-            pin_folder,
             resolve_address,
             get_shortcuts,
             set_shortcut,
@@ -1468,14 +1879,14 @@ pub fn run() {
                     let listening = PAGE_LISTENING.load(std::sync::atomic::Ordering::SeqCst);
                     if !listening {
                         if let Ok(mut pending) = PENDING_NAV.lock() {
-                            *pending = Some(id);
+                            *pending = Some(id.clone());
                         }
                     }
                     if let Some(window) = go.get_webview_window("main") {
                         let _ = window.show();
                         let _ = window.set_focus();
                         if listening {
-                            let _ = window.emit("tray-nav", id);
+                            let _ = window.emit("tray-nav", id.as_str());
                         }
                     }
                 };
@@ -1768,6 +2179,83 @@ fn refuse_in_a_dialog(mut context: tauri::Context, why: String) -> ! {
 mod tests {
     use super::*;
 
+    /// The window's settings, as they are built into the program.
+    fn window_settings() -> serde_json::Value {
+        serde_json::from_str(include_str!("../tauri.conf.json")).unwrap()
+    }
+
+    /// The page shows what agents wrote, which may hold anything they read. If any of it
+    /// were ever taken for markup, the policy is what keeps it from running: only the
+    /// program's own script files run, nothing written into the page does, and nothing
+    /// is fetched from anywhere but the program itself.
+    #[test]
+    fn the_window_runs_only_its_own_scripts() {
+        let conf = window_settings();
+        let csp = conf["app"]["security"]["csp"].as_object().expect("a policy is set, directive by directive");
+        let sources = |directive: &str| -> Vec<&str> {
+            csp.get(directive).and_then(|v| v.as_str()).unwrap_or_else(|| panic!("{directive} is set")).split_whitespace().collect()
+        };
+        assert_eq!(sources("default-src"), ["'self'"]);
+        assert_eq!(sources("script-src"), ["'self'"], "no script written into the page, and none from elsewhere");
+        assert_eq!(sources("object-src"), ["'none'"]);
+        assert_eq!(sources("frame-src"), ["'none'"]);
+        assert_eq!(sources("base-uri"), ["'none'"]);
+        assert_eq!(sources("form-action"), ["'none'"], "a form in a memory's text can't send anything anywhere");
+        // Commands go to the program over Tauri's own channel, on a Mac and on Windows.
+        assert_eq!(sources("connect-src"), ["ipc:", "http://ipc.localhost"]);
+        // A memory's pictures arrive as data: addresses, and a picture about to be kept is a blob:.
+        assert_eq!(sources("img-src"), ["'self'", "data:", "blob:"]);
+        assert_eq!(sources("font-src"), ["'self'"]);
+        for (directive, value) in csp {
+            let value = value.as_str().unwrap_or_default();
+            assert!(!value.contains("unsafe-eval"), "{directive}: {value}");
+            assert!(!value.contains('*') && !value.contains("https:"), "{directive} reaches the network: {value}");
+            if directive != "connect-src" {
+                assert!(!value.contains("http:"), "{directive} reaches the network: {value}");
+            }
+            // Style attributes are written into the page in a few places; scripts never.
+            assert!(!value.contains("unsafe-inline") || directive == "style-src", "{directive}: {value}");
+        }
+    }
+
+    /// The page may ask Tauri for its window, its events and paths, and the two file
+    /// dialogs. Opening a folder or a link goes through Geniuz's own commands, which check
+    /// what they are given: the page is granted nothing of the opener plugin, which would
+    /// open any file under the home directory with whatever program is set for it.
+    #[test]
+    fn the_page_is_granted_only_what_it_uses() {
+        let capability: serde_json::Value = serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        let granted: Vec<String> = capability["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_str().or_else(|| p["identifier"].as_str()).unwrap().to_string())
+            .collect();
+        assert_eq!(granted, ["core:default", "core:window:allow-start-dragging", "dialog:allow-save", "dialog:allow-open"]);
+        assert_eq!(capability["windows"], serde_json::json!(["main"]));
+    }
+
+    /// Everything under the frontend directory is built into the program and can be
+    /// opened in the window. Older pages were among it, with the window's permissions
+    /// and none of its care: they are kept outside it.
+    #[test]
+    fn only_the_page_itself_is_built_into_the_program() {
+        let conf = window_settings();
+        assert_eq!(conf["build"]["frontendDist"], "frontend");
+        let frontend = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("frontend");
+        let mut here: Vec<String> = std::fs::read_dir(&frontend).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        here.sort();
+        assert_eq!(here, ["assets", "index.html", "src", "styles", "styles.css"]);
+        // One page, and it loads its script from a file: nothing runs from inside the page.
+        let page = std::fs::read_to_string(frontend.join("index.html")).unwrap();
+        assert_eq!(page.matches("<script").count(), 1, "{page}");
+        // And no <style> element. Tauri would give one a nonce and add it to the policy,
+        // and with a nonce there a browser ignores 'unsafe-inline': every style attribute
+        // the page writes would stop applying, with nothing to say why.
+        assert!(!page.contains("<style"), "{page}");
+        assert!(page.contains(r#"<script type="module" src="src/main.js"></script>"#), "{page}");
+    }
+
     #[test]
     fn a_folder_under_a_hidden_directory_opens_and_a_stranger_does_not() {
         let tmp = std::env::temp_dir().join(format!("geniuz-open-dir-test-{}", std::process::id()));
@@ -1834,20 +2322,217 @@ mod tests {
         }
         reg.rename("Play", "Rest").unwrap();
         assert_eq!(names(&folder_list(&reg, None)), ["Rest", "Work"]);
+        assert_eq!(folder_list(&reg, None).unusable, 0);
+        // The only folder is damaged: counted, or the page would take it for a first start.
+        let alone = Registry::new(tmp.join("alone"));
+        let hurt = alone.create("Hurt", "", None).unwrap();
+        std::fs::write(&hurt.db_path, "not a database, and long enough to be read as one".repeat(20)).unwrap();
+        for ext in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", hurt.db_path.display(), ext));
+        }
+        let list = folder_list(&alone, None);
+        assert_eq!((list.folders.len(), list.unusable), (0, 1));
+        // A damaged first folder is one thing wrong, not two.
+        let first = Registry::new(tmp.join("first"));
+        first.create("Good", "", None).unwrap();
+        std::fs::write(tmp.join("first/memory.db"), "not a database, and long enough to be read as one".repeat(20)).unwrap();
+        let list = folder_list(&first, None);
+        assert_eq!((list.folders.len(), list.unavailable, list.unusable), (1, 0, 1));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Everything a page shows looks its folder up first. A lookup opens a folder's file
+    /// only when the file has changed, so the index beside an unchanged one is not
+    /// rewritten; a rename, and a move to another place, are found at the next lookup.
+    #[test]
+    fn a_lookup_leaves_an_unchanged_folders_index_unwritten_and_finds_a_rename_and_a_move() {
+        let tmp = std::env::temp_dir().join(format!("geniuz-lookup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let reg = Registry::new(tmp.join("home"));
+        let work = reg.create("Work", "", None).unwrap();
+        let play = reg.create("Play", "", None).unwrap();
+        let a_minute_passes = || {
+            for f in reg.scan().folders {
+                for p in [f.db_path.clone(), std::path::PathBuf::from(format!("{}-wal", f.db_path.display()))] {
+                    if let Ok(file) = std::fs::File::options().write(true).open(&p) {
+                        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+                    }
+                }
+            }
+        };
+        a_minute_passes();
+        assert_eq!(find_folder(&reg, &work.uuid).unwrap(), work);
+        assert_eq!(find_folder(&reg, &work.short_id()).unwrap(), work);
+        assert_eq!(find_folder(&reg, "work").unwrap(), work);
+        #[cfg(unix)]
+        {
+            let shm = std::path::PathBuf::from(format!("{}-shm", play.db_path.display()));
+            let written = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).unwrap();
+            let then = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+            std::fs::File::options().write(true).open(&shm).expect("an index beside the file").set_modified(then).unwrap();
+            let before = written(&shm);
+            for q in [&work.uuid, &play.uuid, &play.short_id()] {
+                find_folder(&reg, q).unwrap();
+            }
+            assert_eq!(folders_now(&reg).len(), 2);
+            assert_eq!(written(&shm), before, "the index beside an unchanged folder was rewritten by a lookup");
+            reg.find(&work.uuid).unwrap();
+            assert_ne!(written(&shm), before, "the plain lookup no longer rewrites the index: this test proves nothing");
+        }
+        // What changed is read again: a new name is found and the old one is not.
+        reg.rename("Play", "Rest").unwrap();
+        assert_eq!(find_folder(&reg, "Rest").unwrap().uuid, play.uuid);
+        assert!(find_folder(&reg, "Play").unwrap_err().starts_with("No folder called"));
+        // A folder that moved is found where it went, and opens as itself.
+        let away = tmp.join("elsewhere");
+        std::fs::create_dir_all(&away).unwrap();
+        reg.relocate(&work.uuid, &away).unwrap();
+        let moved = find_folder(&reg, &work.uuid).unwrap();
+        assert_ne!(moved.db_path, work.db_path);
+        assert!(moved.db_path.starts_with(std::fs::canonicalize(&away).unwrap()) || moved.db_path.starts_with(&away));
+        let opened = open_found(|| find_folder(&reg, &work.uuid).map(Found::from)).unwrap();
+        assert!(opened.folder_uuid().is_some_and(|u| u.eq_ignore_ascii_case(&work.uuid)));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn a_link_names_one_of_four_pages_and_nothing_else() {
-        assert_eq!(nav_for_link("geniuz://settings"), Some("tray_settings"));
-        assert_eq!(nav_for_link("geniuz://settings/"), Some("tray_settings"));
-        assert_eq!(nav_for_link("geniuz://status?x=1"), Some("tray_status"));
-        assert_eq!(nav_for_link("geniuz://settings/?x=1"), Some("tray_settings"));
-        assert_eq!(nav_for_link("geniuz://find/#top"), Some("tray_find"));
-        assert_eq!(nav_for_link("geniuz://memories"), Some("tray_recent"));
+        let nav = |url: &str| nav_for_link(url);
+        assert_eq!(nav("geniuz://settings").as_deref(), Some("tray_settings"));
+        assert_eq!(nav("geniuz://settings/").as_deref(), Some("tray_settings"));
+        assert_eq!(nav("geniuz://status?x=1").as_deref(), Some("tray_status"));
+        assert_eq!(nav("geniuz://settings/?x=1").as_deref(), Some("tray_settings"));
+        assert_eq!(nav("geniuz://find/#top").as_deref(), Some("tray_find"));
+        assert_eq!(nav("geniuz://memories").as_deref(), Some("tray_recent"));
         for other in ["geniuz://", "geniuz://delete", "geniuz://settings/../x", "https://settings", "settings"] {
+            assert_eq!(nav(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn claudes_entry_is_the_one_called_geniuz_and_gives_the_folder_it_names() {
+        let read = |json: &str| claude_entry(&serde_json::from_str(json).unwrap());
+        assert_eq!(read(r#"{}"#), (false, None));
+        assert_eq!(read(r#"{"mcpServers": {}}"#), (false, None));
+        assert_eq!(read(r#"{"mcpServers": "not a list"}"#), (false, None));
+        assert_eq!(read(r#"{"mcpServers": {"Geniuz": {"command": "geniuz"}}}"#), (true, None));
+        assert_eq!(read(r#"{"mcpServers": {"geniuz": {"command": "geniuz"}}}"#), (true, None), "as older versions named it");
+        // Another program whose name holds the word is not Geniuz.
+        assert_eq!(read(r#"{"mcpServers": {"geniuz-team": {"env": {"GENIUZ_HOME": "/team"}}}}"#), (false, None));
+        assert_eq!(
+            read(r#"{"mcpServers": {"Geniuz": {"env": {"GENIUZ_HOME": "/Users/someone/work-notes"}}}}"#),
+            (true, Some("/Users/someone/work-notes".to_string()))
+        );
+        // Its own name first, where an older spelling is there too.
+        assert_eq!(
+            read(r#"{"mcpServers": {"geniuz": {"env": {"GENIUZ_HOME": "/old"}}, "Geniuz": {"env": {"GENIUZ_HOME": "/new"}}}}"#),
+            (true, Some("/new".to_string()))
+        );
+        // Its own name comes first whatever the order they stand in: "GENIUZ" sorts
+        // before "Geniuz", so taking the first spelling met would give the wrong one here.
+        assert_eq!(
+            read(r#"{"mcpServers": {"GENIUZ": {"env": {"GENIUZ_HOME": "/shout"}}, "Geniuz": {"env": {"GENIUZ_HOME": "/own"}}}}"#),
+            (true, Some("/own".to_string()))
+        );
+        // Nothing usable named: an empty value, one that is not text, no env at all.
+        for env in [r#"{"GENIUZ_HOME": ""}"#, r#"{"GENIUZ_HOME": 7}"#, r#"{"OTHER": "/x"}"#, r#""not a list""#] {
+            assert_eq!(read(&format!(r#"{{"mcpServers": {{"Geniuz": {{"env": {env}}}}}}}"#)), (true, None), "{env}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_took_anothers_place_is_told_from_it() {
+        let dir = std::env::temp_dir().join(format!("geniuz-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("program");
+        std::fs::write(&program, b"the one this window started from").unwrap();
+        let then = file_stamp(&program).expect("a file that is there has a stamp");
+        assert!(!replaced(&program, &then), "the same file, untouched");
+
+        // Another file put in its place that is the same length and carries the same date,
+        // as a build made twice from the same source can: it is still another file.
+        #[cfg(unix)]
+        {
+            let twin = dir.join("twin");
+            std::fs::write(&twin, b"the one this window started FROM").unwrap();
+            std::fs::File::options().write(true).open(&twin).unwrap().set_modified(then.modified.unwrap()).unwrap();
+            std::fs::rename(&twin, &program).unwrap();
+            let now = file_stamp(&program).unwrap();
+            assert_eq!((now.len, now.modified), (then.len, then.modified), "the same in all but which file it is");
+            assert!(replaced(&program, &then));
+        }
+
+        // A newer one is put in its place, as an installer does: another file, the same path.
+        let newer = dir.join("newer");
+        std::fs::write(&newer, b"the one installed since, which is longer").unwrap();
+        std::fs::rename(&newer, &program).unwrap();
+        assert!(replaced(&program, &then));
+
+        // And one that is gone is no longer it either.
+        std::fs::remove_file(&program).unwrap();
+        assert!(replaced(&program, &then));
+        assert_eq!(file_stamp(&program), None);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// In an AppImage the file an install replaces is the image, not the program inside
+    /// its mount. The two names the image's runner gives are handed down to whatever is
+    /// started from it, so another program's are not taken for this one's.
+    #[test]
+    fn the_file_an_install_replaces_is_the_image_in_an_appimage() {
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        let exe = |s: &str| Some(std::path::PathBuf::from(s));
+        let inside = "/tmp/.mount_GeniuzAbC123/usr/bin/geniuz-dashboard";
+        assert_eq!(
+            started_path(os("/home/pat/Apps/Geniuz.AppImage"), os("/tmp/.mount_GeniuzAbC123"), exe(inside)),
+            exe("/home/pat/Apps/Geniuz.AppImage")
+        );
+        // Installed as a package, or on a Mac: the program itself.
+        assert_eq!(started_path(None, None, exe("/usr/bin/geniuz-dashboard")), exe("/usr/bin/geniuz-dashboard"));
+        // Started from a terminal that is itself an AppImage: its names, not ours.
+        assert_eq!(
+            started_path(os("/home/pat/Apps/Terminal.AppImage"), os("/tmp/.mount_TermXyZ"), exe("/usr/bin/geniuz-dashboard")),
+            exe("/usr/bin/geniuz-dashboard")
+        );
+        assert_eq!(started_path(os(""), os(""), exe(inside)), exe(inside));
+        assert_eq!(started_path(os("/home/pat/Apps/Geniuz.AppImage"), None, exe(inside)), exe(inside));
+        assert_eq!(started_path(os("/home/pat/Apps/Geniuz.AppImage"), os("/tmp/.mount_GeniuzAbC123"), None), None);
+    }
+
+    #[test]
+    fn a_link_shows_one_memory_by_its_two_ids_and_nothing_else() {
+        let (folder, memory) = ("6E29C04F-E1F1-40A8-8191-FB76596CB50C", "FE2A3782-0B1C-4D5E-8F90-A1B2C3D4E5F6");
+        let whole = format!("memory:{folder}:{memory}");
+        assert_eq!(nav_for_link(&format!("geniuz://memory/{folder}/{memory}")), Some(whole.clone()));
+        assert_eq!(nav_for_link(&format!("geniuz://memory/{folder}/{memory}/?x=1#top")), Some(whole), "as the pages' links are read");
+        // By their first eight, and in the case they were written in.
+        assert_eq!(nav_for_link("geniuz://memory/6e29c04f/fe2a3782").as_deref(), Some("memory:6e29c04f:fe2a3782"));
+
+        for other in [
+            "geniuz://memory",
+            "geniuz://memory/",
+            "geniuz://memory/6E29C04F",
+            "geniuz://memory/6E29C04F/",
+            "geniuz://memory//FE2A3782",
+            "geniuz://memory/6E29C04F/FE2A3782/more",
+            "geniuz://memory/6E29C04/FE2A3782",                       // seven characters
+            "geniuz://memory/6E29C04F/FE2A378",
+            "geniuz://memory/6E29C04F-E1F1-40A8-8191-FB76596CB50C0/FE2A3782", // thirty-seven
+            "geniuz://memory/6E29C04G/FE2A3782",                      // not hexadecimal
+            "geniuz://memory/6E29C04F/FE2A3782:x",
+            "geniuz://memory/6E29C04F/FE2A%3782",
+            "geniuz://memory/6E29C04F/..",
+            "geniuz://memory/../settings/FE2A3782",
+            "geniuz://memory/6E29C04F/FE2A 3782",
+            "geniuz://memories/6E29C04F/FE2A3782",
+            "geniuz://Memory/6E29C04F/FE2A3782",
+        ] {
             assert_eq!(nav_for_link(other), None, "{other}");
         }
+        // What the page is handed has exactly three parts, whatever the link held.
+        let id = nav_for_link("geniuz://memory/6E29C04F/FE2A3782").unwrap();
+        assert_eq!(id.split(':').collect::<Vec<_>>(), ["memory", "6E29C04F", "FE2A3782"]);
     }
 
     #[test]
@@ -1863,6 +2548,33 @@ mod tests {
         let mut z = 0.8;
         for _ in 0..12 { z = step_text_size(z, true); }
         assert_eq!(z, 2.0);
+    }
+
+    /// A default gives way to keys a person saved for another action, in any case of
+    /// letters; nothing else about it changes.
+    #[test]
+    fn a_default_shortcut_gives_way_to_keys_saved_for_another_action() {
+        let saved = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<std::collections::HashMap<_, _>>();
+        let lately = |s: &std::collections::HashMap<String, String>| shortcut_for(s, "menu_lately");
+        assert_eq!(lately(&saved(&[])).as_deref(), Some("CmdOrCtrl+L"));
+        // Before 5.4.0 nothing used these keys, and someone put Status on them.
+        let taken = saved(&[("menu_status", "CmdOrCtrl+L")]);
+        assert_eq!(lately(&taken), None, "two menu items on one key");
+        assert_eq!(shortcut_for(&taken, "menu_status").as_deref(), Some("CmdOrCtrl+L"));
+        assert_eq!(lately(&saved(&[("menu_status", "cmdorctrl+l")])), None, "in any case of letters");
+        // Every action then has keys of its own, or none.
+        let all: Vec<String> = SHORTCUTS.iter().filter_map(|s| shortcut_for(&taken, s.0)).map(|k| k.to_lowercase()).collect();
+        let mut once = all.clone();
+        once.sort();
+        once.dedup();
+        assert_eq!(once.len(), all.len(), "{all:?}");
+        // Its own saved keys are its own, and other actions' other keys change nothing.
+        assert_eq!(lately(&saved(&[("menu_lately", "CmdOrCtrl+J")])).as_deref(), Some("CmdOrCtrl+J"));
+        assert_eq!(lately(&saved(&[("menu_lately", "CmdOrCtrl+L")])).as_deref(), Some("CmdOrCtrl+L"));
+        assert_eq!(lately(&saved(&[("menu_status", "CmdOrCtrl+J")])).as_deref(), Some("CmdOrCtrl+L"));
+        assert_eq!(lately(&saved(&[("menu_lately", "")])), None, "cleared by the person");
+        // Keys someone cleared from another action are free.
+        assert_eq!(lately(&saved(&[("menu_status", "")])).as_deref(), Some("CmdOrCtrl+L"));
     }
 
     #[test]
@@ -1894,7 +2606,7 @@ mod tests {
     fn find_keeps_names_first_in_one_folder_and_across_folders() {
         let folder = |n: &str| Folder {
             uuid: format!("{n}-uuid"), name: n.into(), description: String::new(),
-            face: String::new(), created: String::new(), db_path: std::path::PathBuf::new(),
+            face: String::new(), tint: String::new(), created: String::new(), db_path: std::path::PathBuf::new(),
         };
         let entry = |id: &str, score: Option<f32>, at: &str| MemoryEntry {
             memory_uuid: id.into(), gist: id.into(), created_at: at.into(), parent_uuid: None,
@@ -1953,6 +2665,202 @@ mod tests {
         let r = find("Quuxle".into(), "exact".into(), None, Some(7), both()).unwrap();
         assert_eq!(r.lines.len(), 7);
         assert!(r.scope.ends_with("9 lines in 9 memories (first 7 shown)"), "{}", r.scope);
+    }
+
+    /// The window's list of what was kept lately: the newest of every folder, each with
+    /// its folder, as many as asked for and never none or more than 400; the count is of
+    /// everything. Runs after `exact_find_counts_every_folder`, which kept 5 and 9
+    /// memories in Alpha and Beta.
+    fn lately_is_the_newest_of_every_folder_with_each_ones_folder() {
+        let reg = Registry::from_env();
+        let names: Vec<String> = reg.scan().folders.iter().map(|f| f.name.clone()).collect();
+        let all = recent_everywhere(None, None, None);
+        assert!(all.memories.len() >= 15, "{} memories", all.memories.len());
+        assert_eq!(all.total as usize, all.memories.len(), "fewer than a page: all of them are shown");
+        assert_eq!(all.unread, 0);
+        assert!(all.folders >= 2 && all.folders <= names.len());
+        for m in &all.memories {
+            let folder = reg.find(m.folder.as_deref().expect("its folder's ID")).unwrap();
+            assert_eq!(m.folder_name.as_deref(), Some(folder.name.as_str()));
+            assert!(m.content.as_deref().is_some_and(|c| !c.is_empty()), "its words come with it");
+        }
+        let times: Vec<&str> = all.memories.iter().map(|m| m.created_at.as_str()).collect();
+        assert!(times.windows(2).all(|w| w[0] >= w[1]), "newest first: {times:?}");
+        // The mosaic of days counts the same memories.
+        let KeptByDay { days, unread } = kept_by_day(Some(1000));
+        assert_eq!(unread, 0);
+        assert_eq!(days.iter().map(|d| d.count).sum::<usize>(), all.memories.len());
+        assert!(days.windows(2).all(|w| w[0].date < w[1].date));
+        // As many as asked for, and the count is still of everything.
+        let three = recent_everywhere(Some(3), None, None);
+        assert_eq!(three.memories.len(), 3);
+        assert_eq!(three.total, all.total);
+        assert_eq!(three.memories[0].uuid, all.memories[0].uuid);
+        assert_eq!(recent_everywhere(Some(0), None, None).memories.len(), 1, "never none");
+        assert_eq!(recent_everywhere(Some(100_000), None, None).memories.len(), all.memories.len());
+
+        // The page after a page goes on from where it ended: asked for three at a time,
+        // every memory comes once, in the order the whole list has them.
+        let mut walked: Vec<RecentMemory> = Vec::new();
+        for page in 0.. {
+            assert!(page < 40, "the pages never end");
+            let at = walked.last().map(|m| m.created_at.clone());
+            let shown: Vec<String> = walked.iter().filter(|m| Some(&m.created_at) == at.as_ref()).map(|m| m.uuid.clone()).collect();
+            let next = recent_everywhere(Some(3), at, Some(shown));
+            assert_eq!(next.total, all.total);
+            if next.memories.is_empty() {
+                break;
+            }
+            walked.extend(next.memories);
+        }
+        let ids = |ms: &[RecentMemory]| { let mut v: Vec<String> = ms.iter().map(|m| m.uuid.clone()).collect(); v.sort(); v };
+        assert_eq!(ids(&walked), ids(&all.memories), "each memory once, none left out");
+        // An empty time is no page to go on from: the newest are given.
+        assert_eq!(recent_everywhere(Some(3), Some("  ".into()), None).memories[0].uuid, all.memories[0].uuid);
+
+        // The lock every lookup in the window waits on is free while the folders are
+        // read: it is held only while they are listed.
+        let mut read = 0;
+        lately_with(&reg, 3, None, |_| {
+            assert!(REMEMBERED.try_lock().is_ok(), "the folders are read with the window's lock held");
+            read += 1;
+        });
+        assert!(read >= 1, "no folder was read, so nothing was looked at");
+        // Long words are sent cut, with a mark that they were.
+        let long = "word ".repeat(400);
+        DatabaseManager::open_existing(&reg.find("Alpha").unwrap().db_path.to_string_lossy()).unwrap().keep(&long, "a long one", None).unwrap();
+        let newest = recent_everywhere(Some(1), None, None);
+        assert_eq!(newest.memories[0].gist, "a long one");
+        let sent = newest.memories[0].content.clone().unwrap();
+        assert_eq!(sent.chars().count(), LATELY_WORDS + 1);
+        assert!(sent.ends_with('…'));
+    }
+
+    /// A page names the folder it reads, and is given that folder whatever the window
+    /// shows by then: its memories, its counts and its threads. Naming none, it is given
+    /// the folder the window shows, as before. Runs after
+    /// `exact_find_counts_every_folder`, which kept memories with the gist "a" in Alpha
+    /// and "b" in Beta; the window shows Alpha, the first folder by name.
+    fn a_page_is_given_the_folder_it_names_whatever_the_window_shows() {
+        let reg = Registry::from_env();
+        let (alpha, beta, desk) = (reg.find("Alpha").unwrap(), reg.find("Beta").unwrap(), reg.find("Desk").unwrap());
+        let gists = |ms: &[RecentMemory]| ms.iter().map(|m| m.gist.clone()).collect::<Vec<_>>();
+        let count = |f: &Folder| DatabaseManager::open_existing(&f.db_path.to_string_lossy()).unwrap().count().unwrap();
+        let shown = get_recent_memories(Some(100), None, None, None).unwrap();
+        assert!(!shown.is_empty() && gists(&shown).iter().all(|g| g == "a"), "the window shows Alpha: {:?}", gists(&shown));
+        let named = get_recent_memories(Some(100), None, None, Some(beta.uuid.clone())).unwrap();
+        assert!(!named.is_empty() && gists(&named).iter().all(|g| g == "b"), "{:?}", gists(&named));
+        assert_eq!(named.len(), count(&beta));
+        assert!(gists(&get_recent_memories(Some(100), None, None, Some(desk.uuid.clone())).unwrap()).contains(&"reviews".to_string()));
+        // By its short ID too, and oldest first within the folder named.
+        let oldest = get_recent_memories(Some(1), None, Some(true), Some(beta.short_id())).unwrap();
+        assert_eq!(oldest[0].uuid, named[named.len() - 1].uuid);
+        // Its counts are its own.
+        let of_beta = get_folder_stats(Some(beta.uuid.clone())).unwrap();
+        let of_shown = get_folder_stats(None).unwrap();
+        assert_eq!(of_beta.total_memories, count(&beta));
+        assert_eq!(of_shown.total_memories, count(&alpha));
+        assert_ne!(of_beta.total_memories, of_shown.total_memories);
+        assert!(of_beta.storage_bytes > 0);
+        assert_eq!(get_folder_stats(Some("  ".into())).unwrap().total_memories, of_shown.total_memories, "an empty name is none");
+        // A thread is read in the folder named, and isn't found in the one the window shows.
+        let first = &named[named.len() - 1];
+        let thread = get_thread_chain(first.uuid.clone(), None, Some(beta.uuid.clone())).unwrap();
+        assert!(thread.iter().any(|m| m.uuid == first.uuid));
+        let elsewhere = get_thread_chain(first.uuid.clone(), None, None);
+        assert!(elsewhere.map(|t| t.iter().all(|m| m.uuid != first.uuid)).unwrap_or(true), "Alpha has no such memory");
+        // A folder that isn't there is refused, never answered from another.
+        let gone = "00000000-0000-4000-8000-000000000000".to_string();
+        assert!(get_recent_memories(Some(10), None, None, Some(gone.clone())).is_err());
+        assert!(get_folder_stats(Some(gone.clone())).is_err());
+        assert!(get_thread_chain(first.uuid.clone(), None, Some(gone)).is_err());
+    }
+
+    /// A search of some folders opens those, and no other: each ID is looked up in one
+    /// reading of the folders, which opens no file that hasn't changed. (Each used to be
+    /// looked up by opening every folder's file, so a search of all of 270 folders
+    /// opened 72,900 files before it began.) Runs after `exact_find_counts_every_folder`,
+    /// which made Alpha and Beta.
+    #[cfg(unix)]
+    fn a_search_opens_only_the_folders_it_searches() {
+        let reg = Registry::from_env();
+        let (a, b) = (reg.find("Alpha").unwrap(), reg.find("Beta").unwrap());
+        let aside = reg.create("Gamma", "", None).unwrap();
+        for f in reg.scan().folders {
+            for p in [f.db_path.clone(), std::path::PathBuf::from(format!("{}-wal", f.db_path.display()))] {
+                if let Ok(file) = std::fs::File::options().write(true).open(&p) {
+                    file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+                }
+            }
+        }
+        // The window has listed its folders, as it does when it opens.
+        assert!(folders_now(&reg).iter().any(|f| f.uuid == aside.uuid));
+        let shm = std::path::PathBuf::from(format!("{}-shm", aside.db_path.display()));
+        let written = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).unwrap();
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&shm).expect("an index beside the file").set_modified(then).unwrap();
+        let before = written(&shm);
+        for ids in [vec![a.uuid.clone(), b.uuid.clone()], vec![a.short_id(), b.uuid.to_uppercase()]] {
+            let r = find("Zorbex".into(), "exact".into(), None, Some(40), Some(ids)).unwrap();
+            assert_eq!(r.lines.len(), 5);
+        }
+        assert_eq!(written(&shm), before, "a search of Alpha and Beta opened Gamma");
+        // A folder that isn't there is still refused, by ID and by name.
+        let gone = "00000000-0000-4000-8000-000000000000".to_string();
+        assert!(find("Zorbex".into(), "exact".into(), None, None, Some(vec![a.uuid.clone(), gone])).is_err());
+        assert!(find("Zorbex".into(), "exact".into(), None, None, Some(vec!["No such folder".into()])).is_err());
+        reg.find(&a.uuid).unwrap();
+        assert_ne!(written(&shm), before, "the plain lookup no longer opens every folder: this test proves nothing");
+    }
+
+    /// A folder's face and colour are set from the window, together or one at a time,
+    /// and the list that comes back shows what the folder holds. One is picked for a
+    /// folder from what it is for, the next best each time it is asked, without changing
+    /// anything. Runs after `exact_find_counts_every_folder`, which made Alpha and Beta.
+    fn a_folders_look_is_set_from_the_window_and_picked_for_it() {
+        let reg = Registry::from_env();
+        let alpha = reg.find("Alpha").unwrap();
+        let look = |list: &FolderList, uuid: &str| {
+            let row = list.folders.iter().find(|f| f.uuid == uuid).expect("the folder in the list");
+            (row.face.clone(), row.tint.clone())
+        };
+        let list = set_folder_look(alpha.uuid.clone(), Some("🌱".into()), Some("moss".into())).unwrap();
+        assert_eq!(look(&list, &alpha.uuid), ("🌱".into(), "moss".into()));
+        // One at a time: what is left out stays, and an empty one clears.
+        let list = set_folder_look(alpha.uuid.clone(), None, Some("sky".into())).unwrap();
+        assert_eq!(look(&list, &alpha.uuid), ("🌱".into(), "sky".into()));
+        let list = set_folder_look(alpha.short_id(), Some(String::new()), None).unwrap();
+        assert_eq!(look(&list, &alpha.uuid), (String::new(), "sky".into()));
+        // A refusal changes nothing, and no other folder is touched by any of it.
+        assert!(set_folder_look(alpha.uuid.clone(), Some("A".into()), Some("moss".into())).is_err());
+        assert!(set_folder_look(alpha.uuid.clone(), Some("🌱".into()), Some("mauve".into())).is_err());
+        assert!(set_folder_look("00000000-0000-4000-8000-000000000000".into(), Some("🌱".into()), None).is_err());
+        let list = list_folders();
+        assert_eq!(look(&list, &alpha.uuid), (String::new(), "sky".into()));
+        let beta = reg.find("Beta").unwrap();
+        assert_eq!(look(&list, &beta.uuid), (String::new(), String::new()));
+
+        // Picked: a face on offer, in the colour it is offered in; the next is another;
+        // asked the same again, the same; and the folder is as it was.
+        reg.rename(&beta.uuid, "Garden").unwrap();
+        let first = pick_folder_look(beta.uuid.clone(), 0).unwrap();
+        assert_eq!((first.face.as_str(), first.tint.as_str()), ("🌱", "moss"));
+        let second = pick_folder_look(beta.uuid.clone(), 1).unwrap();
+        assert_ne!(second.face, first.face);
+        assert!(faces::all().iter().any(|(e, t, _)| *e == second.face && *t == second.tint));
+        assert_eq!(pick_folder_look(beta.uuid.clone(), 0).unwrap().face, first.face);
+        let n = faces::all().len() as u32;
+        assert_eq!(pick_folder_look(beta.uuid.clone(), n).unwrap().face, first.face, "past the last, round to the first");
+        // Renamed, it is picked for afresh: the order kept was for the old name.
+        reg.rename(&beta.uuid, "Beta").unwrap();
+        assert_ne!(pick_folder_look(beta.uuid.clone(), 0).unwrap().face, "🌱");
+        assert_eq!(look(&list_folders(), &beta.uuid), (String::new(), String::new()), "picking changes nothing");
+        assert!(pick_folder_look("No such folder".into(), 0).is_err());
+        assert!(!geniuz::embedding::model_is_here(), "and picking fetched no model");
+        // Left as they were found, for the checks that follow.
+        set_folder_look(alpha.uuid.clone(), None, Some(String::new())).unwrap();
+        let offered = face_choices();
+        assert_eq!(offered.tints, geniuz::folders::TINTS);
     }
 
     /// Keep writes to the folder picked on the page, else to the one the window shows,
@@ -2125,6 +3033,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[test]
+    fn a_build_made_to_be_tried_names_itself() {
+        assert_eq!(version_shown("5.4.0", Some("test5")), "5.4.0 test5");
+        for none in [None, Some(""), Some(" ")] {
+            assert_eq!(version_shown("5.4.0", none), "5.4.0", "a release");
+        }
+    }
+
+    #[test]
+    fn an_older_command_is_told_from_one_of_this_version() {
+        assert_eq!(older_command("geniuz 5.3.0\n", "5.4.0").as_deref(), Some("5.3.0"));
+        assert_eq!(older_command("geniuz 5.4.0\n", "5.4.0"), None);
+        assert_eq!(older_command("geniuz 5.10.0\n", "5.9.0"), None, "a newer one");
+        for odd in ["", "geniuz", "geniuz \n", "error while loading shared libraries", "geniuz: not found"] {
+            assert_eq!(older_command(odd, "5.4.0"), None, "{odd:?}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("geniuz-said-test-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let program = |name: &str, body: &str| {
+                let p = dir.join(name);
+                std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+                p
+            };
+            let within = |p: &std::path::Path, ms| said_within(p, std::time::Duration::from_millis(ms));
+            assert_eq!(within(&program("quick", "echo \"geniuz 5.3.0 $1\""), 5000).as_deref(), Some("geniuz 5.3.0 --version\n"));
+            let began = std::time::Instant::now();
+            assert_eq!(within(&program("stuck", "exec sleep 30"), 200), None);
+            assert!(began.elapsed() < std::time::Duration::from_secs(10), "it was waited for");
+            assert!(began.elapsed() < std::time::Duration::from_secs(10));
+            assert_eq!(within(&program("leaves", "sleep 30 &\necho geniuz 5.3.0"), 5000).as_deref(), Some("geniuz 5.3.0\n"));
+            assert!(began.elapsed() < std::time::Duration::from_secs(20), "what it left behind was waited for");
+            assert_eq!(within(&dir.join("none"), 200), None);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// A first launch, before any folder is made, is told there are none, in the words
     /// the page knows (frontend/src/components/noFolders.js) and answers with its empty
     /// state and New folder button, not an error page.
@@ -2175,6 +3123,11 @@ mod tests {
         assert_eq!(r.pointers, ["13625F6B:D824ADA7"]);
         assert!(find("x".into(), "exact".into(), Some("someday".into()), None, None).is_err());
         exact_find_counts_every_folder();
+        a_page_is_given_the_folder_it_names_whatever_the_window_shows();
+        lately_is_the_newest_of_every_folder_with_each_ones_folder();
+        a_folders_look_is_set_from_the_window_and_picked_for_it();
+        #[cfg(unix)]
+        a_search_opens_only_the_folders_it_searches();
         export_takes_the_folder_picked(&dir);
         a_keep_goes_to_the_folder_picked_or_shown_and_nowhere_else();
         a_damaged_settings_file_is_not_shown_as_defaults(&dir);

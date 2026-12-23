@@ -71,6 +71,62 @@ const VECTOR_BYTES: usize = crate::embedding::EMBEDDING_DIM * 4;
 /// The most time one search spends making gist vectors for older memories.
 const GIST_FILL_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
 
+/// Text as word search compares it: every letter in its lower case, in any alphabet,
+/// so that a word finds what holds it however either is capitalized.
+///
+/// SQLite can't do this itself: its LIKE, upper() and lower() fold only A to Z, so
+/// "über" did not find "Über" and "москва" did not find "Москва". Every connection
+/// is given this as the SQL function `fold` (see `conn`), and both sides of a word
+/// search go through it.
+///
+/// Greek's final sigma is made the ordinary one, so that a word folds the same
+/// wherever it stands: "ΟΔΟΣ" alone ends in the final form, inside "ΟΔΟΣΟΥ" it doesn't.
+///
+/// Lower case alone is not the whole of it. A few letters have no capital of their own
+/// and are written with two: "straße" is "STRASSE" in capitals, so the sharp s folds to
+/// "ss". The Turkish capital İ folds to a plain i, which is what "istanbul" is typed
+/// with. And the joined letters a page set in type can hold (ﬁ, ﬂ and their kin) fold
+/// to the letters they join.
+///
+/// What it does not do: an accent is part of a letter here, so "elan" does not find
+/// "élan", and a letter written as two characters (a plain e followed by an accent on
+/// its own) is not the same as the one written as a single character.
+pub(crate) fn fold(text: &str) -> String {
+    // Most of what is kept is plain English, where this is one pass over the bytes.
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        // A text with one accented word in it is still mostly plain letters.
+        if c.is_ascii() {
+            out.push(c.to_ascii_lowercase());
+            continue;
+        }
+        match c {
+            'ς' => out.push('σ'),
+            'ß' | 'ẞ' => out.push_str("ss"),
+            'İ' => out.push('i'),
+            'ﬀ' => out.push_str("ff"),
+            'ﬁ' => out.push_str("fi"),
+            'ﬂ' => out.push_str("fl"),
+            'ﬃ' => out.push_str("ffi"),
+            'ﬄ' => out.push_str("ffl"),
+            'ﬅ' | 'ﬆ' => out.push_str("st"),
+            // One letter at a time, so a capital sigma is the ordinary small one
+            // wherever it stands.
+            _ => out.extend(c.to_lowercase()),
+        }
+    }
+    out
+}
+
+/// The SQL that asks whether `text` holds any of `terms` words, bound as ?1 to ?terms.
+fn holds_any_sql(text: &str, terms: usize) -> String {
+    let words: Vec<String> = (1..=terms).map(|i| format!("?{i}")).collect();
+    format!("holds_any({text}, {})", words.join(", "))
+}
+
 /// The words of a text as word search compares them: lower case, split at anything
 /// that isn't a letter or digit (so `belief_loop_attack` is three words), single
 /// characters dropped.
@@ -237,6 +293,29 @@ impl DatabaseManager {
             .map_err(|e| format!("Failed to open database: {}", e))?;
         conn.busy_timeout(std::time::Duration::from_secs(30))
             .map_err(|e| format!("Failed to set timeout: {}", e))?;
+        // `holds_any(text, word, …)` in SQL: whether the text holds any of the words, in
+        // any capitals in every alphabet, which SQLite's own LIKE does only for A to Z.
+        // The words arrive folded already (see `fold`); the text is folded here, once
+        // for a row however many words are asked for. (As `fold(text) LIKE ?` once per
+        // word, the text was folded again for every word a row didn't hold, and three
+        // words took two and a half times as long as one. Measured now on 100,000
+        // memories of about 1.4 KB: 198 ms for one word, 226 ms for three.)
+        // A text or a word that isn't there (NULL) holds nothing and is held by nothing.
+        conn.create_scalar_function(
+            "holds_any",
+            -1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8 | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                use rusqlite::types::ValueRef;
+                let text_of = |i: usize| match ctx.get_raw(i) {
+                    ValueRef::Text(bytes) => std::str::from_utf8(bytes).ok(),
+                    _ => None,
+                };
+                let Some(text) = (ctx.len() > 0).then(|| text_of(0)).flatten() else { return Ok(false) };
+                let folded = fold(text);
+                Ok((1..ctx.len()).any(|i| text_of(i).is_some_and(|word| folded.contains(word))))
+            },
+        ).map_err(|e| format!("Failed to prepare word search: {}", e))?;
         Ok(conn)
     }
 
@@ -790,10 +869,8 @@ impl DatabaseManager {
         // holds a quote or a backslash escaped, so a term with one never matched.
         let text = "(COALESCE(json_extract(payload, '$.gist'), '') || char(10) ||
                      COALESCE(json_extract(payload, '$.content'), ''))";
-        let conditions: Vec<String> = (0..terms.len())
-            .map(|i| format!("{text} LIKE ?{} ESCAPE '\\'", i + 1))
-            .collect();
-        let where_clause = conditions.join(" OR ");
+        // Both sides folded (see `fold`): a term finds its word in any capitals.
+        let where_clause = holds_any_sql(text, terms.len());
         let limit_param = terms.len() + 1;
         let (wcond, wparams) = window.sql("created_at", limit_param + 1);
 
@@ -808,10 +885,9 @@ impl DatabaseManager {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(&sql).map_err(|e| format!("Query failed: {}", e))?;
 
-        // Bind search terms as %term% patterns (metacharacters escaped so a
-        // literal '%' or '_' in the query doesn't act as a wildcard), then limit
+        // The terms, folded, as they are: nothing in one is a wildcard. Then the limit.
         let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = terms.iter()
-            .map(|t| Box::new(format!("%{}%", escape_like(t))) as Box<dyn rusqlite::types::ToSql>)
+            .map(|t| Box::new(fold(t)) as Box<dyn rusqlite::types::ToSql>)
             .collect();
         params.push(Box::new(limit as i32));
         params.extend(wparams.into_iter().map(|p| Box::new(p) as Box<dyn rusqlite::types::ToSql>));
@@ -1215,10 +1291,7 @@ impl DatabaseManager {
         // What was kept, not the stored record (see keyword_search_in).
         let text = "(COALESCE(json_extract(m.payload, '$.gist'), '') || char(10) ||
                      COALESCE(json_extract(m.payload, '$.content'), ''))";
-        let conditions: Vec<String> = (0..terms.len())
-            .map(|i| format!("{text} LIKE ?{} ESCAPE '\\'", i + 1))
-            .collect();
-        let where_clause = conditions.join(" OR ");
+        let where_clause = holds_any_sql(text, terms.len());
         let limit_param = terms.len() + 1;
         let (wcond, wparams) = window.sql("m.created_at", limit_param + 1);
 
@@ -1237,7 +1310,7 @@ impl DatabaseManager {
         let mut stmt = conn.prepare(&sql).map_err(|e| format!("Query failed: {}", e))?;
 
         let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = terms.iter()
-            .map(|t| Box::new(format!("%{}%", escape_like(t))) as Box<dyn rusqlite::types::ToSql>)
+            .map(|t| Box::new(fold(t)) as Box<dyn rusqlite::types::ToSql>)
             .collect();
         params.push(Box::new(limit as i32));
         params.extend(wparams.into_iter().map(|p| Box::new(p) as Box<dyn rusqlite::types::ToSql>));
@@ -1286,12 +1359,60 @@ impl DatabaseManager {
         Ok(result)
     }
 
+    /// The newest `limit` memories, newest first, each with its words, read through one
+    /// connection: for a list that shows a few lines of each (a page of memories read
+    /// with [`DatabaseManager::page`] and then [`DatabaseManager::get_full_content`]
+    /// for each opens a connection for every memory). `before` leaves out what was kept
+    /// after that time and `from` what was kept before it; a memory kept in either
+    /// second is included. Words longer than `words` characters are cut there and end
+    /// in an ellipsis.
+    pub fn newest_with_words(
+        &self, limit: usize, before: Option<&str>, from: Option<&str>, words: usize,
+    ) -> Result<Vec<MemoryEntry>, String> {
+        let gist = gist_sql("payload", 200);
+        let content = content_sql("payload");
+        let conn = self.conn()?;
+        // One character more than is shown, so that a cut can be told from the whole.
+        let mut stmt = conn.prepare(&format!(
+            "SELECT memory_uuid, {gist} AS gist, created_at, parent_uuid, substr({content}, 1, ?2)
+             FROM memories
+             WHERE (?3 IS NULL OR created_at <= ?3) AND (?4 IS NULL OR created_at >= ?4)
+             ORDER BY created_at DESC, rowid DESC LIMIT ?1"
+        )).map_err(|e| format!("Query failed: {}", e))?;
+        let rows = stmt.query_map(rusqlite::params![limit as i64, words.saturating_add(1) as i64, before, from], |row| {
+            let uuid: String = row.get(0)?;
+            let parent: Option<String> = row.get(3)?;
+            let text: Option<String> = row.get(4)?;
+            Ok(MemoryEntry {
+                parent_uuid: parent.filter(|p| p != &uuid),
+                memory_uuid: uuid, gist: row.get(1)?, created_at: row.get(2)?,
+                content: text.map(|t| if t.chars().count() > words { t.chars().take(words).collect::<String>() + "…" } else { t }),
+                score: None, images: Vec::new(), images_unavailable: 0,
+            })
+        }).map_err(|e| format!("Query failed: {}", e))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
     pub fn get_full_content(&self, uuid: &str) -> Result<Option<String>, String> {
         let conn = self.conn()?;
         conn.query_row(
             &format!("SELECT {} FROM memories WHERE memory_uuid = ?1", content_sql("payload")),
             rusqlite::params![uuid], |row| row.get::<_, Option<String>>(0),
         ).optional().map(Option::flatten).map_err(|e| format!("Query failed: {}", e))
+    }
+
+    /// Give each of these its whole words, read through one connection: for a page of
+    /// memories. ([`DatabaseManager::get_full_content`] for each opens the file for every
+    /// memory, which was most of the wait when a folder was shown.) One that can't be
+    /// read is left without.
+    pub fn fill_words(&self, entries: &mut [MemoryEntry]) -> Result<(), String> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!("SELECT {} FROM memories WHERE memory_uuid = ?1", content_sql("payload")))
+            .map_err(|e| format!("Query failed: {}", e))?;
+        for e in entries {
+            e.content = stmt.query_row([&e.memory_uuid], |row| row.get::<_, Option<String>>(0)).ok().flatten();
+        }
+        Ok(())
     }
 
     /// What these results point onward to (search feature 4), read from the
@@ -1381,6 +1502,25 @@ impl DatabaseManager {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
         }).map_err(|e| format!("Query failed: {}", e))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    /// How many memories were kept on each day since `since` (a stored time), by this
+    /// computer's own days: [`DatabaseManager::daily_activity`] counts by UTC's.
+    pub fn kept_by_local_day(&self, since: &str) -> Result<Vec<(String, i64)>, String> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT date(created_at, 'localtime') AS day, COUNT(*) FROM memories
+             WHERE created_at >= ?1 AND day IS NOT NULL GROUP BY day ORDER BY day",
+        ).map_err(|e| format!("Query failed: {}", e))?;
+        let rows = stmt.query_map([since], |row| Ok((row.get(0)?, row.get(1)?))).map_err(|e| format!("Query failed: {}", e))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    /// How many memories were kept after `since` (a stored time).
+    pub fn kept_after(&self, since: &str) -> Result<i64, String> {
+        let conn = self.conn()?;
+        conn.query_row("SELECT COUNT(*) FROM memories WHERE created_at > ?1", [since], |row| row.get(0))
+            .map_err(|e| format!("Query failed: {}", e))
     }
 
     /// Timestamp of the most recent memory (ISO 8601 UTC), or None if empty.
@@ -2823,6 +2963,130 @@ mod tests {
             results.len(), 1,
             "'_' in the query should match literally, not act as a single-char wildcard"
         );
+    }
+
+    /// A word finds what holds it however either is capitalized, in any alphabet.
+    /// SQLite's LIKE folds only A to Z: before `fold`, each lower-case word here
+    /// whose capital is outside English found nothing.
+    #[test]
+    fn keyword_search_is_blind_to_case_in_every_alphabet() {
+        let (db, _dir) = fresh_db();
+        insert(&db, "Über den Wolken", None, None);
+        insert(&db, "Élan vital", None, None);
+        insert(&db, "Москва слезам не верит", None, None);
+        insert(&db, "ÅNGSTRÖM is a unit of length", None, None);
+        insert(&db, "ΟΔΟΣ ΑΘΗΝΑΣ", None, None);
+        insert(&db, "plain English Words", None, None);
+        for (word, found) in [
+            ("über", 1), ("ÜBER", 1), ("Über", 1),
+            ("élan", 1), ("ÉLAN", 1),
+            ("москва", 1), ("МОСКВА", 1),
+            ("ångström", 1), ("Ångström", 1),
+            // Greek's two small sigmas: the word alone ends in the final one.
+            ("οδος", 1), ("οδοσ", 1), ("ΑΘΗΝΑΣ", 1), ("αθηνας", 1),
+            ("english", 1), ("ENGLISH", 1), ("wolke", 1),
+            ("zebra", 0), ("зебра", 0),
+        ] {
+            assert_eq!(db.keyword_search(word, 10).unwrap().len(), found, "{word}");
+        }
+    }
+
+    /// The same for a memory with no vector yet, which only its words can find: kept
+    /// while the model could not be reached, it was lost to a lower-case search.
+    #[test]
+    fn a_memory_without_a_vector_is_found_by_its_words_in_any_case() {
+        let (db, _dir) = fresh_db();
+        db.keep_with_backend("Über den Wolken", "Über den Wolken", None, Some(&FailingBackend)).unwrap();
+        db.keep_with_backend("Москва слезам не верит", "Москва", None, Some(&FailingBackend)).unwrap();
+        db.keep_with_backend("Élan vital", "Élan vital", None, Some(&MockBackend)).unwrap();
+        let found = |q: &str| db.keyword_search_unembedded(q, &Window::all(), 10).unwrap().len();
+        assert_eq!(found("über"), 1);
+        assert_eq!(found("МОСКВА über"), 2);
+        assert_eq!(found("élan"), 0, "that one has its vector, and is found by meaning");
+    }
+
+    #[test]
+    fn folding_is_the_same_wherever_a_word_stands() {
+        assert_eq!(fold("Über ÉLAN Москва"), "über élan москва");
+        // The final sigma of a word alone, and the ordinary one inside a longer word.
+        assert_eq!(fold("ΟΔΟΣ"), "οδοσ");
+        assert!(fold("ΟΔΟΣΟΥ").contains(&fold("ΟΔΟΣ")));
+        assert_eq!(fold("οδός"), fold("ΟΔΌΣ"));
+        // What has no case is left as it is.
+        assert_eq!(fold("50% _off_ 東京 😀"), "50% _off_ 東京 😀");
+        // Plain English takes the short way, and comes out the same.
+        assert_eq!(fold("The Harbor SURVEY, v2"), "the harbor survey, v2");
+    }
+
+    /// Letters whose capitals are not one letter for one: the same word must fold the
+    /// same in either case.
+    #[test]
+    fn folding_knows_the_letters_that_capitals_spell_differently() {
+        assert_eq!(fold("Straße"), fold("STRASSE"));
+        assert_eq!(fold("STRAẞE"), "strasse");
+        assert_eq!(fold("İstanbul"), "istanbul");
+        assert_eq!(fold("the ﬁrst ﬂoor oﬃce"), "the first floor office");
+        // And what it leaves alone, so nobody takes it for more than it is: an accent is
+        // part of the letter, and a letter in two characters is not the one in one.
+        assert_ne!(fold("élan"), fold("elan"));
+        assert_ne!(fold("e\u{301}lan"), fold("élan"));
+    }
+
+    #[test]
+    fn word_search_finds_the_letters_that_capitals_spell_differently() {
+        let (db, _dir) = fresh_db();
+        insert(&db, "Die Hauptstraße ist gesperrt", Some("Straße"), None);
+        insert(&db, "A week in İstanbul", Some("trip"), None);
+        insert(&db, "nothing of either", Some("other"), None);
+        let found = |q: &str| db.keyword_search(q, 10).unwrap().len();
+        assert_eq!(found("HAUPTSTRASSE"), 1);
+        assert_eq!(found("hauptstraße"), 1);
+        assert_eq!(found("istanbul"), 1);
+        assert_eq!(found("İSTANBUL"), 1);
+        assert_eq!(found("istanbul hauptstrasse"), 2, "any of the words");
+        assert_eq!(found("ankara"), 0);
+    }
+
+    /// A page's words are the same read together as one at a time.
+    #[test]
+    fn a_pages_words_are_each_memorys_own() {
+        let (db, _dir) = fresh_db();
+        for i in 0..5 {
+            insert(&db, &format!("the words of {i}\nand a second line"), Some(&format!("gist {i}")), None);
+        }
+        let mut page = db.page(false, 0, 10).unwrap();
+        assert_eq!(page.len(), 5);
+        db.fill_words(&mut page).unwrap();
+        for e in &page {
+            assert!(e.content.is_some());
+            assert_eq!(e.content, db.get_full_content(&e.memory_uuid).unwrap());
+        }
+        page[0].memory_uuid = "not-there".into();
+        db.fill_words(&mut page).unwrap();
+        assert_eq!(page[0].content, None);
+        assert!(page[1].content.is_some());
+    }
+
+    /// The function the queries call: any of the words, each as it is.
+    #[test]
+    fn holds_any_takes_each_word_as_it_is() {
+        let (db, _dir) = fresh_db();
+        let conn = db.conn().unwrap();
+        let ask = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, bool>(0)).unwrap();
+        assert!(ask("SELECT holds_any('Über den Wolken', 'über')"));
+        assert!(ask("SELECT holds_any('Über den Wolken', 'nothing', 'wolken')"));
+        assert!(!ask("SELECT holds_any('Über den Wolken', 'nothing', 'either')"));
+        // The words come folded; one that isn't is simply not found.
+        assert!(!ask("SELECT holds_any('Über den Wolken', 'ÜBER')"));
+        // No wildcards: a percent sign or an underscore is itself.
+        assert!(!ask("SELECT holds_any('fifty off', '%')"));
+        assert!(!ask("SELECT holds_any('fifty off', 'f_fty')"));
+        assert!(ask("SELECT holds_any('50% off', '50%')"));
+        // Nothing there holds nothing, and is held by nothing.
+        assert!(!ask("SELECT holds_any(NULL, 'x')"));
+        assert!(!ask("SELECT holds_any('x', NULL)"));
+        assert!(!ask("SELECT holds_any('x')"));
+        assert!(!ask("SELECT holds_any()"));
     }
 
     #[test]

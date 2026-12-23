@@ -2,6 +2,7 @@
 // people really described their folders: what's here, what must not go here,
 // how to read it, when it ends.
 
+import { landOn } from '../whereabouts.js';
 import * as api from '../api.js';
 import * as su from '../stream-ui.js';
 
@@ -27,8 +28,8 @@ async function pickDirectory(title) {
   return open({ directory: true, multiple: false, title });
 }
 
-/** With no folder, makes a new one. */
-export function openFolderDialog(folder = null) {
+/** With no folder, makes a new one; `start` is a name and description to begin from, to be changed or not. */
+export function openFolderDialog(folder = null, start = {}) {
   // Known already, not waited for: two opens in quick succession would otherwise
   // finish in either order, and the older could draw over the newer.
   const autocorrect = api.autocorrectOn();
@@ -39,11 +40,11 @@ export function openFolderDialog(folder = null) {
     <h2 class="folder-form__title">${folder ? 'Edit folder' : 'New folder'}</h2>
     <label class="remember-field">
       <span class="remember-field__label">Name</span>
-      <input class="remember-field__input" name="name" maxlength="60" autocomplete="off" autocorrect="off" value="${su.esc(folder?.name || '')}">
+      <input class="remember-field__input" name="name" maxlength="60" autocomplete="off" autocorrect="off" value="${su.esc(folder?.name || start.name || '')}">
     </label>
     <label class="remember-field">
       <span class="remember-field__label">Description</span>
-      <textarea class="remember-field__textarea folder-form__description" name="description" autocorrect="off" rows="5" placeholder="${PROMPT}">${su.esc(folder?.description || '')}</textarea>
+      <textarea class="remember-field__textarea folder-form__description" name="description" autocorrect="off" rows="5" placeholder="${PROMPT}">${su.esc(folder?.description || start.description || '')}</textarea>
     </label>
     ${folder ? `<p class="folder-form__where">Location: <code>${su.esc(folder.location)}</code></p>` : ''}
     <div class="remember-status" aria-live="polite"></div>
@@ -98,7 +99,10 @@ export function openFolderDialog(folder = null) {
           }
         }
         await api.updateFolder(folder.uuid, name, description);
-      } else await api.createFolder(name, description);
+      } else {
+        await api.createFolder(name, description);
+        landOn(sessionStorage, 'recent'); // the window shows the folder just made
+      }
       location.reload();
     } catch (e) { fail(e); }
   });
@@ -129,7 +133,7 @@ export function openFolderDialog(folder = null) {
   archive?.addEventListener('click', async () => {
     if (!archive.dataset.armed) {
       archive.dataset.armed = '1';
-      archive.textContent = 'Archive: hide it, keep it';
+      archive.textContent = 'Archive: hide it, delete nothing';
       return;
     }
     try {

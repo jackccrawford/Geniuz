@@ -20,6 +20,8 @@ final class GeniuzUITestsLaunchTests: XCTestCase {
     @MainActor
     func testLaunch() throws {
         let app = XCUIApplication()
+        // As in GeniuzUITests: a copy that tests launch starts nothing of its own.
+        app.launchEnvironment["GENIUZ_STARTED_BY_TESTS"] = "1"
         app.launch()
 
         // Insert steps here to perform after app launch but before taking a screenshot,

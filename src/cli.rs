@@ -360,17 +360,17 @@ pub enum Command {
         json: bool,
     },
 
-    /// The terminal UI for browsing your memories (goes away in the next version)
+    /// The terminal UI, removed in 5.4.0: says what took its place
     #[command(
         hide = true,
-        after_help = "An interactive terminal app for navigating your memories.\nRequires an interactive terminal (refuses to launch from scripts/agents).\nIt goes away in the next version: the dashboard (geniuz dashboard) and recall do what it did."
+        after_help = "The terminal app was removed in 5.4.0. The dashboard (geniuz dashboard) shows your folders\nand memories, and geniuz recall reads them in a terminal."
     )]
     Tui,
 
     /// Launch the graphical dashboard app
     #[command(
         alias = "gui",
-        after_help = "Launches the Geniuz Dashboard window. The dashboard is the\ngraphical companion to the CLI: the same memories, in a window with\nyour folders in a sidebar, and pages for Memories, Keep, Find,\nStatus, Data & Export, and Settings.\n\nResolves the dashboard binary from known install locations per\nplatform. Errors with a helpful message if the dashboard isn't\ninstalled (e.g. CLI-only install via curl install.sh)."
+        after_help = "Launches the Geniuz Dashboard window. The dashboard is the\ngraphical companion to the CLI: the same memories, in a window with\nyour folders in a sidebar, what was kept lately, a box that finds in\nevery folder, and pages for Status, Data & export, and Settings.\n\nResolves the dashboard binary from known install locations per\nplatform. Errors with a helpful message if the dashboard isn't\ninstalled (e.g. CLI-only install via curl install.sh)."
     )]
     Dashboard,
 
@@ -504,7 +504,7 @@ pub enum FolderCommand {
         face: Option<String>,
     },
 
-    /// Change what a folder says about itself. Earlier wording is kept
+    /// Change what a folder says about itself. Earlier wording stays in its history
     Describe {
         /// Name or 8-character ID
         name: String,
@@ -535,19 +535,19 @@ pub enum FolderCommand {
         check: bool,
     },
 
-    /// Archive a folder: hide it and keep it. Nothing is deleted; `folder restore` brings it back
+    /// Archive a folder: hide it. Nothing is deleted; `folder restore` brings it back
     Archive {
         /// Name or 8-character ID
         name: String,
     },
 
-    /// Keep a folder at the top of every list
+    /// Put a folder first in `folder list`, and in what an AI is shown of a long list
     Pin {
         /// Name or 8-character ID
         name: String,
     },
 
-    /// Stop keeping a folder at the top
+    /// Put a folder back in its place in the list
     Unpin {
         /// Name or 8-character ID
         name: String,

@@ -210,3 +210,38 @@ fn the_memories_claude_will_find_are_counted_only_in_the_folder_claude_reads() {
     let said = out(&geniuz(&s, Some(&notes), &["mcp", "install", "--env", "GENIUZ_HOME="]));
     assert!(!said.contains(find_them), "{said}");
 }
+
+/// A config whose "mcpServers" is a list is not one Claude reads servers from. Install
+/// used to stop part-way on it; now it says why, changes nothing, and status says the same
+/// before anyone runs it.
+#[test]
+fn a_config_of_another_shape_is_said_and_left_as_it_is() {
+    let s = scratch();
+    data_dir(&s, ".geniuz");
+    let config = config_inside(&s, None);
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let odd = r#"{"mcpServers": ["Geniuz"], "theme": "dark"}"#;
+    std::fs::write(&config, odd).unwrap();
+    let why = r#"its "mcpServers" is a list, not servers by name"#;
+
+    let said = out(&geniuz(&s, None, &["mcp", "status"]));
+    assert!(said.contains(&format!("Geniuz: not installed, and 'geniuz mcp install' would leave this file as it is: {why}")), "{said}");
+    assert!(!said.contains("to add Geniuz to Claude Desktop"), "status suggests an install that would change nothing: {said}");
+
+    let o = geniuz(&s, None, &["mcp", "install"]);
+    let said = out(&o);
+    assert!(!o.status.success(), "{said}");
+    assert!(!said.contains("panicked"), "{said}");
+    assert!(said.contains("Couldn't add Geniuz to Claude Desktop's config:"), "{said}");
+    assert!(said.contains(&format!("{}: {why}, so nothing in it was changed", config.display())), "{said}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), odd);
+    let beside: Vec<_> = std::fs::read_dir(config.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(beside.len(), 1, "nothing is left beside the config: {beside:?}");
+
+    // Put right by hand, the same command adds the entry and keeps the rest.
+    std::fs::write(&config, r#"{"mcpServers": {}, "theme": "dark"}"#).unwrap();
+    let o = geniuz(&s, None, &["mcp", "install"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    assert!(v["mcpServers"]["Geniuz"]["command"].is_string() && v["theme"] == "dark", "{v}");
+}

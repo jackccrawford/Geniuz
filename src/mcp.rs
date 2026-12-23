@@ -2024,6 +2024,184 @@ mod tests {
         assert!(geniuz_entry(&json!([])).is_none());
     }
 
+    /// A config that is not of the shape Claude reads servers from is someone's file, and
+    /// an install leaves every byte of it. It used to stop the program on these, part-way.
+    #[test]
+    fn install_leaves_a_config_of_another_shape_as_it_is() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = tmp.path().join("claude_desktop_config.json");
+        for (odd, why) in [
+            (r#"[]"#, "the file holds a list, not settings by name"),
+            (r#"[{"mcpServers": {}}]"#, "the file holds a list, not settings by name"),
+            (r#""text""#, "the file holds text, not settings by name"),
+            (r#"3"#, "the file holds a number, not settings by name"),
+            (r#"true"#, "the file holds true or false, not settings by name"),
+            (r#"{"mcpServers": []}"#, r#"its "mcpServers" is a list, not servers by name"#),
+            (r#"{"mcpServers": "Geniuz"}"#, r#"its "mcpServers" is text, not servers by name"#),
+            (r#"{"mcpServers": 3, "theme": "dark"}"#, r#"its "mcpServers" is a number, not servers by name"#),
+            (r#"{"mcpServers": false}"#, r#"its "mcpServers" is true or false, not servers by name"#),
+        ] {
+            std::fs::write(&config, odd).unwrap();
+            let said = install_to_path(&config, PROGRAM, &env_of(&[("GENIUZ_HOME", &full("/data/notes"))]))
+                .err()
+                .unwrap_or_else(|| panic!("{odd} took an entry"));
+            assert_eq!(said, format!("{why}, so nothing in it was changed"), "{odd}");
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), odd, "not a byte of it is changed");
+            let beside: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+            assert_eq!(beside, vec![std::ffi::OsString::from("claude_desktop_config.json")], "{odd}");
+        }
+        // Nothing there is not another shape: the entry is written, beside what was there.
+        for (empty, kept) in [
+            (r#"null"#, None),
+            (r#"{}"#, None),
+            (r#"{"mcpServers": null}"#, None),
+            (r#"{"theme": "dark"}"#, Some("dark")),
+            (r#"{"mcpServers": {}, "theme": "dark"}"#, Some("dark")),
+        ] {
+            std::fs::write(&config, empty).unwrap();
+            install_to_path(&config, PROGRAM, &serde_json::Map::new()).unwrap_or_else(|e| panic!("{empty}: {e}"));
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+            assert_eq!(v["mcpServers"], json!({"Geniuz": {"command": PROGRAM, "args": ["mcp", "serve"]}}), "{empty}");
+            assert_eq!(v.get("theme").and_then(|t| t.as_str()), kept, "{empty}");
+        }
+    }
+
+    /// What status says of one config, as lines.
+    fn status_of(config: &Value) -> ConfigStatus {
+        config_status(config, std::path::Path::new("/default"), std::path::Path::new("/default"))
+    }
+
+    /// Status on a config that holds two spellings shows its own entry, whole: the program
+    /// and the data folder are never one entry's beside the other's.
+    #[test]
+    fn status_shows_one_entry_where_a_config_holds_two_spellings() {
+        let found = status_of(&json!({"mcpServers": {
+            "GENIUZ": {"command": "shout", "env": {"GENIUZ_HOME": full("/data/shout")}},
+            "Geniuz": {"command": "own"},
+        }}));
+        assert!(found.installed && found.takes_an_entry && !found.elsewhere);
+        assert_eq!(found.lines[..2], ["  Geniuz: installed".to_string(), "  Binary: own".to_string()]);
+        assert!(found.lines[2].starts_with("  Data folder: none is named in the entry"), "{:?}", found.lines);
+        assert!(!found.lines.iter().any(|l| l.contains("shout")), "{:?}", found.lines);
+
+        // Only another spelling: that entry, with its own data folder, which is not this
+        // command's.
+        let found = status_of(&json!({"mcpServers": {
+            "GENIUZ": {"command": "shout", "env": {"GENIUZ_HOME": full("/data/shout")}},
+            "other": {"command": "x", "env": {"GENIUZ_HOME": full("/data/other")}},
+        }}));
+        assert!(found.installed && found.elsewhere);
+        assert_eq!(found.lines[1], "  Binary: shout");
+        assert!(found.lines[2].starts_with(&format!("  Data folder: {}", full("/data/shout"))), "{:?}", found.lines);
+        assert!(!found.lines.iter().any(|l| l.contains("other")), "{:?}", found.lines);
+
+        // A program that is gone: broken, and said with its path.
+        let found = status_of(&json!({"mcpServers": {"Geniuz": {"command": "/no/such/geniuz"}}}));
+        assert!(!found.installed && found.takes_an_entry);
+        assert!(found.lines[0].starts_with("  Geniuz: broken"), "{:?}", found.lines);
+        assert_eq!(found.lines[1], "  Binary: /no/such/geniuz");
+    }
+
+    /// The program's name is read from Claude's config, so nothing a terminal would act
+    /// on reaches it, as with the data folder beside it.
+    #[test]
+    fn status_shows_the_program_with_nothing_a_terminal_acts_on() {
+        let found = status_of(&json!({"mcpServers": {"Geniuz": {"command": "geniuz\u{1b}[31mEVIL\u{7}"}}}));
+        let binary = found.lines.iter().find(|l| l.starts_with("  Binary: ")).expect("the program is shown");
+        assert!(binary.contains("geniuz") && binary.contains("EVIL"), "{binary:?}");
+        assert!(!binary.chars().any(|c| c.is_control()), "{binary:?}");
+    }
+
+    /// Where an install would leave the config alone, status says so and why, and doesn't
+    /// count the file as one an install can add Geniuz to.
+    #[test]
+    fn status_says_which_config_an_install_would_leave_alone() {
+        for (odd, why) in [
+            (json!({"mcpServers": []}), r#"its "mcpServers" is a list, not servers by name"#),
+            (json!(["Geniuz"]), "the file holds a list, not settings by name"),
+        ] {
+            let found = status_of(&odd);
+            assert!(!found.installed && !found.takes_an_entry, "{odd}");
+            assert_eq!(
+                found.lines,
+                [format!("  Geniuz: not installed, and 'geniuz mcp install' would leave this file as it is: {why}")],
+                "{odd}"
+            );
+        }
+        for plain in [json!({}), json!(null), json!({"mcpServers": null}), json!({"mcpServers": {"other": {"command": "x"}}})] {
+            let found = status_of(&plain);
+            assert!(!found.installed && found.takes_an_entry, "{plain}");
+            assert_eq!(found.lines, ["  Geniuz: not installed".to_string()], "{plain}");
+        }
+    }
+
+    /// Status over the places a config may be. An install writes wherever it can, so the
+    /// last line suggests one only where it has somewhere to write: a place with no
+    /// config yet counts, and a config it would leave alone does not.
+    #[test]
+    fn status_suggests_an_install_only_where_one_has_somewhere_to_write() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let at = |name: &str, body: Option<&str>| {
+            let path = tmp.path().join(name);
+            if let Some(body) = body {
+                std::fs::write(&path, body).unwrap();
+            }
+            path
+        };
+        let odd = at("odd.json", Some(r#"{"mcpServers": []}"#));
+        let unparsed = at("unparsed.json", Some("not json"));
+        let plain = at("plain.json", Some(r#"{"theme": "dark"}"#));
+        let absent = at("absent.json", None);
+        let dir = std::path::Path::new("/default");
+        let status = |paths: &[&std::path::PathBuf]| {
+            configs_status(&paths.iter().map(|p| (*p).clone()).collect::<Vec<_>>(), dir, dir)
+        };
+
+        let only_odd = status(&[&odd]);
+        assert!(only_odd.any_present && !only_odd.any_installed && !only_odd.can_add);
+        assert!(only_odd.lines[1].contains("would leave this file as it is"), "{:?}", only_odd.lines);
+
+        // The Windows case: one Claude's config is of another shape, the other has none yet.
+        let odd_and_absent = status(&[&odd, &absent]);
+        assert!(odd_and_absent.any_present && odd_and_absent.can_add, "the place with no config can take one");
+        assert_eq!(odd_and_absent.lines.last().unwrap(), &format!("Config: {} (not present)", absent.display()));
+
+        let only_unparsed = status(&[&unparsed]);
+        assert!(only_unparsed.any_present && !only_unparsed.can_add);
+        assert!(only_unparsed.lines[0].contains("(parse error: "), "{:?}", only_unparsed.lines);
+
+        let only_plain = status(&[&plain]);
+        assert!(only_plain.can_add && !only_plain.any_installed);
+        assert_eq!(only_plain.lines, [format!("Config: {}", plain.display()), "  Geniuz: not installed".to_string()]);
+
+        let only_absent = status(&[&absent]);
+        assert!(!only_absent.any_present && only_absent.can_add);
+    }
+
+    /// A config that was there and couldn't take the entry is a Claude without Geniuz,
+    /// and is never filed under "usually fine".
+    #[test]
+    fn install_says_which_claude_does_not_have_geniuz() {
+        let left = vec![r#"C:\Store\claude_desktop_config.json: its "mcpServers" is a list, not servers by name, so nothing in it was changed"#.to_string()];
+        let unmade = vec!["/nowhere/claude_desktop_config.json: mkdir failed: Permission denied".to_string()];
+
+        let said = not_written_lines(&left, &[]);
+        assert_eq!(said.len(), 3, "{said:?}");
+        assert!(said[1].contains("Geniuz was NOT added") && said[1].contains("does not have Geniuz"), "{said:?}");
+        assert_eq!(said[2], format!("    {}", left[0]));
+        assert!(!said.iter().any(|l| l.contains("usually fine")), "{said:?}");
+
+        let said = not_written_lines(&[], &unmade);
+        assert!(said[1].contains("usually fine") && said[2].ends_with("Permission denied"), "{said:?}");
+        assert!(!said.iter().any(|l| l.contains("NOT added")), "{said:?}");
+
+        let said = not_written_lines(&left, &unmade);
+        let not_added = said.iter().position(|l| l.contains("NOT added")).unwrap();
+        let fine = said.iter().position(|l| l.contains("usually fine")).unwrap();
+        assert!(not_added < fine, "what matters is said first: {said:?}");
+        assert!(not_written_lines(&[], &[]).is_empty());
+    }
+
     /// The config is replaced by a rename, which mustn't put a file where a person keeps
     /// a link, nor open up a file only its owner could read.
     #[cfg(unix)]
@@ -2993,20 +3171,25 @@ Drag Geniuz to Applications, open it from there, and run this again.".to_string(
     let env_map = parse_env_args(env_args)?;
     let paths = config_paths();
     let mut written: Vec<(std::path::PathBuf, EntryEnv)> = Vec::new();
-    let mut errors = Vec::new();
+    // A config that is there and couldn't take the entry, and a place where none could
+    // be made: the first is a Claude without Geniuz, the second usually no Claude at all.
+    let mut not_added = Vec::new();
+    let mut not_made = Vec::new();
     let given_home = env_map.keys().any(|name| same_env_name(name, "GENIUZ_HOME", cfg!(windows)));
 
     for config_file in &paths {
+        let was_there = std::fs::symlink_metadata(config_file).is_ok();
         match install_to_path(config_file, &binary, &env_map) {
             Ok(entry) => written.push((config_file.clone(), entry)),
-            Err(e) => errors.push(format!("{}: {}", config_file.display(), e)),
+            Err(e) if was_there => not_added.push(format!("{}: {}", config_file.display(), e)),
+            Err(e) => not_made.push(format!("{}: {}", config_file.display(), e)),
         }
     }
 
     if written.is_empty() {
         return Err(format!(
-            "Couldn't install the MCP config: no writable location:\n  {}",
-            errors.join("\n  ")
+            "Couldn't add Geniuz to Claude Desktop's config:\n  {}",
+            not_added.iter().chain(&not_made).cloned().collect::<Vec<_>>().join("\n  ")
         ));
     }
 
@@ -3036,13 +3219,7 @@ Drag Geniuz to Applications, open it from there, and run this again.".to_string(
     lines.push("  Restart Claude Desktop to activate.".to_string());
     lines.push("  Your Claude will have: keep, recall, folders, story, welcome".to_string());
 
-    if !errors.is_empty() {
-        lines.push(String::new());
-        lines.push("  Note: some locations were not writable (this is usually fine):".to_string());
-        for e in &errors {
-            lines.push(format!("    {}", e));
-        }
-    }
+    lines.extend(not_written_lines(&not_added, &not_made));
 
     // The folder Claude will use when it names none. Claude starts Geniuz with no
     // -f, no GENIUZ_DB and not from this directory, so only the default applies:
@@ -3070,6 +3247,26 @@ Drag Geniuz to Applications, open it from there, and run this again.".to_string(
     }
 
     Ok(lines.join("\n"))
+}
+
+/// What an install that wrote one config says of the others. A config that was there and
+/// couldn't take the entry belongs to a Claude that now has no Geniuz, and that is said
+/// as it is: it used to stand under "not writable (this is usually fine)", below a line
+/// that said Geniuz was installed. A place where no config could be made is usually a
+/// Claude that isn't installed that way, and is still said as fine.
+fn not_written_lines(not_added: &[String], not_made: &[String]) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !not_added.is_empty() {
+        lines.push(String::new());
+        lines.push("  Geniuz was NOT added to these. A Claude that reads one of them does not have Geniuz:".to_string());
+        lines.extend(not_added.iter().map(|e| format!("    {}", e)));
+    }
+    if !not_made.is_empty() {
+        lines.push(String::new());
+        lines.push("  Note: no config could be made at these locations (this is usually fine):".to_string());
+        lines.extend(not_made.iter().map(|e| format!("    {}", e)));
+    }
+    lines
 }
 
 /// What an install left in the Geniuz entry of one config.
@@ -3217,10 +3414,6 @@ fn install_to_path(
         serde_json::json!({})
     };
 
-    if config.get("mcpServers").is_none() {
-        config["mcpServers"] = serde_json::json!({});
-    }
-
     // What the entry already here hands Geniuz when Claude starts it: the data folder the
     // Windows installer wrote, or anything a person added. An install that names no --env
     // keeps it. It used to write the entry without it, so the entry no longer told Claude
@@ -3234,16 +3427,50 @@ fn install_to_path(
     if !written.env.is_empty() {
         entry["env"] = serde_json::Value::Object(written.env.clone());
     }
-    if let Some(servers) = config["mcpServers"].as_object_mut() {
-        servers.retain(|key, _| !is_server_key(key));
-    }
-    config["mcpServers"][SERVER_KEY] = entry;
+    let servers = servers_in(&mut config)
+        .map_err(|why| format!("{}, so nothing in it was changed", why))?;
+    servers.retain(|key, _| !is_server_key(key));
+    servers.insert(SERVER_KEY.to_string(), entry);
 
     let formatted = serde_json::to_string_pretty(&config)
         .map_err(|e| format!("serialize failed: {}", e))?;
     replace_config(config_file, &formatted)
         .map_err(|e| format!("write failed: {}", e))?;
     Ok(written)
+}
+
+/// What a value in Claude's config is, in a word, for saying why a file was left alone.
+fn kind(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "empty",
+        serde_json::Value::Bool(_) => "true or false",
+        serde_json::Value::Number(_) => "a number",
+        serde_json::Value::String(_) => "text",
+        serde_json::Value::Array(_) => "a list",
+        serde_json::Value::Object(_) => "settings by name",
+    }
+}
+
+/// The servers a Claude Desktop config names, to write Geniuz's entry among them: made
+/// where the config has none, or has `null` there. A config that is a list, or whose
+/// "mcpServers" is one, is not a file Claude reads servers from, and what it holds is
+/// someone's: the answer is why it can't be used, and nothing is replaced. Indexing such a
+/// value to write into it stops the program, which is what install used to do.
+fn servers_in(config: &mut serde_json::Value) -> Result<&mut serde_json::Map<String, serde_json::Value>, String> {
+    if config.is_null() {
+        *config = serde_json::json!({});
+    }
+    let what = kind(config);
+    let Some(top) = config.as_object_mut() else {
+        return Err(format!("the file holds {}, not settings by name", what));
+    };
+    let servers = top.entry("mcpServers").or_insert(serde_json::Value::Null);
+    if servers.is_null() {
+        *servers = serde_json::json!({});
+    }
+    let what = kind(servers);
+    servers.as_object_mut()
+        .ok_or_else(|| format!("its \"mcpServers\" is {}, not servers by name", what))
 }
 
 /// The `env` block of the Geniuz entry in a Claude Desktop config, or nothing. The entry
@@ -3391,67 +3618,8 @@ fn config_target(config_file: &std::path::Path) -> std::path::PathBuf {
 
 pub fn status() -> Result<String, String> {
     let paths = config_paths();
-    let mut lines = Vec::new();
-    let mut any_installed = false;
-    let mut any_present = false;
-    // Whether an entry gives Claude a data directory other than this command's own.
-    let mut elsewhere = false;
-
-    for config_file in &paths {
-        if !config_file.exists() {
-            lines.push(format!("Config: {} (not present)", config_file.display()));
-            continue;
-        }
-        any_present = true;
-
-        let content = match std::fs::read_to_string(config_file) {
-            Ok(c) => c,
-            Err(e) => {
-                lines.push(format!("Config: {} (read error: {})", config_file.display(), e));
-                continue;
-            }
-        };
-        let config: serde_json::Value = match serde_json::from_str(&content) {
-            Ok(v) => v,
-            Err(e) => {
-                lines.push(format!("Config: {} (parse error: {})", config_file.display(), e));
-                continue;
-            }
-        };
-
-        let entry = geniuz_entry(&config);
-        let command = entry.and_then(|e| e.get("command")).and_then(|c| c.as_str());
-        // A path that's gone means Claude can't start Geniuz, whatever the config says.
-        let missing = command.is_some_and(|c| c.contains('/') && !std::path::Path::new(c).exists());
-        let installed = entry.is_some() && !missing;
-        if installed { any_installed = true; }
-
-        lines.push(format!("Config: {}", config_file.display()));
-        let state = if installed {
-            "installed"
-        } else if missing {
-            "broken: its program is gone. Run 'geniuz mcp install' to repair it"
-        } else {
-            "not installed"
-        };
-        lines.push(format!("  Geniuz: {}", state));
-        if let Some(cmd) = command {
-            lines.push(format!("  Binary: {}", cmd));
-        }
-        // The data folder Claude's Geniuz is given, where the entry names one: it is the
-        // folder Claude reads, whatever this shell's own GENIUZ_HOME says.
-        let env = entry_env(&config);
-        if entry.is_some() {
-            for line in status_data_folder_lines(&env, &geniuz::default_data_dir()) {
-                lines.push(format!("  {}", line));
-            }
-        }
-        // An entry that names none gives Claude the default directory, which is another
-        // one too where this shell's GENIUZ_HOME is set.
-        if entry.is_some() && claude_data_dir(&env, &geniuz::default_data_dir()) != geniuz::data_dir() {
-            elsewhere = true;
-        }
-    }
+    let ConfigsStatus { mut lines, any_present, any_installed, elsewhere, can_add } =
+        configs_status(&paths, &geniuz::default_data_dir(), &geniuz::data_dir());
 
     if !any_present {
         return Ok(format!(
@@ -3506,10 +3674,115 @@ pub fn status() -> Result<String, String> {
         ));
     }
 
-    if !any_installed {
+    if !any_installed && can_add {
         lines.push(String::new());
         lines.push("Run 'geniuz mcp install' to add Geniuz to Claude Desktop.".to_string());
     }
 
     Ok(lines.join("\n"))
+}
+
+/// What `mcp status` found in the places Claude Desktop keeps its config.
+struct ConfigsStatus {
+    /// What it says of each, in order.
+    lines: Vec<String>,
+    /// A config is there, readable or not.
+    any_present: bool,
+    /// Geniuz has an entry in one of them whose program Claude can start.
+    any_installed: bool,
+    /// An entry gives Claude a data directory other than this command's own.
+    elsewhere: bool,
+    /// An install has a config to write to: a place with none yet, or a config of the
+    /// shape Claude reads. Where it has none, status doesn't end by suggesting one.
+    can_add: bool,
+}
+
+/// Read each place a config may be, and say what is there. `default` is the data
+/// directory Geniuz uses when none is named, and `this` is this command's own.
+fn configs_status(paths: &[std::path::PathBuf], default: &std::path::Path, this: &std::path::Path) -> ConfigsStatus {
+    let mut all = ConfigsStatus { lines: Vec::new(), any_present: false, any_installed: false, elsewhere: false, can_add: false };
+    for config_file in paths {
+        if !config_file.exists() {
+            all.lines.push(format!("Config: {} (not present)", config_file.display()));
+            all.can_add = true;
+            continue;
+        }
+        all.any_present = true;
+
+        let content = match std::fs::read_to_string(config_file) {
+            Ok(c) => c,
+            Err(e) => {
+                all.lines.push(format!("Config: {} (read error: {})", config_file.display(), e));
+                continue;
+            }
+        };
+        let config: serde_json::Value = match serde_json::from_str(&content) {
+            Ok(v) => v,
+            Err(e) => {
+                all.lines.push(format!("Config: {} (parse error: {})", config_file.display(), e));
+                continue;
+            }
+        };
+
+        all.lines.push(format!("Config: {}", config_file.display()));
+        let found = config_status(&config, default, this);
+        all.lines.extend(found.lines);
+        all.any_installed |= found.installed;
+        all.elsewhere |= found.elsewhere;
+        all.can_add |= found.takes_an_entry;
+    }
+    all
+}
+
+/// What `mcp status` found in one config it could read.
+struct ConfigStatus {
+    /// What it says of the config, under the line that names the file.
+    lines: Vec<String>,
+    /// Geniuz has an entry there whose program Claude can start.
+    installed: bool,
+    /// That entry gives Claude a data directory other than this command's own.
+    elsewhere: bool,
+    /// An install could write Geniuz's entry into this config.
+    takes_an_entry: bool,
+}
+
+/// What `mcp status` says of one Claude Desktop config: whether Geniuz is in it, the
+/// program and the data folder its entry names, and, where the file is not of the shape
+/// Claude reads servers from, that an install would leave it as it is. `default` is the
+/// data directory Geniuz uses when none is named, and `this` is this command's own.
+fn config_status(config: &serde_json::Value, default: &std::path::Path, this: &std::path::Path) -> ConfigStatus {
+    let mut lines = Vec::new();
+    let entry = geniuz_entry(config);
+    let command = entry.and_then(|e| e.get("command")).and_then(|c| c.as_str());
+    // A path that's gone means Claude can't start Geniuz, whatever the config says.
+    let missing = command.is_some_and(|c| c.contains('/') && !std::path::Path::new(c).exists());
+    let installed = entry.is_some() && !missing;
+    // The same question install asks, of a copy: the config itself is only read here.
+    let odd = servers_in(&mut config.clone()).err();
+
+    let state = if installed {
+        "installed".to_string()
+    } else if missing {
+        "broken: its program is gone. Run 'geniuz mcp install' to repair it".to_string()
+    } else if let Some(why) = &odd {
+        format!("not installed, and 'geniuz mcp install' would leave this file as it is: {}", why)
+    } else {
+        "not installed".to_string()
+    };
+    lines.push(format!("  Geniuz: {}", state));
+    if let Some(cmd) = command {
+        lines.push(format!("  Binary: {}", shown(cmd)));
+    }
+    // The data folder Claude's Geniuz is given, where the entry names one: it is the
+    // folder Claude reads, whatever this shell's own GENIUZ_HOME says.
+    let env = entry_env(config);
+    if entry.is_some() {
+        for line in status_data_folder_lines(&env, default) {
+            lines.push(format!("  {}", line));
+        }
+    }
+    // An entry that names none gives Claude the default directory, which is another
+    // one too where this shell's GENIUZ_HOME is set.
+    let elsewhere = entry.is_some() && claude_data_dir(&env, default) != this;
+    ConfigStatus { lines, installed, elsewhere, takes_an_entry: odd.is_none() }
 }

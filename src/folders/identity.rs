@@ -127,6 +127,7 @@ pub(super) fn identity_from(conn: &Connection, db: &Path) -> Option<Folder> {
         name: on_one_line(&get_meta(conn, KEY_NAME).unwrap_or_else(|| uuid.chars().take(SHORT_ID).collect())),
         description: as_shown(&get_meta(conn, KEY_DESCRIPTION).unwrap_or_default().replace("\r\n", "\n"), &['\n', '\t']),
         face: on_one_line(&get_meta(conn, KEY_FACE).unwrap_or_default()),
+        tint: shown_tint(&get_meta(conn, KEY_TINT).unwrap_or_default()),
         created: get_meta(conn, KEY_CREATED).unwrap_or_default(),
         uuid,
         db_path: db.to_path_buf(),
