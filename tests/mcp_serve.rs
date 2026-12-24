@@ -23,8 +23,13 @@ fn make_my_memory(home: &std::path::Path) {
 /// is not in the data directory, and on Linux its socket may be under XDG_RUNTIME_DIR, so
 /// it gets a name of its own), no embedding service.
 fn mcp_server(home: &Path, models: &Path) -> Command {
+    geniuz_here(&["mcp", "serve"], home, models)
+}
+
+/// Any command, kept to itself in the same way.
+fn geniuz_here(args: &[&str], home: &Path, models: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_geniuz"));
-    c.args(["mcp", "serve"])
+    c.args(args)
         .env("GENIUZ_HOME", home)
         .env("GENIUZ_MODELS_PATH", models)
         .env("GENIUZ_EMBED_SOCKET", format!("mcp-serve-test-{}", std::process::id()))
@@ -107,8 +112,7 @@ fn the_server_answers_before_it_loads_the_search_model() {
         }
     }
     assert!(fetched, "the keep didn't fetch it");
-    // Once the fetch has ended, the next keep builds the model from what it left, with no
-    // download of its own: here, none at all.
+    // Soon after a fetch that failed, the next keep doesn't begin another.
     writeln!(stdin, "{}", r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"keep","arguments":{"folder":"My memory","content":"a second memory","gist":"second"}}}"#).unwrap();
     drop(stdin);
     let out = server.wait_with_output().unwrap();
@@ -116,7 +120,6 @@ fn the_server_answers_before_it_loads_the_search_model() {
     assert!(stdout.contains(r#""id":4"#) && stdout.contains(r#""id":5"#), "{stdout}");
     assert_eq!(stdout.matches(r#""isError":false"#).count(), 2, "{stdout}");
     let rest: Vec<String> = said.iter().collect();
-    assert!(rest.iter().any(|l| l.contains("Embedding backend unavailable")), "the second keep didn't build it: {rest:?}");
     assert!(!rest.iter().any(|l| l.contains("couldn't be fetched")), "the second keep fetched it again: {rest:?}");
 }
 
@@ -197,9 +200,10 @@ fn a_keep_does_not_wait_for_the_search_model_to_be_fetched() {
 /// A server here never reaches the search helper of the person running the tests. On
 /// Linux that helper listens under XDG_RUNTIME_DIR, and on Windows on a pipe named for
 /// the user, wherever the data directory is. A stand-in listens where the person's
-/// would, and a keep is made that asks for the helper: the model's files are here, so
-/// nothing is fetched, but they aren't the model's and can't be set aside (their folder
-/// can't be written to), so no model loads.
+/// would, and a keep is made that asks for the helper, in the surroundings the server is
+/// given. It is made on the command line: the server asks for the helper only where the
+/// model is here and won't load, and these tests have no model. The files in its place
+/// can't be set aside (their folder can't be written to), so nothing is fetched.
 #[cfg(unix)]
 #[test]
 fn a_server_here_never_reaches_the_persons_search_helper() {
@@ -234,16 +238,11 @@ fn a_server_here_never_reaches_the_persons_search_helper() {
     // As a Linux desktop session sets it for everything the person runs, cargo test too.
     // (Rust's own lock makes this safe beside the other tests' servers starting.)
     std::env::set_var("XDG_RUNTIME_DIR", run.path());
-    let mut server = through_proxy(mcp_server(home.path(), &models), "http://127.0.0.1:9").spawn().unwrap();
-    let mut stdin = server.stdin.take().unwrap();
-    writeln!(stdin, "{}", r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#).unwrap();
-    writeln!(stdin, "{}", r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"keep","arguments":{"folder":"My memory","content":"a first memory","gist":"first"}}}"#).unwrap();
-    drop(stdin);
-    let out = server.wait_with_output().unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let keep = ["keep", "-f", "My memory", "-c", "a first memory", "-g", "first"];
+    let out = through_proxy(geniuz_here(&keep, home.path(), &models), "http://127.0.0.1:9").output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stdout.contains(r#""id":2"#) && stdout.contains(r#""isError":false"#), "{stdout}");
-    // The server's own try, then the keep's, which asks the helper first.
-    assert_eq!(stderr.matches("couldn't load").count(), 2, "the keep never asked for the helper: {stderr}");
+    assert!(out.status.success(), "{stderr}");
+    // The helper is asked first, then the model, and only then is it said to be missing.
+    assert!(String::from_utf8_lossy(&out.stdout).contains("once the search model is here"), "the keep never came to ask: {stderr}");
     assert!(helper.accept().is_err(), "the keep reached the helper under XDG_RUNTIME_DIR");
 }

@@ -7,14 +7,61 @@ use std::path::Path;
 use crate::window::Window;
 
 /// What a search of a folder with no embeddings says, if anything. An empty folder has
-/// nothing to prepare, so there is nothing to say; and where the search engine can't
-/// run, a backfill is not advised: it can't work.
-fn backfill_hint(memories: usize, engine_cannot_run: impl FnOnce() -> bool) -> Option<&'static str> {
-    (memories > 0 && !engine_cannot_run()).then_some("No embedding cache. Run: geniuz backfill")
+/// nothing to prepare, so there is nothing to say; and where the search engine can't run,
+/// or the model isn't here yet, that is what is said, by the search itself.
+fn backfill_hint(memories: usize, a_backfill_cannot_help: impl FnOnce() -> bool) -> Option<&'static str> {
+    (memories > 0 && !a_backfill_cannot_help()).then_some("Nothing here is embedded yet, so this goes by words. Later searches embed it, or 'geniuz backfill' now.")
 }
 
 pub struct DatabaseManager {
     pub db_path: String,
+}
+
+/// What a search found, and how the question was read.
+pub struct Searched {
+    pub entries: Vec<MemoryEntry>,
+    /// True where only the question's words could be looked for: nothing here has a
+    /// vector, or no model could read the question. A caller says how it searched, and
+    /// a list found by words is not one found by meaning.
+    pub by_words: bool,
+    /// True where nothing found is close to what was asked: see [`CLOSE`].
+    pub none_close: bool,
+}
+
+/// Below this score a search's best result is said not to be close to what was asked.
+/// A search ranks every memory, so it always has a nearest one, however far it is.
+///
+/// Measured on 24 Dec 2026 on a copy of 271 real folders (27,296 memories). Asked in the
+/// folder that holds the answer, a search said that none is close 3 times of 226, all in
+/// folders of one or two memories (see [`CLOSE_OF_FEW`]). Asked in a folder that holds
+/// none, it said so 588 times of 858. A second set, made by someone else, gave 0 wrong of
+/// 195 at this level, and 7 at 0.40.
+///
+/// So it is right when it speaks, and its silence means nothing: the more memories there
+/// are, the nearer the nearest is to anything, and a memory on the same subject that does
+/// not hold the answer scores nearly as one that does. Over all 271 folders together no
+/// question scored under 0.30, answered or not, and one of 100 unanswered under this.
+pub const CLOSE: f32 = 0.35;
+
+/// The same, among fewer than four memories. There the one right answer has none beside
+/// it that may score higher, and was more often far by this measure: 0.35 was wrong 5
+/// times of 37 here, 0.30 3 times.
+const CLOSE_OF_FEW: f32 = 0.30;
+
+/// The level for a search that scored this many memories.
+fn close_among(memories: usize) -> f32 {
+    if memories < 4 { CLOSE_OF_FEW } else { CLOSE }
+}
+
+impl Searched {
+    /// The line that says so, for these results.
+    pub fn none_close_line(entries: &[&MemoryEntry]) -> String {
+        let nearest = entries.iter().filter_map(|e| e.score).fold(f32::MIN, f32::max);
+        match entries.len() {
+            1 => format!("This one isn't close to what was asked (it scores {:.3}).", nearest),
+            _ => format!("None of these is close to what was asked (the nearest scores {:.3}).", nearest),
+        }
+    }
 }
 
 /// Escape SQLite LIKE metacharacters (`%`, `_`, and the escape char itself)
@@ -68,8 +115,57 @@ const WORD_SHARE: f32 = 0.5;
 /// found by its words meanwhile, and made again by backfill.
 const VECTOR_BYTES: usize = crate::embedding::EMBEDDING_DIM * 4;
 
+/// The SQL that asks whether `column` holds a vector search can use. One put in by
+/// another program as text can have the right length, and search can't read it.
+fn usable_sql(column: &str) -> String {
+    format!("(typeof({column}) = 'blob' AND length({column}) = {VECTOR_BYTES})")
+}
+
+/// How long a write waits for another program's to finish.
+const LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long a search waits for that to store a vector it has made on the way.
+const FILL_LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Where the vectors of a memory's words are, and those of its gist.
+const WORDS: &str = "memory_embeddings";
+const GISTS: &str = "memory_gist_embeddings";
+
+/// The note in `embedding_meta` that a folder holds vectors an embedding service made.
+/// Two models put the same words in different places, so a score between one's vector and
+/// the other's says little: such a folder is searched all the same, and its scores are
+/// not judged (see [`CLOSE`]). Any Geniuz reads and carries the row along; those before
+/// 5.4.2 wrote none.
+const OF_A_SERVICE: &str = "service_vectors";
+
+/// Whether a folder says that it holds such vectors.
+fn holds_a_service_s(conn: &Connection) -> bool {
+    conn.query_row("SELECT 1 FROM embedding_meta WHERE key = ?1", [OF_A_SERVICE], |_| Ok(())).is_ok()
+}
+
+/// Store a memory's vector, made by the backend called `by`. One of the wrong size is refused here, by whatever road it
+/// comes: every search would pass it over, while the keep had said the memory is embedded.
+fn store_vector(conn: &Connection, table: &str, uuid: &str, embedding: &[f32], by: &str) -> Result<(), String> {
+    if embedding.len() != crate::embedding::EMBEDDING_DIM {
+        return Err(format!("a vector of {} numbers where {} are expected", embedding.len(), crate::embedding::EMBEDDING_DIM));
+    }
+    // The note first: one without the vector does no harm, and the reverse would.
+    if by == crate::embedding::SERVICE {
+        conn.execute("INSERT OR IGNORE INTO embedding_meta (key, value) VALUES (?1, 'yes')", [OF_A_SERVICE])
+            .map_err(|e| format!("Cache write failed: {}", e))?;
+    }
+    conn.execute(
+        &format!("INSERT OR REPLACE INTO {table} (memory_uuid, embedding) VALUES (?1, ?2)"),
+        rusqlite::params![uuid, crate::embedding::embedding_to_blob(embedding)],
+    ).map_err(|e| format!("Cache write failed: {}", e))?;
+    Ok(())
+}
+
 /// How many memories are asked about in one query: SQLite takes 32,766 values at most.
 const AT_ONCE: usize = 10_000;
+
+/// The most time one search spends making vectors for memories that have none.
+pub const FILL_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// The most time one search spends making gist vectors for older memories.
 const GIST_FILL_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -292,10 +388,15 @@ impl DatabaseManager {
     }
 
     fn conn(&self) -> Result<Connection, String> {
+        self.conn_waiting(LOCK_PATIENCE)
+    }
+
+    /// A connection that waits this long for another program's write to finish.
+    fn conn_waiting(&self, patience: std::time::Duration) -> Result<Connection, String> {
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(&self.db_path, flags)
             .map_err(|e| format!("Failed to open database: {}", e))?;
-        conn.busy_timeout(std::time::Duration::from_secs(30))
+        conn.busy_timeout(patience)
             .map_err(|e| format!("Failed to set timeout: {}", e))?;
         // `holds_any(text, word, …)` in SQL: whether the text holds any of the words, in
         // any capitals in every alphabet, which SQLite's own LIKE does only for A to Z.
@@ -328,7 +429,8 @@ impl DatabaseManager {
     // =========================================================================
 
     /// Keep a memory, with its gist and an optional parent. Returns its short UUID.
-    /// Embeds content inline if no backend is provided (creates one per call).
+    /// It is written first and embedded after. With no backend given, one is loaded for
+    /// it, or, while the model isn't on this computer, fetched beside the caller's work.
     /// Its time is the moment it's kept: nobody chooses it (Jack, 8 Nov: "if an agent
     /// wants to say something about the past, they may do so in gist and content, but
     /// not in created_at"). Order matters more than the time.
@@ -370,6 +472,73 @@ impl DatabaseManager {
         &self, content: &str, gist: &str, parent: Option<&str>,
         created_at: Option<&str>,
         backend: Option<&dyn crate::embedding::EmbeddingBackend>,
+        attach: &[Attach],
+    ) -> Result<KeepResult, String> {
+        let mut kept = self.write_memory(content, gist, parent, created_at, attach)?;
+        self.embed_kept(&mut kept, content, gist, backend);
+        // With no backend given, whoever keeps leaves the vectors to Geniuz.
+        // A service that stood in this time doesn't stop the model from being fetched.
+        if backend.is_none() && crate::embedding::waiting_for_model() {
+            crate::later::when_the_model_is_here((!kept.embedded).then_some(self.db_path.as_str()));
+        }
+        Ok(kept)
+    }
+
+    /// Write a memory, and nothing else: its words, its images and its place in a thread
+    /// are in the file when this returns. Its vectors come after, from
+    /// [`Self::embed_kept`]: they can wait on a model loading, a network or another
+    /// program, and a memory must never be lost to any of those. Whatever ends the
+    /// program between the two leaves a memory without vectors, which is found by its
+    /// words, and given them by a later search or by backfill.
+    pub fn keep_words(
+        &self, content: &str, gist: &str, parent: Option<&str>, attach: &[Attach],
+    ) -> Result<KeepResult, String> {
+        self.write_memory(content, gist, parent, None, attach)
+    }
+
+    /// Give a memory just written its vectors, and note in `kept` how that went. Nothing
+    /// that goes wrong here is an error: the memory is kept.
+    pub fn embed_kept(
+        &self, kept: &mut KeepResult, content: &str, gist: &str,
+        backend: Option<&dyn crate::embedding::EmbeddingBackend>,
+    ) {
+        // The gist gets a vector of its own: search scores a memory by whichever of
+        // the two is closer to the query. Without the body's vector there is none.
+        let gist_text = crate::embedding::gist_text(gist.trim());
+        // A model that loaded and refused the body says why, and is kept to be said.
+        let mut by = "";
+        let (body, gist, why) = match backend {
+            // The model not here yet: kept without, as when none loads.
+            Some(b) if !b.embeds() => (None, None, None),
+            Some(b) => match b.embed(content) {
+                Ok(v) => { by = b.name(); (Some(v), b.embed(&gist_text).ok(), None) }
+                Err(e) => (None, None, Some(e)),
+            },
+            None => {
+                let (body, gist, why, service) = crate::embedding::embed_pair(content, &gist_text);
+                if service { by = crate::embedding::SERVICE; }
+                (body, gist, why)
+            }
+        };
+        kept.why_not_embedded = why;
+        if let Some(body) = body {
+            if body.len() != crate::embedding::EMBEDDING_DIM {
+                kept.why_not_embedded = Some(format!("it answered with {} numbers where {} are expected", body.len(), crate::embedding::EMBEDDING_DIM));
+            }
+            let store = |table, vector: &[f32]| self.conn().and_then(|c| store_vector(&c, table, &kept.memory_uuid, vector, by)).is_ok();
+            let stored = store(WORDS, &body);
+            if let (true, Some(gist)) = (stored, gist) {
+                // One that isn't stored now is made again by a search.
+                let _ = store(GISTS, &gist);
+            }
+            kept.embedded = stored;
+        }
+        kept.waiting_for_model = !kept.embedded && kept.why_not_embedded.is_none() && crate::embedding::waiting_for_model();
+    }
+
+    fn write_memory(
+        &self, content: &str, gist: &str, parent: Option<&str>,
+        created_at: Option<&str>,
         attach: &[Attach],
     ) -> Result<KeepResult, String> {
         if attach.len() > crate::pictures::MAX_PER_MEMORY {
@@ -480,37 +649,6 @@ impl DatabaseManager {
             uuid.clone()
         };
 
-        // Embed content first, but tolerate embedding failure. The invariant:
-        // every memory is *searchable* — by semantic search when a backend is
-        // healthy, or by keyword search always. A write never fails just
-        // because ONNX and Ollama are both down.
-        //
-        // Chain: ONNX → Ollama → keyword-only (soft fail).
-        // When both embedding backends are unavailable, the memory is kept
-        // without an embedding (KeepResult.embedded is false, and the caller says
-        // so). The memory lands in the
-        // memories table; no embedding row is created for it. Keyword search
-        // (geniuz recall --keyword) still finds it. Semantic search does not
-        // until someone runs `geniuz backfill` with a working backend.
-        // The gist gets a vector of its own: search scores a memory by whichever of
-        // the two is closer to the query. Without the body's vector there is none.
-        let gist_text = crate::embedding::gist_text(gist);
-        // A model that loaded and refused the body says why, and is kept to be said.
-        let (embedding, gist_embedding, why_not_embedded) = match backend {
-            // The model not here yet (see NotHereYet): kept without, as when none loads.
-            Some(b) if !b.embeds() => (None, None, None),
-            Some(b) => match b.embed(content) {
-                Ok(v) => (Some(v), b.embed(&gist_text).ok(), None),
-                Err(e) => (None, None, Some(e)),
-            },
-            None => crate::embedding::embed_pair(content, &gist_text),
-        };
-        let gist_embedding = embedding.as_ref().and(gist_embedding);
-
-        // No notice here: the CLI's "Kept" line and the MCP's reply both say a memory
-        // was kept without an embedding, and how to fix it.
-
-        // Insert memory + (optional) embedding atomically in one transaction
         // The write lock is taken at the start: the count below is a read, and SQLite
         // never waits for another writer when a read turns into a write.
         let mut conn = self.conn()?;
@@ -546,20 +684,6 @@ impl DatabaseManager {
         if added != 1 || !there || count()? != before + 1 {
             return Err("The memory wasn't kept. This folder's file has rules Geniuz didn't write (a trigger, or a table \
                         defined its own way), and they changed what the keep wrote, so nothing was changed.".to_string());
-        }
-        if let Some(emb) = &embedding {
-            let blob = crate::embedding::embedding_to_blob(emb);
-            tx.execute(
-                "INSERT INTO memory_embeddings (memory_uuid, embedding) VALUES (?1, ?2)",
-                rusqlite::params![&uuid, blob],
-            ).map_err(|e| format!("Failed to cache embedding: {}", e))?;
-        }
-        if let Some(emb) = &gist_embedding {
-            let blob = crate::embedding::embedding_to_blob(emb);
-            tx.execute(
-                "INSERT INTO memory_gist_embeddings (memory_uuid, embedding) VALUES (?1, ?2)",
-                rusqlite::params![&uuid, blob],
-            ).map_err(|e| format!("Failed to cache embedding: {}", e))?;
         }
         // Images last, in the same transaction: the link needs its memory to exist.
         // The same bytes are stored once, whether they were kept before or appear
@@ -601,9 +725,11 @@ impl DatabaseManager {
 
         Ok(KeepResult {
             uuid: uuid[..8].to_string(),
-            embedded: embedding.is_some(),
+            memory_uuid: uuid,
+            embedded: false,
             images: images.iter().map(|i| i.chars().take(8).collect()).collect(),
-            why_not_embedded,
+            why_not_embedded: None,
+            waiting_for_model: false,
         })
     }
 
@@ -835,7 +961,7 @@ impl DatabaseManager {
         // A folder from before gist vectors has no table for them: none.
         let has = |table: &str| -> Result<bool, String> {
             match conn.query_row(
-                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE memory_uuid = ?1 AND length(embedding) = {VECTOR_BYTES})"),
+                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE memory_uuid = ?1 AND {})", usable_sql("embedding")),
                 rusqlite::params![memory_uuid], |r| r.get(0),
             ) {
                 Ok(b) => Ok(b),
@@ -929,12 +1055,43 @@ impl DatabaseManager {
         &self, query: &str, window: &Window, limit: usize,
         backend: Option<&dyn crate::embedding::EmbeddingBackend>,
     ) -> Result<Vec<MemoryEntry>, String> {
+        self.search(query, window, limit, backend).map(|found| found.entries)
+    }
+
+    /// [`Self::semantic_search_with`], with how the question was read.
+    pub fn search(
+        &self, query: &str, window: &Window, limit: usize,
+        backend: Option<&dyn crate::embedding::EmbeddingBackend>,
+    ) -> Result<Searched, String> {
+        self.search_filling(query, window, limit, backend, FILL_BUDGET)
+    }
+
+    /// [`Self::search`], spending at most `fill` on vectors for memories that have none:
+    /// for a search of many folders, which share one allowance ([`FILL_BUDGET`]).
+    pub fn search_filling(
+        &self, query: &str, window: &Window, limit: usize,
+        backend: Option<&dyn crate::embedding::EmbeddingBackend>, fill: std::time::Duration,
+    ) -> Result<Searched, String> {
+        // Memories kept before the model came, or while it couldn't load, get their
+        // vectors here, so nobody has to run a backfill for them to be found by meaning.
+        let made;
+        let backend = match backend {
+            None if !fill.is_zero() && self.unembedded_count().unwrap_or(0) > 0 => {
+                made = crate::embedding::create_backend().ok();
+                made.as_deref()
+            }
+            given => given,
+        };
+        if let Some(b) = backend {
+            self.fill_in(b, fill);
+        }
+        let words_only = || self.keyword_search_in(query, window, limit).map(|entries| Searched { entries, by_words: true, none_close: false });
         let cached = self.get_cached_embeddings()?;
         if cached.is_empty() {
-            if let Some(hint) = backfill_hint(self.count().unwrap_or(0), || crate::embedding::meaning_cannot_run().is_some()) {
+            if let Some(hint) = backfill_hint(self.count().unwrap_or(0), || crate::embedding::meaning_cannot_run().is_some() || crate::embedding::waiting_for_model()) {
                 eprintln!("[geniuz] {}", hint);
             }
-            return self.keyword_search_in(query, window, limit);
+            return words_only();
         }
         let cached: Vec<_> = cached.into_iter().filter(|c| window.contains(&c.created_at)).collect();
 
@@ -951,6 +1108,9 @@ impl DatabaseManager {
         // a memory that names the query's proper name may sit far down, and
         // still needs its score to order the name hits.
         let words = self.word_cover(query, window).unwrap_or_default();
+        // The level was measured with the built-in model: a question or a memory that
+        // another one read scores on a footing of its own.
+        let mut measured = true;
         let mut ranked: Vec<crate::embedding::ScoredMemory> = if cached.is_empty() {
             Vec::new()
         } else {
@@ -961,7 +1121,7 @@ impl DatabaseManager {
                 if crate::embedding::meaning_cannot_run().is_none() {
                     eprintln!("[geniuz] {} Showing word matches.", why.trim_end_matches('.').to_string() + ".");
                 }
-                self.keyword_search_in(query, window, limit)
+                words_only()
             };
             let made;
             let be: &dyn crate::embedding::EmbeddingBackend = match backend {
@@ -975,6 +1135,8 @@ impl DatabaseManager {
                 Ok(q) => q,
                 Err(why) => return by_words(why),
             };
+            // Asked for once it has answered: until then it may not have been chosen.
+            measured = be.name() != crate::embedding::SERVICE && !self.conn().is_ok_and(|c| holds_a_service_s(&c));
             let gists = self.gist_vectors(be, window);
             let mut scored: Vec<crate::embedding::ScoredMemory> = cached.into_iter().map(|c| {
                 let body = crate::embedding::cosine_similarity(&q, &c.embedding);
@@ -1052,11 +1214,13 @@ impl DatabaseManager {
         // (more names first, then by meaning, then newest), whether or not
         // meaning alone would have reached them; meaning fills the rest.
         let names = crate::dig::names(query);
+        let mut holds_a_name = false;
         if !names.is_empty() {
             let mut named = self.name_hits(&names, window)?;
             for (e, _) in named.iter_mut() {
                 e.score = scores.get(&e.memory_uuid).copied();
             }
+            holds_a_name = !named.is_empty();
             named.sort_by(|(a, an), (b, bn)| {
                 bn.cmp(an)
                     .then(b.score.unwrap_or(-1.0).partial_cmp(&a.score.unwrap_or(-1.0)).unwrap_or(std::cmp::Ordering::Equal))
@@ -1072,7 +1236,11 @@ impl DatabaseManager {
             results = merged;
         }
 
-        Ok(results)
+        // Said only of results every one of which was scored: one that holds a name asked
+        // for, or was found by its words for want of a vector, may be the very one.
+        let none_close = measured && !holds_a_name && !results.is_empty()
+            && results.iter().all(|e| e.score.is_some_and(|s| s < close_among(scores.len())));
+        Ok(Searched { entries: results, by_words: false, none_close })
     }
 
     /// How much of the query's wording each memory inside `window` holds, from just
@@ -1129,6 +1297,40 @@ impl DatabaseManager {
         Ok(out)
     }
 
+    /// Give memories without a vector theirs, newest first, for at most `budget`. Stops at
+    /// the first that fails: a model that isn't here, or a folder that can't be written to,
+    /// fails them all. Nothing here can fail its caller.
+    pub fn fill_in(&self, backend: &dyn crate::embedding::EmbeddingBackend, budget: std::time::Duration) {
+        // Only with the built-in model: a service that stands in for it is sent what is
+        // being kept or asked, never memories kept before.
+        if budget.is_zero() || self.unembedded_count().unwrap_or(0) == 0 || !backend.embeds() || backend.name() == crate::embedding::SERVICE {
+            return;
+        }
+        // Whoever has a budget is waiting for an answer, and the vectors can wait: beside a
+        // program that is writing, they are left for another time. Without one this can go
+        // on for minutes, and Windows doesn't let a folder be moved or archived while a
+        // file in it is open: so the file is open only while a vector is stored.
+        let held = if budget == std::time::Duration::MAX { None } else {
+            let Ok(conn) = self.conn_waiting(FILL_LOCK_PATIENCE) else { return };
+            Some(conn)
+        };
+        let store = |table, id: &str, vector: &[f32]| match &held {
+            Some(conn) => store_vector(conn, table, id, vector, backend.name()),
+            None => store_vector(&self.conn()?, table, id, vector, backend.name()),
+        };
+        let started = std::time::Instant::now();
+        for (id, content) in self.unembedded_memories().unwrap_or_default() {
+            if started.elapsed() > budget { return; }
+            let Ok(v) = backend.embed(&content) else { return };
+            if store(WORDS, &id, &v).is_err() { return; }
+        }
+        for (id, gist) in self.ungisted_memories().unwrap_or_default() {
+            if started.elapsed() > budget { return; }
+            let Ok(v) = backend.embed(&crate::embedding::gist_text(&gist)) else { return };
+            if store(GISTS, &id, &v).is_err() { return; }
+        }
+    }
+
     /// Every gist's vector, by memory ID. Memories kept before 5.1.6 have none, so
     /// some are made here on each search, newest first, for at most a second and a
     /// half; a large old folder is complete after a few searches, or at once with
@@ -1148,11 +1350,13 @@ impl DatabaseManager {
         // spring must not spend its time on this week's memories.
         let mut missing = self.ungisted_in_order().unwrap_or_default();
         missing.sort_by_key(|(_, _, at)| !window.contains(at));
+        if missing.is_empty() { return out; }
+        let Ok(writing) = self.conn_waiting(FILL_LOCK_PATIENCE) else { return out };
         let started = std::time::Instant::now();
         for (id, gist, _) in missing {
             if started.elapsed() > GIST_FILL_BUDGET { break; }
             let Ok(v) = backend.embed(&crate::embedding::gist_text(&gist)) else { break };
-            if self.cache_gist_embedding(&id, &v).is_err() { break; }
+            if store_vector(&writing, GISTS, &id, &v, backend.name()).is_err() { break; }
             out.insert(id, v);
         }
         out
@@ -1180,7 +1384,7 @@ impl DatabaseManager {
             let be = backend()?;
             let _ = self.set_embedding_model(crate::embedding::model_id());
             for (uuid, content) in &bodies {
-                match be.embed(content).and_then(|v| self.cache_embedding(uuid, &v)) {
+                match be.embed(content).and_then(|v| store_vector(&self.conn()?, WORDS, uuid, &v, be.name())) {
                     Ok(()) => made_bodies += 1,
                     Err(e) => { failed += 1; why.get_or_insert(e); }
                 }
@@ -1190,7 +1394,7 @@ impl DatabaseManager {
         if !gists.is_empty() {
             let be = backend()?;
             for (uuid, gist) in &gists {
-                match be.embed(&crate::embedding::gist_text(gist)).and_then(|v| self.cache_gist_embedding(uuid, &v)) {
+                match be.embed(&crate::embedding::gist_text(gist)).and_then(|v| store_vector(&self.conn()?, GISTS, uuid, &v, be.name())) {
                     Ok(()) => made_gists += 1,
                     Err(e) => { failed += 1; why.get_or_insert(e); }
                 }
@@ -1211,11 +1415,12 @@ impl DatabaseManager {
         let mut stmt = conn.prepare(&format!(
             "SELECT s.memory_uuid, CAST(json_extract(s.payload, '$.gist') AS TEXT), s.created_at
                FROM memories s
-               JOIN memory_embeddings e ON e.memory_uuid = s.memory_uuid AND length(e.embedding) = {VECTOR_BYTES}
+               JOIN memory_embeddings e ON e.memory_uuid = s.memory_uuid AND {}
                LEFT JOIN memory_gist_embeddings g ON g.memory_uuid = s.memory_uuid
-              WHERE (g.memory_uuid IS NULL OR length(g.embedding) <> {VECTOR_BYTES}) AND json_valid(s.payload)
+              WHERE NOT {} AND json_valid(s.payload)
                 AND trim(COALESCE(json_extract(s.payload, '$.gist'), '')) <> ''
-              ORDER BY s.rowid DESC"
+              ORDER BY s.rowid DESC",
+            usable_sql("e.embedding"), usable_sql("g.embedding")
         )).map_err(|e| format!("Query failed: {}", e))?;
         let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))
             .map_err(|e| format!("Query failed: {}", e))?;
@@ -1223,13 +1428,7 @@ impl DatabaseManager {
     }
 
     pub fn cache_gist_embedding(&self, uuid: &str, embedding: &[f32]) -> Result<(), String> {
-        let conn = self.conn()?;
-        let blob = crate::embedding::embedding_to_blob(embedding);
-        conn.execute(
-            "INSERT OR REPLACE INTO memory_gist_embeddings (memory_uuid, embedding) VALUES (?1, ?2)",
-            rusqlite::params![uuid, blob],
-        ).map_err(|e| format!("Cache write failed: {}", e))?;
-        Ok(())
+        store_vector(&self.conn()?, GISTS, uuid, embedding, "")
     }
 
     /// Memories inside `window` holding any of `names` verbatim (case kept),
@@ -1305,9 +1504,9 @@ impl DatabaseManager {
                     m.created_at, m.parent_uuid
              FROM memories m
              LEFT JOIN memory_embeddings e ON e.memory_uuid = m.memory_uuid
-             WHERE (e.memory_uuid IS NULL OR length(e.embedding) <> {}) AND json_valid(m.payload) AND ({}) AND {}
+             WHERE NOT {} AND json_valid(m.payload) AND ({}) AND {}
              ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?{}",
-            gist_sql("m.payload", 200), VECTOR_BYTES, where_clause, wcond, limit_param
+            gist_sql("m.payload", 200), usable_sql("e.embedding"), where_clause, wcond, limit_param
         );
 
         let conn = self.conn()?;
@@ -1461,7 +1660,7 @@ impl DatabaseManager {
         let c: i64 = conn.query_row(
             &format!("SELECT COUNT(*) FROM memories m
              LEFT JOIN memory_embeddings e ON e.memory_uuid = m.memory_uuid
-             WHERE e.memory_uuid IS NULL OR length(e.embedding) <> {VECTOR_BYTES}"),
+             WHERE NOT {}", usable_sql("e.embedding")),
             [],
             |r| r.get(0),
         ).map_err(|e| format!("Unembedded count failed: {}", e))?;
@@ -1754,13 +1953,7 @@ impl DatabaseManager {
     // =========================================================================
 
     pub fn cache_embedding(&self, uuid: &str, embedding: &[f32]) -> Result<(), String> {
-        let conn = self.conn()?;
-        let blob = crate::embedding::embedding_to_blob(embedding);
-        conn.execute(
-            "INSERT OR REPLACE INTO memory_embeddings (memory_uuid, embedding) VALUES (?1, ?2)",
-            rusqlite::params![uuid, blob],
-        ).map_err(|e| format!("Cache write failed: {}", e))?;
-        Ok(())
+        store_vector(&self.conn()?, WORDS, uuid, embedding, "")
     }
 
     pub fn get_cached_embeddings(&self) -> Result<Vec<crate::embedding::CachedEmbedding>, String> {
@@ -1776,9 +1969,14 @@ impl DatabaseManager {
         ).map_err(|e| format!("Query failed: {}", e))?;
 
         let rows = stmt.query_map([], |row| {
-            let blob: Vec<u8> = row.get(3)?;
+            // Read as whatever it is: a vector stored as text is passed over as one of
+            // the wrong size is, where an error would end the search of the whole folder.
+            let blob = match row.get_ref(3)? {
+                rusqlite::types::ValueRef::Blob(b) => b,
+                _ => return Ok(None),
+            };
             let uuid: String = row.get(0)?;
-            match crate::embedding::blob_to_embedding(&blob) {
+            match crate::embedding::blob_to_embedding(blob) {
                 Ok(embedding) => Ok(Some(crate::embedding::CachedEmbedding {
                     memory_uuid: uuid, gist: row.get(1)?,
                     created_at: row.get(2)?, embedding,
@@ -1808,7 +2006,7 @@ impl DatabaseManager {
                              s.payload)
              FROM memories s
              LEFT JOIN memory_embeddings e ON e.memory_uuid = s.memory_uuid
-             WHERE e.memory_uuid IS NULL OR length(e.embedding) <> {VECTOR_BYTES}"
+             WHERE NOT {} ORDER BY s.rowid DESC", usable_sql("e.embedding")
         )).map_err(|e| format!("Query failed: {}", e))?;
 
         let rows = stmt.query_map([], |row| {
@@ -1821,7 +2019,7 @@ impl DatabaseManager {
     pub fn embedding_count(&self) -> Result<usize, String> {
         let conn = self.conn()?;
         let c: i64 = conn.query_row(
-            &format!("SELECT COUNT(*) FROM memory_embeddings WHERE length(embedding) = {VECTOR_BYTES}"), [], |r| r.get(0))
+            &format!("SELECT COUNT(*) FROM memory_embeddings WHERE {}", usable_sql("embedding")), [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
         Ok(c as usize)
     }
@@ -1944,7 +2142,7 @@ pub fn facts_of(conn: &mut Connection) -> rusqlite::Result<Facts> {
         }
         tx.query_row(
             &format!("SELECT COUNT(*) FROM memories m JOIN {table} e ON e.memory_uuid = m.memory_uuid
-                      WHERE length(e.embedding) = {VECTOR_BYTES}"),
+                      WHERE {}", usable_sql("e.embedding")),
             [],
             |r| r.get::<_, i64>(0).map(|v| Some(v as usize)),
         )
@@ -1960,6 +2158,8 @@ pub fn facts_of(conn: &mut Connection) -> rusqlite::Result<Facts> {
 #[derive(Debug)]
 pub struct KeepResult {
     pub uuid: String,
+    /// The whole ID, of which `uuid` is the first eight characters.
+    pub memory_uuid: String,
     pub embedded: bool,
     /// Short IDs of the images kept with it, in order. Empty for most memories.
     pub images: Vec<String>,
@@ -1967,6 +2167,9 @@ pub struct KeepResult {
     /// of another size, say): a backfill fails the same way until that changes. None
     /// when it was embedded, or when no model could be loaded.
     pub why_not_embedded: Option<String>,
+    /// True when it has no vectors only because the search model isn't on this computer
+    /// yet: it gets them once the model is here, without anyone asking.
+    pub waiting_for_model: bool,
 }
 
 /// An image to keep with a memory.
@@ -2421,6 +2624,12 @@ mod tests {
         fn name(&self) -> &str {
             "mock-backend-for-tests"
         }
+    }
+
+    /// What a search finds while the memories without a vector still wait for theirs, as
+    /// when more of them wait than one search has time for.
+    fn before_filling(db: &DatabaseManager, query: &str) -> Vec<MemoryEntry> {
+        db.search_filling(query, &Window::all(), 10, Some(&MockBackend), std::time::Duration::ZERO).unwrap().entries
     }
 
     /// Always fails — simulates both embedding backends being down, so a
@@ -2918,7 +3127,7 @@ mod tests {
         for i in 0..6 {
             db.keep_with_backend(&format!("lunch menu {i}"), &format!("lunch {i}"), None, Some(&FailingBackend)).unwrap();
         }
-        let hits = db.semantic_search_with("notes on release", &Window::all(), 10, Some(&MockBackend)).unwrap();
+        let hits = before_filling(&db, "notes on release");
         let lunch: Vec<_> = hits.iter().map(|h| &h.gist).filter(|g| g.starts_with("lunch")).collect();
         assert!(lunch.is_empty(), "{lunch:?}");
         assert_eq!(hits.len(), 10);
@@ -2933,7 +3142,7 @@ mod tests {
         for i in 0..10 {
             db.keep_with_backend(&format!("lunch menu {i}"), &format!("lunch {i}"), None, Some(&FailingBackend)).unwrap();
         }
-        let hits = db.semantic_search_with("what is the deploy plan", &Window::all(), 10, Some(&MockBackend)).unwrap();
+        let hits = before_filling(&db, "what is the deploy plan");
         assert_eq!(hits.len(), 1, "{:?}", hits.iter().map(|h| &h.gist).collect::<Vec<_>>());
         assert!(hits[0].memory_uuid.starts_with(&plan));
     }
@@ -4039,7 +4248,7 @@ mod tests {
         }
         assert_eq!(db.unembedded_count().unwrap(), 1);
         assert_eq!(db.embedding_count().unwrap(), 1, "only the usable vector is counted");
-        let hits = db.semantic_search_with("deploy key", &Window::all(), 10, Some(&MockBackend)).unwrap();
+        let hits = before_filling(&db, "deploy key");
         assert!(hits.iter().any(|h| h.memory_uuid.starts_with(&old)), "{:?}", hits.iter().map(|h| &h.gist).collect::<Vec<_>>());
 
         let mut backend = || -> Result<std::rc::Rc<dyn crate::embedding::EmbeddingBackend>, String> {
@@ -4049,6 +4258,300 @@ mod tests {
         assert_eq!(db.unembedded_count().unwrap(), 0);
         assert_eq!(db.embedding_count().unwrap(), 2);
         assert!(db.ungisted_memories().unwrap().is_empty());
+    }
+
+    /// The nearest results come however far they are, and are said not to be close when
+    /// none is: never of one that holds a name asked for, or that was found by its words.
+    #[test]
+    fn a_search_says_when_nothing_it_found_is_close() {
+        /// Each text at an angle to the question that gives the score its number names.
+        struct At;
+        impl crate::embedding::EmbeddingBackend for At {
+            fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
+                let cos = if text.contains("near") { 0.45f32 } else if text.contains("between") { 0.33 } else if text.contains("far") { 0.2 } else if text.contains("away") { -0.1 } else { 1.0 };
+                let mut v = vec![0.0; MOCK_DIM];
+                (v[0], v[1]) = (cos, (1.0 - cos * cos).sqrt());
+                Ok(v)
+            }
+            fn name(&self) -> &str { "at" }
+        }
+        let (db, _dir) = fresh_db();
+        let far = |q: &str| db.search(q, &Window::all(), 5, Some(&At)).unwrap();
+        assert!(!far("question").none_close, "nothing found is not something far");
+        db.keep_with_backend("far", "far", None, Some(&At)).unwrap();
+        db.keep_with_backend("away with Zorbex", "away", None, Some(&At)).unwrap();
+        let found = far("question");
+        assert!(found.none_close && found.entries.len() == 2, "the results stay");
+        assert_eq!(Searched::none_close_line(&found.entries.iter().collect::<Vec<_>>()),
+            "None of these is close to what was asked (the nearest scores 0.200).");
+        assert!(!far("question about Zorbex").none_close, "one holds the name asked for");
+        // One that waits for its vector holds a word of the question.
+        db.keep_with_backend("the question itself", "waits", None, Some(&FailingBackend)).unwrap();
+        let waiting = db.search_filling("question", &Window::all(), 5, Some(&At), std::time::Duration::ZERO).unwrap();
+        assert!(waiting.entries.iter().any(|e| e.score.is_none()) && !waiting.none_close);
+        db.keep_with_backend("near", "near", None, Some(&At)).unwrap();
+        assert!(!far("something").none_close);
+        // Between the two levels, it depends on how many there are to be nearest.
+        let (few, _dir) = fresh_db();
+        for n in 1..=4 {
+            few.keep_with_backend("between", "between", None, Some(&At)).unwrap();
+            assert_eq!(few.search("question", &Window::all(), 5, Some(&At)).unwrap().none_close, n >= 4, "{n} memories");
+        }
+        // Words alone give no score to judge by.
+        assert!(!db.search("far", &Window::all(), 5, Some(&crate::embedding::NotHereYet)).unwrap().none_close);
+    }
+
+    /// Asked for `name`, embeds everything alike, `pause` a text, and counts them.
+    struct Slow(&'static str, std::time::Duration, std::cell::Cell<usize>);
+    impl crate::embedding::EmbeddingBackend for Slow {
+        fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
+            std::thread::sleep(self.1);
+            self.2.set(self.2.get() + 1);
+            let mut v = vec![0.0; MOCK_DIM];
+            v[usize::from(text == "question")] = 1.0;
+            Ok(v)
+        }
+        fn name(&self) -> &str { self.0 }
+    }
+
+    /// The level was measured with the built-in model, and says nothing of a service's
+    /// scores. Nor is a service sent memories kept before it stood in.
+    #[test]
+    fn a_service_s_scores_are_not_judged_and_it_is_sent_no_earlier_memories() {
+        for (name, judged) in [("builtin", true), ("ollama", false)] {
+            let (db, _dir) = fresh_db();
+            let be = Slow(name, std::time::Duration::ZERO, Default::default());
+            db.keep_with_backend("far", "far", None, Some(&be)).unwrap();
+            assert_eq!(db.search("question", &Window::all(), 5, Some(&be)).unwrap().none_close, judged, "{name}");
+            db.keep_words("kept before", "before", None, &[]).unwrap();
+            db.search("question", &Window::all(), 5, Some(&be)).unwrap();
+            assert_eq!(db.unembedded_count().unwrap(), usize::from(!judged), "{name}");
+        }
+    }
+
+    /// A folder a service has made a vector in says so, by whichever road the vector came,
+    /// and its scores are no longer judged: the memory asked for can be the one that seems
+    /// far. The other memories and the search go on as before.
+    #[test]
+    fn a_folder_with_a_service_s_vectors_has_no_scores_judged() {
+        let zero = std::time::Duration::ZERO;
+        let (own, service) = (Slow("builtin", zero, Default::default()), Slow("ollama", zero, Default::default()));
+        let roads: [(&str, fn(&DatabaseManager, &Slow)); 3] = [
+            ("a keep", |db, by| { db.keep_with_backend("one more", "more", None, Some(by)).unwrap(); }),
+            ("a backfill", |db, _| {
+                db.keep_words("one more", "more", None, &[]).unwrap();
+                db.backfill(&mut || Ok(std::rc::Rc::new(Slow("ollama", std::time::Duration::ZERO, Default::default())))).unwrap();
+            }),
+            ("a gist made by a search", |db, by| {
+                db.conn().unwrap().execute("DELETE FROM memory_gist_embeddings", []).unwrap();
+                db.search("question", &Window::all(), 5, Some(by)).unwrap();
+            }),
+        ];
+        for (road, by_a_service) in roads {
+            let (db, _dir) = fresh_db();
+            db.keep_with_backend("far", "far", None, Some(&own)).unwrap();
+            let judged = || db.search("question", &Window::all(), 5, Some(&own)).unwrap();
+            assert!(judged().none_close, "{road}: before");
+            by_a_service(&db, &service);
+            let found = judged();
+            assert!(!found.none_close && !found.by_words && !found.entries.is_empty(), "{road}: after");
+        }
+    }
+
+    /// While a text is embedded in a fill without a limit, nothing holds the folder's file
+    /// open. SQLite keeps the log beside it for as long as something does.
+    #[test]
+    fn a_long_fill_doesn_t_hold_the_folder_open() {
+        struct Looks(std::path::PathBuf, std::cell::RefCell<Vec<bool>>);
+        impl crate::embedding::EmbeddingBackend for Looks {
+            fn embed(&self, _: &str) -> Result<Vec<f32>, String> {
+                self.1.borrow_mut().push(self.0.exists());
+                Ok(vec![0.5; MOCK_DIM])
+            }
+            fn name(&self) -> &str { "looks" }
+        }
+        let (db, _dir) = fresh_db();
+        for n in 0..3 { db.keep_words(&format!("memory {n}"), "m", None, &[]).unwrap(); }
+        let log = std::path::PathBuf::from(format!("{}-wal", db.db_path));
+        {
+            let conn = db.conn().unwrap();
+            conn.execute("UPDATE _meta SET value = value", []).unwrap();
+            assert!(log.exists(), "the test tells by the log that a file is open");
+        }
+        let looks = Looks(log, Default::default());
+        db.fill_in(&looks, std::time::Duration::MAX);
+        assert_eq!(*looks.1.borrow(), [false; 6], "words and gists of three memories");
+        assert_eq!(db.unembedded_count().unwrap(), 0);
+    }
+
+    /// Filling in stops when its time is up, and what is left waits for the next search.
+    #[test]
+    fn filling_in_keeps_to_its_time() {
+        let (db, _dir) = fresh_db();
+        for n in 0..30 { db.keep_words(&format!("memory {n}"), "m", None, &[]).unwrap(); }
+        let be = Slow("slow", std::time::Duration::from_millis(50), Default::default());
+        db.fill_in(&be, std::time::Duration::from_millis(120));
+        let left = db.unembedded_count().unwrap();
+        assert!(left > 0 && left < 30, "{left} left of 30");
+        db.fill_in(&be, std::time::Duration::MAX);
+        assert_eq!(db.unembedded_count().unwrap(), 0);
+        assert!(db.ungisted_memories().unwrap().is_empty());
+    }
+
+    /// Beside a program that is writing, a search doesn't wait to store the vectors it
+    /// makes on the way: it answers, and they are made another time.
+    #[test]
+    fn a_search_doesn_t_wait_for_a_writer_to_store_what_it_fills_in() {
+        let (db, _dir) = fresh_db();
+        db.keep_with_backend("lunch at noon", "lunch", None, Some(&MockBackend)).unwrap();
+        db.conn().unwrap().execute("DELETE FROM memory_gist_embeddings", []).unwrap();
+        db.keep_words("the harbor plan", "harbor", None, &[]).unwrap();
+        let writer = db.conn().unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = std::time::Instant::now();
+        let found = db.search("harbor", &Window::all(), 5, Some(&MockBackend)).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(15), "it waited {:?}", started.elapsed());
+        assert_eq!(found.entries.len(), 2);
+        assert_eq!(db.unembedded_count().unwrap(), 1);
+        writer.execute_batch("ROLLBACK").unwrap();
+        db.search("harbor", &Window::all(), 5, Some(&MockBackend)).unwrap();
+        assert_eq!(db.unembedded_count().unwrap(), 0);
+    }
+
+    /// Given no model, a search loads one to fill in what waits, when something does.
+    #[test]
+    fn a_search_given_no_model_loads_one_to_fill_in() {
+        thread_local!(static MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+        crate::embedding::TESTS_BACKEND.set(Some(|| { MADE.set(MADE.get() + 1); Box::new(MockBackend) }));
+        let (db, _dir) = fresh_db();
+        db.keep_words("the harbor plan", "harbor", None, &[]).unwrap();
+        let found = db.search("anything", &Window::all(), 5, None).unwrap();
+        assert!(!found.by_words && MADE.get() == 1, "loaded {} times", MADE.get());
+        assert_eq!(db.unembedded_count().unwrap(), 0);
+        crate::embedding::TESTS_BACKEND.set(None);
+    }
+
+    /// A folder that can't be written to is searched as it is, and nothing is said to
+    /// have failed.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_written_to_is_still_searched() {
+        use std::os::unix::fs::PermissionsExt;
+        let (db, dir) = fresh_db();
+        db.keep_with_backend("lunch at noon", "lunch", None, Some(&MockBackend)).unwrap();
+        db.keep_words("the harbor plan", "harbor", None, &[]).unwrap();
+        db.conn().unwrap().execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let mode = |path: &Path, m: u32| std::fs::set_permissions(path, std::fs::Permissions::from_mode(m)).unwrap();
+        // Something else keeps it open, as a window does, so its index is there to read.
+        let open = db.conn().unwrap();
+        let _: i64 = open.query_row("SELECT count(*) FROM memories", [], |r| r.get(0)).unwrap();
+        mode(Path::new(&db.db_path), 0o400);
+        mode(dir.path(), 0o500);
+        let writable = std::fs::OpenOptions::new().write(true).open(&db.db_path).is_ok();
+        let found = db.search("harbor", &Window::all(), 5, Some(&MockBackend));
+        let left = db.unembedded_count();
+        mode(dir.path(), 0o700);
+        mode(Path::new(&db.db_path), 0o600);
+        if writable { return; } // root
+        let found = found.unwrap_or_else(|e| panic!("the search failed: {e}"));
+        assert_eq!((found.entries.len(), left), (2, Ok(1)));
+    }
+
+    /// A vector of the wrong size is never stored, and the memory isn't said to have one.
+    #[test]
+    fn a_vector_of_the_wrong_size_is_never_stored() {
+        struct Long;
+        impl crate::embedding::EmbeddingBackend for Long {
+            fn embed(&self, _: &str) -> Result<Vec<f32>, String> { Ok(vec![1.0; 768]) }
+            fn name(&self) -> &str { "long" }
+        }
+        let (db, _dir) = fresh_db();
+        let kept = db.keep_with_backend("the harbor plan", "harbor", None, Some(&Long)).unwrap();
+        assert!(!kept.embedded && kept.why_not_embedded.as_deref().is_some_and(|w| w.contains("768")), "{:?}", kept.why_not_embedded);
+        db.fill_in(&Long, std::time::Duration::MAX);
+        db.search("harbor", &Window::all(), 5, Some(&MockBackend)).unwrap();
+        db.conn().unwrap().execute("DELETE FROM memory_gist_embeddings", []).unwrap();
+        db.gist_vectors(&Long, &Window::all());
+        let wrong: i64 = db.conn().unwrap().query_row("SELECT (SELECT count(*) FROM memory_embeddings WHERE length(embedding) <> 1536)
+            + (SELECT count(*) FROM memory_gist_embeddings WHERE length(embedding) <> 1536)", [], |r| r.get(0)).unwrap();
+        assert_eq!(wrong, 0);
+    }
+
+    /// The memory, its place in a thread and its image are in the file before the search
+    /// model is asked for anything: whatever becomes of the model, the network or the
+    /// program from then on, it is kept.
+    #[test]
+    fn a_memory_is_in_the_file_before_the_model_is_asked_for_anything() {
+        struct Looks(String, std::cell::RefCell<Vec<(i64, i64)>>);
+        impl Looks {
+            fn look(&self) {
+                let conn = Connection::open(&self.0).unwrap();
+                let n = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+                self.1.borrow_mut().push((n("SELECT count(*) FROM memories"), n("SELECT count(*) FROM memory_images")));
+            }
+        }
+        impl crate::embedding::EmbeddingBackend for Looks {
+            fn embed(&self, _: &str) -> Result<Vec<f32>, String> { self.look(); Ok(vec![0.0; MOCK_DIM]) }
+            fn name(&self) -> &str { "looks" }
+            fn embeds(&self) -> bool { self.look(); true }
+        }
+        let (db, _dir) = fresh_db();
+        let looks = Looks(db.db_path.clone(), Default::default());
+        let first = db.keep_with_backend("first", "first", None, Some(&looks)).unwrap();
+        assert!(first.embedded && looks.1.borrow().iter().all(|seen| *seen == (1, 0)), "{:?}", looks.1.borrow());
+        looks.1.borrow_mut().clear();
+        db.keep_with_images("reply", "reply", Some(&first.uuid), &[Attach::New(picture(3))], Some(&looks)).unwrap();
+        assert!(!looks.1.borrow().is_empty() && looks.1.borrow().iter().all(|seen| *seen == (2, 1)), "{:?}", looks.1.borrow());
+    }
+
+    /// A program that ends between the write and the vectors leaves a memory without
+    /// any. The next search that has a model gives it both, and so does a backfill.
+    #[test]
+    fn a_memory_left_without_vectors_gets_them_from_a_search_or_a_backfill() {
+        for by_search in [true, false] {
+            let (db, _dir) = fresh_db();
+            let kept = db.keep_words("the harbor plan", "harbor", None, &[]).unwrap();
+            assert_eq!((kept.embedded, db.unembedded_count().unwrap()), (false, 1));
+            // Without a model it is found by its words, and stays as it is.
+            let found = db.search("harbor", &Window::all(), 5, Some(&crate::embedding::NotHereYet)).unwrap();
+            assert!(found.by_words && found.entries.len() == 1 && db.unembedded_count().unwrap() == 1);
+            if by_search {
+                let found = db.search("anything else", &Window::all(), 5, Some(&MockBackend)).unwrap();
+                assert!(!found.by_words && found.entries.len() == 1, "the search that fills it in finds it by meaning");
+            } else {
+                let mut backend = || -> Result<std::rc::Rc<dyn crate::embedding::EmbeddingBackend>, String> { Ok(std::rc::Rc::new(MockBackend)) };
+                assert_eq!(db.backfill(&mut backend).unwrap(), (1, 1, 0));
+            }
+            assert_eq!(db.unembedded_count().unwrap(), 0);
+            assert!(db.ungisted_memories().unwrap().is_empty());
+        }
+    }
+
+    /// A vector another program stored as text, even of the right length, is one search
+    /// can't read: it counts as missing too, and the rest of the folder is still
+    /// searched by meaning.
+    #[test]
+    fn a_vector_stored_as_text_counts_as_missing_and_stops_no_search() {
+        let (db, _dir) = fresh_db();
+        db.keep_with_backend("lunch at noon", "lunch", None, Some(&MockBackend)).unwrap();
+        let old = db.keep_with_backend("the deploy key rotates monthly", "deploy key rotation", None, Some(&MockBackend)).unwrap().uuid;
+        for table in ["memory_embeddings", "memory_gist_embeddings"] {
+            db.conn().unwrap().execute(
+                &format!("UPDATE {table} SET embedding = ?2 WHERE memory_uuid LIKE ?1"),
+                [format!("{old}%"), "x".repeat(VECTOR_BYTES)]).unwrap();
+        }
+        assert_eq!((db.unembedded_count().unwrap(), db.embedding_count().unwrap()), (1, 1));
+        let facts = db.facts().unwrap();
+        assert_eq!((facts.by_meaning, facts.gists), (Some(1), Some(1)));
+        let hits = before_filling(&db, "deploy key");
+        assert!(hits.iter().any(|h| h.memory_uuid.starts_with(&old)), "not found by its words");
+        assert!(hits.iter().any(|h| h.score.is_some()), "the other was not found by its meaning");
+
+        let mut backend = || -> Result<std::rc::Rc<dyn crate::embedding::EmbeddingBackend>, String> {
+            Ok(std::rc::Rc::new(MockBackend))
+        };
+        assert_eq!(db.backfill(&mut backend).unwrap(), (1, 1, 0));
+        assert_eq!(db.unembedded_count().unwrap(), 0);
     }
 
     /// A long body about many things, and a gist that says what the memory is.
@@ -4127,7 +4630,7 @@ mod tests {
         assert!(db.semantic_search_with("anything", &Window::all(), 5, Some(&MockBackend)).unwrap().is_empty());
         // The hint itself goes to stderr, so its choice is checked where it is made.
         assert_eq!(backfill_hint(db.count().unwrap(), || false), None, "an empty folder has nothing to backfill");
-        assert_eq!(backfill_hint(1, || false), Some("No embedding cache. Run: geniuz backfill"));
+        assert_eq!(backfill_hint(1, || false), Some("Nothing here is embedded yet, so this goes by words. Later searches embed it, or 'geniuz backfill' now."));
         assert_eq!(backfill_hint(1, || true), None, "a backfill is not advised where the engine can't run");
     }
 

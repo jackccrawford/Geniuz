@@ -220,6 +220,8 @@ Everything is under `~/.geniuz/` unless you moved it: one directory per folder, 
 
 **To back up**, use Export under Data & Export in the dashboard, which saves the folder on screen as one complete file, or `geniuz folder export Work ~/Backups/work.db` from the command line. `geniuz folder export --all ~/Backups/2026-11-17` writes one file per folder into that directory, and each archived folder into its `archived/` directory; anything it can't write is named, and the run fails. Imported again, an archived folder's copy comes back as a folder in use. An export never overwrites a file, from the dashboard or the command line, so a nightly job gives each run a new directory, named for its date, and removes old ones itself. Time Machine and similar tools are fine too. A backup is a file to keep, not a folder to use: it holds the same permanent IDs, so Geniuz refuses it while the original is present.
 
+**With a backup or sync script of your own**, go by the folders' own files, `<data directory>/<folder ID>/memory.db`, each with its `memory.db-wal` when there is one, and take both together: recent memories can still be in the second. Better, let the script run the export above, which is one complete file per folder. Two things at the top of the data directory can stop a script on macOS and Linux once My memory has moved into a directory of its own: `memory.db` there is a link to it, and `memory.db-wal`, `-shm` and `-journal` are empty directories, on purpose. A tool that opens those as files fails, so leave these four out.
+
 **To bring a folder to another computer**, export it there and import the file here: `geniuz folder import ~/Downloads/clients.db`. It arrives as the same folder: the same ID, and every memory with its own ID and its thread, so an address written anywhere still opens. The file you import from isn't changed. Good to know:
 
 - **It holds what the folder held when it was exported.** Nothing is merged, now or later, so stop keeping at the source first, or what is kept there afterwards stays there.
@@ -254,7 +256,7 @@ These variables are for unusual setups:
 | `GENIUZ_DB` | Use one specific memory file, for the CLI and MCP |
 | `GENIUZ_EMBED_SPAWN`, `GENIUZ_EMBED_IDLE` | Control the embed helper |
 | `GENIUZ_EMBED_SOCKET` | A name for the embed helper's socket. On Mac and Linux it is a file inside Geniuz's own private directory; on Windows it is part of a pipe name that only you may open. It cannot name a path |
-| `GENIUZ_EMBED_URL`, `GENIUZ_EMBED_MODEL` | The embedding service to try if the built-in model fails to load, or isn't on this computer yet when the dashboard makes missing embeddings as it opens |
+| `GENIUZ_EMBED_URL`, `GENIUZ_EMBED_MODEL` | The embedding service to try if the built-in model fails to load or couldn't be downloaded, or isn't on this computer yet when the dashboard makes missing embeddings as it opens |
 | `GENIUZ_ENGINE_LIB` | Linux: the search engine's library file. If set, Geniuz uses this file instead of searching for one beside the program. See [Where the model can't run](how-it-works.md#where-the-model-cant-run) |
 | `GENIUZ_HOME` | Where Geniuz keeps its files. It must be a full path: Geniuz refuses one like `~/.geniuz` that a shell left unexpanded, which would otherwise give each directory memories of its own. Empty counts as not set |
 | `GENIUZ_MODELS_PATH` | Where the model is stored |

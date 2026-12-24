@@ -28,13 +28,14 @@ NOTARY_PROFILE="AC_PASSWORD"
 
 echo "==> Step 1/10: Build arm64 Rust CLI"
 cd "$ROOT"
-# A build made to be tried names itself in the window (get_app_version). A release must not.
+# A build made to be tried names itself in the window (get_app_version) and in the menu
+# (step 4). A release must not.
 if [ -n "${GENIUZ_TEST_BUILD:-}" ]; then
   if git -C "$ROOT" describe --exact-match --tags HEAD >/dev/null 2>&1; then
     echo "GENIUZ_TEST_BUILD is \"$GENIUZ_TEST_BUILD\" and this commit is tagged as a release. Unset it and run this again." >&2
     exit 1
   fi
-  echo "==> A test build: the window will say \"$GENIUZ_TEST_BUILD\""
+  echo "==> A test build: the window and the menu will say \"$GENIUZ_TEST_BUILD\""
 fi
 cargo build --release --target aarch64-apple-darwin
 
@@ -63,6 +64,10 @@ ARCHIVED_APP="$ARCHIVE/Products/Applications/Geniuz.app"
 echo "==> Step 4/10: Inject Rust CLI into archived .app's Resources/"
 cp "$CLI_ARM64" "$ARCHIVED_APP/Contents/Resources/geniuz"
 chmod +x "$ARCHIVED_APP/Contents/Resources/geniuz"
+# Before the signing below, which covers Info.plist.
+if [ -n "${GENIUZ_TEST_BUILD:-}" ]; then
+  plutil -replace GeniuzTestBuild -string "$GENIUZ_TEST_BUILD" "$ARCHIVED_APP/Contents/Info.plist"
+fi
 
 echo "==> Step 5/10: Nest Tauri dashboard inside menubar .app's Resources/"
 rm -rf "$ARCHIVED_APP/Contents/Resources/Geniuz.app"

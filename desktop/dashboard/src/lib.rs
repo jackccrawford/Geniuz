@@ -174,6 +174,12 @@ struct FindResult {
     /// The pointers a click can open, in the folders searched or by address in
     /// any folder. The rest may live elsewhere.
     pointer_targets: std::collections::HashMap<String, PointerTarget>,
+    /// Nothing found is close to what was looked for; the nearest are here all the same.
+    /// Said only where it is clear: false promises nothing.
+    none_close: bool,
+    /// How many memories were looked through; the page says so in its own words.
+    searched: usize,
+    /// The line the command line ends on.
     scope: String,
 }
 
@@ -225,6 +231,16 @@ struct StatusReport {
     data_dir_bytes: u64,
     /// The part of it that is the model memories are found by meaning with.
     models_bytes: u64,
+    #[serde(flatten)]
+    claude: ClaudeDesktop,
+    /// True when the program this window runs from has been replaced on disk since it
+    /// started: a newer Geniuz was installed, and this window is still the older one.
+    replaced_since_start: bool,
+}
+
+/// Claude Desktop's settings, as far as they are about Geniuz.
+#[derive(Serialize)]
+struct ClaudeDesktop {
     claude_desktop_configured: bool,
     claude_desktop_has_geniuz: bool,
     claude_desktop_config_path: Option<String>,
@@ -232,9 +248,6 @@ struct StatusReport {
     /// it names one. Claude's Geniuz then keeps and finds there, which need not be
     /// the directory this window shows.
     claude_desktop_home: Option<String>,
-    /// True when the program this window runs from has been replaced on disk since it
-    /// started: a newer Geniuz was installed, and this window is still the older one.
-    replaced_since_start: bool,
 }
 
 /// What Claude Desktop's settings say of Geniuz: whether there is an entry for it,
@@ -804,6 +817,8 @@ fn find(
         }
     };
     let mut memories: Vec<(MemoryEntry, &Folder)> = Vec::new();
+    // Of each folder where something was found, whether any of it may be close.
+    let mut close: Vec<bool> = Vec::new();
     let mut lines: Vec<FindLine> = Vec::new();
     let mode_text;
 
@@ -839,13 +854,19 @@ fn find(
         let backend = geniuz::embedding::create_backend().ok();
         // The query's own names ("names first" on the scope line).
         let asked = dig::names(&query);
+        // The model comes beside the search, which goes by words until it is here.
+        if geniuz::embedding::waiting_for_model() {
+            geniuz::later::when_the_model_is_here(None);
+        }
         let mut found = Vec::new();
+        let started = std::time::Instant::now();
         for f in &targets {
             let db = open(f)?;
             pool += db.count_in(&window).unwrap_or(0);
-            let entries = db
-                .semantic_search_with(&query, &window, limit, backend.as_deref())
-                .or_else(|_| db.keyword_search_in(&query, &window, limit))?;
+            let (entries, none_close) = search_one(&db, &query, &window, limit, backend.as_deref(), started)?;
+            if !entries.is_empty() {
+                close.push(!none_close);
+            }
             add_harvest(&db.harvest(&entries, &query));
             let mut entries = entries;
             db.mark_images(&mut entries);
@@ -898,8 +919,24 @@ fn find(
         names,
         pointers,
         pointer_targets,
+        none_close: !close.is_empty() && !close.contains(&true),
+        searched: pool,
         scope,
     })
+}
+
+/// One folder's part of a search that began at `started`: what it found, and whether none
+/// of it is close. All the folders share one allowance for the memories that still wait
+/// for their vectors, as on the command line: each may hold some, and a search of
+/// hundreds must not stop at every one. By its words where it can't be searched by meaning.
+fn search_one(
+    db: &DatabaseManager, query: &str, window: &geniuz::window::Window, limit: usize,
+    backend: Option<&dyn geniuz::embedding::EmbeddingBackend>, started: std::time::Instant,
+) -> Result<(Vec<MemoryEntry>, bool), String> {
+    let left = geniuz::db::FILL_BUDGET.saturating_sub(started.elapsed());
+    db.search_filling(query, window, limit, backend, left)
+        .map(|s| (s.entries, s.none_close))
+        .or_else(|_| db.keyword_search_in(query, window, limit).map(|entries| (entries, false)))
 }
 
 /// What Find's search by meaning found, in the order it is shown, cut to `limit`.
@@ -977,16 +1014,163 @@ fn get_thread_chain(uuid: String, limit: Option<u32>, folder: Option<String>) ->
 /// before the last update. Off the main thread: it asks the system for its programs.
 #[tauri::command]
 async fn servers_running() -> Result<ServersRunning, String> {
-    Ok(ServersRunning { servers: geniuz::folders::servers_running()?, command: older_command_here() })
+    let now = geniuz::folders::servers_running()?;
+    let late = now.late.into_iter().map(|l| LateApp { app: l.app, opened: l.opened, updated: l.updated }).collect();
+    Ok(ServersRunning { servers: now.servers, late, command: older_command_here() })
 }
 
 #[derive(Serialize)]
 struct ServersRunning {
     #[serde(flatten)]
     servers: geniuz::folders::Servers,
+    late: Vec<LateApp>,
     /// The version of the `geniuz` command, where that is older than this window. AI apps
     /// run the command, and on Linux it and the window are installed each by itself.
     command: Option<String>,
+}
+
+/// The model that search by meaning needs: here, on its way, or not. A memory is kept and
+/// found by its words without it, so the page only says so.
+#[derive(Serialize)]
+struct SearchModel {
+    /// "ready", "fetching", "missing" or "failed" (frontend/src/modelNote.js). Ready, too,
+    /// where nothing is to be said: the engine can't run here, or a service stands in.
+    state: &'static str,
+    /// A service the person set up does its work, since the model couldn't be had.
+    stands_in: bool,
+    /// What there is to fetch, once.
+    bytes: u64,
+}
+
+/// The two files, as the engine pins them (its own numbers are not to be had from here).
+const MODEL_BYTES: u64 = 127_493_916;
+
+/// Asked as the window opens and for as long as the model isn't here: so this is where a
+/// download that was cut short, or failed a while ago, begins again by itself, and where it
+/// is seen that the model has come.
+#[tauri::command(async)]
+fn search_model() -> SearchModel {
+    if !geniuz::embedding::waiting_for_model() {
+        // Another program may have fetched it, and knows only the folders it was kept to by.
+        if has_come(&WAS_AWAY, geniuz::embedding::model_is_here()) {
+            std::thread::spawn(|| {
+                while geniuz::later::is_running() {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+                backfill_in_background(&Registry::from_env());
+            });
+        }
+        return SearchModel { state: "ready", stands_in: false, bytes: MODEL_BYTES };
+    }
+    WAS_AWAY.store(true, std::sync::atomic::Ordering::SeqCst);
+    let dir = std::env::var_os("GENIUZ_MODELS_PATH").map(std::path::PathBuf::from).unwrap_or_else(|| geniuz::data_dir().join("models"));
+    let left = on_its_way(&dir);
+    let resting = geniuz::later::resting() || (left == "failed" && geniuz::embedding::fetch_failed_lately());
+    let state = how_the_model_is(left, geniuz::later::is_running(), resting, begin_again);
+    // The built-in model comes first. A service the person set up stands in only once it is
+    // known that the model can't be had (`create_backend` tells), and tries go on beside it.
+    let chosen = ["GENIUZ_EMBED_URL", "GENIUZ_EMBED_MODEL"].iter().any(|v| std::env::var_os(v).is_some());
+    let stands_in = chosen && geniuz::embedding::create_backend().is_ok();
+    SearchModel { state: if stands_in { "ready" } else { state }, stands_in, bytes: MODEL_BYTES }
+}
+
+/// Whether the model wasn't here when it was last asked about.
+static WAS_AWAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the model has come since it was last asked about: true once, and then every
+/// folder's waiting memories are given their vectors, as when a window opens. This
+/// program's own fetch, if it made one, fills in what it knows of first.
+fn has_come(was_away: &std::sync::atomic::AtomicBool, here: bool) -> bool {
+    here && was_away.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// How the model is, by what a fetch left beside its files (`left`, see `on_its_way`), whether this
+/// program is fetching it, and whether the last try failed too short a while ago for
+/// another. Only where none of that settles it is one begun, for which folders are looked
+/// through: `begin` is told whether the model has been wanted before, and says whether a
+/// fetch is under way then, or None where nothing asked for one.
+fn how_the_model_is(left: &'static str, running: bool, resting: bool, begin: impl FnOnce(bool) -> Option<bool>) -> &'static str {
+    if left == "fetching" || running {
+        return "fetching";
+    }
+    if resting {
+        return "failed";
+    }
+    match begin(left == "failed") {
+        Some(true) => "fetching",
+        Some(false) => "failed",
+        None => left,
+    }
+}
+
+/// When the folders were last looked through for memories that wait: every folder's file is
+/// opened for it, and the page can ask every few seconds.
+static LOOKED_THROUGH: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+fn begin_again(wanted_before: bool) -> Option<bool> {
+    let mut last = LOOKED_THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(30)) {
+        return None;
+    }
+    *last = Some(std::time::Instant::now());
+    begin_for(&folders_waiting(), wanted_before, geniuz::later::when_the_model_is_here)
+}
+
+/// The files of the folders that hold memories without a vector: once the model is here,
+/// each is filled in.
+fn folders_waiting() -> Vec<String> {
+    folders_now(&Registry::from_env()).iter()
+        .map(|f| f.db_path.to_string_lossy().into_owned())
+        .filter(|p| DatabaseManager::open_existing(p).and_then(|db| db.unembedded_count()).is_ok_and(|n| n > 0))
+        .collect()
+}
+
+/// Have the model fetched for the folders that wait for it, and with `again` even for none:
+/// it was wanted before, by a search perhaps. Whether a fetch is under way then, by `fetch`'s
+/// own word; None where there was nothing to ask it for.
+fn begin_for(waiting: &[String], again: bool, fetch: impl Fn(Option<&str>) -> bool) -> Option<bool> {
+    if waiting.is_empty() {
+        return again.then(|| fetch(None));
+    }
+    Some(waiting.iter().map(|p| fetch(Some(p))).fold(false, |any, now| any || now))
+}
+
+/// How a model that isn't in `dir` yet is getting on, by what the engine (src/embedding.rs)
+/// leaves there: a file it holds locked for as long as it downloads, and a note where the
+/// last try failed.
+fn on_its_way(dir: &std::path::Path) -> &'static str {
+    let held = std::fs::File::open(dir.join("download.lock")).is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+    if held {
+        "fetching"
+    } else if dir.join("fetch.failed").exists() {
+        "failed"
+    } else {
+        "missing"
+    }
+}
+
+/// The other computer that what is kept and looked for goes to, while the built-in model
+/// can't be had, where the person set one up for it (GENIUZ_EMBED_URL): the page that says nothing
+/// leaves this computer must not deny it. Only its name: an address can carry a password.
+#[tauri::command]
+fn embeds_elsewhere() -> Option<String> {
+    elsewhere(&std::env::var("GENIUZ_EMBED_URL").ok()?)
+}
+
+fn elsewhere(url: &str) -> Option<String> {
+    let url = tauri::Url::parse(url.trim()).ok()?;
+    let host = url.host_str()?;
+    let here = host == "localhost" || host.ends_with(".localhost") || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    (!here).then(|| host.to_string())
+}
+
+/// When an app that is on the older Geniuz was opened, and when Geniuz was updated, in
+/// seconds since 1970. Only where both are known.
+#[derive(Serialize)]
+struct LateApp {
+    app: String,
+    opened: i64,
+    updated: i64,
 }
 
 /// Only on Linux: a Mac's command is the app's own, and Windows installs the two together.
@@ -1039,7 +1223,34 @@ fn older_command(said: &str, window: &str) -> Option<String> {
     (version.starts_with(|c: char| c.is_ascii_digit()) && version_newer(window, version)).then(|| version.to_string())
 }
 
-#[tauri::command]
+/// Whether Claude Desktop is connected, asked by itself: that needs no folder, and before
+/// there is one it is the first thing to know.
+#[tauri::command(async)]
+fn claude_desktop() -> ClaudeDesktop {
+    let config_path = geniuz::claude_desktop_config_path();
+    let (claude_desktop_configured, claude_desktop_has_geniuz, claude_desktop_home, claude_desktop_config_path) =
+        match &config_path {
+            Some(p) => {
+                let exists = p.exists();
+                let (has_geniuz, home) = std::fs::read_to_string(p)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .map(|v| claude_entry(&v))
+                    .unwrap_or((false, None));
+                // An entry that names no data location uses the usual one: worth saying when
+                // this window is on another.
+                let usual = geniuz::default_data_dir();
+                let home = home.or_else(|| (has_geniuz && usual != geniuz::data_dir()).then(|| usual.to_string_lossy().into_owned()));
+                (exists, has_geniuz, home, Some(p.to_string_lossy().into_owned()))
+            }
+            None => (false, false, None, None),
+        };
+    ClaudeDesktop { claude_desktop_configured, claude_desktop_has_geniuz, claude_desktop_config_path, claude_desktop_home }
+}
+
+/// Off the main thread: the window asks now and then by itself, for the mark beside Status,
+/// and every file under the data directory is looked at.
+#[tauri::command(async)]
 fn get_status() -> Result<StatusReport, String> {
     let db = open_db()?;
     let memory_count = db.count()?;
@@ -1062,26 +1273,6 @@ fn get_status() -> Result<StatusReport, String> {
 
     let models_bytes = dir_size(&geniuz::data_dir().join("models")).unwrap_or(0);
 
-    // Claude Desktop check
-    let config_path = geniuz::claude_desktop_config_path();
-    let (claude_desktop_configured, claude_desktop_has_geniuz, claude_desktop_home, claude_desktop_config_path) =
-        match &config_path {
-            Some(p) => {
-                let exists = p.exists();
-                let (has_geniuz, home) = std::fs::read_to_string(p)
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                    .map(|v| claude_entry(&v))
-                    .unwrap_or((false, None));
-                // An entry that names no data location uses the usual one: worth saying when
-                // this window is on another.
-                let usual = geniuz::default_data_dir();
-                let home = home.or_else(|| (has_geniuz && usual != geniuz::data_dir()).then(|| usual.to_string_lossy().into_owned()));
-                (exists, has_geniuz, home, Some(p.to_string_lossy().into_owned()))
-            }
-            None => (false, false, None, None),
-        };
-
     Ok(StatusReport {
         memory_count,
         embedding_count,
@@ -1090,10 +1281,7 @@ fn get_status() -> Result<StatusReport, String> {
         data_dir,
         data_dir_bytes,
         models_bytes,
-        claude_desktop_configured,
-        claude_desktop_has_geniuz,
-        claude_desktop_config_path,
-        claude_desktop_home,
+        claude: claude_desktop(),
         replaced_since_start: replaced_since_start(),
     })
 }
@@ -1810,12 +1998,18 @@ fn open_update() {
 
 // Folders from before 5.1.6 have no vectors for their gists. Make them while the
 // window is open, in every folder, without asking (Jack, 17 Nov 2026: with so few
-// installs, just backfill). The model is loaded only if some folder needs it, and
-// chosen as `geniuz backfill --all` chooses it, except that this never begins a
-// download, which a first search could begin at the same moment: without the
-// built-in model's files here, only the embedding service (Ollama) is tried.
+// installs, just backfill). The model is loaded only if some folder needs it. With the
+// built-in model only, and only where it is here: these are memories kept earlier, and as in
+// the engine none of those is sent to an embedding service without being asked.
 fn backfill_in_background(reg: &Registry) {
-    geniuz::folders::backfill_all_with(reg, geniuz::embedding::create_backend_without_download);
+    geniuz::folders::backfill_all_with(reg, built_in);
+}
+
+fn built_in() -> Result<Box<dyn geniuz::embedding::EmbeddingBackend>, String> {
+    if !geniuz::embedding::model_is_here() {
+        return Err(geniuz::embedding::NOT_HERE_YET.to_string());
+    }
+    geniuz::embedding::create_backend().and_then(|b| if b.name() == "ollama" { Err("The built-in search model can't run here".to_string()) } else { Ok(b) })
 }
 
 pub fn run() {
@@ -1854,9 +2048,7 @@ pub fn run() {
             // another dashboard window" bug on Windows.
             use tauri::Manager;
             if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
+                bring_forward(&window);
             }
         }))
         // The plugin is used from Rust only (open_folder_dir, open_link). Its own script
@@ -1873,6 +2065,9 @@ pub fn run() {
             take_startup_nav,
             window_outdated,
             servers_running,
+            search_model,
+            claude_desktop,
+            embeds_elsewhere,
             reopen_window,
             kept_by_day,
             kept_by_day_in,
@@ -1933,8 +2128,7 @@ pub fn run() {
                         }
                     }
                     if let Some(window) = go.get_webview_window("main") {
-                        let _ = window.show();
-                        let _ = window.set_focus();
+                        bring_forward(&window);
                         if listening {
                             let _ = window.emit("tray-nav", id.as_str());
                         }
@@ -2113,12 +2307,10 @@ pub fn run() {
                         let Some(window) = app.get_webview_window("main") else { return };
                         match id {
                             "tray_open" => {
-                                let _ = window.show();
-                                let _ = window.set_focus();
+                                bring_forward(&window);
                             }
                             "tray_recent" | "tray_find" | "tray_status" | "tray_settings" => {
-                                let _ = window.show();
-                                let _ = window.set_focus();
+                                bring_forward(&window);
                                 let _ = window.emit("tray-nav", id);
                             }
                             _ => {}
@@ -2134,8 +2326,7 @@ pub fn run() {
                         {
                             let app = tray.app_handle();
                             if let Some(window) = app.get_webview_window("main") {
-                                let _ = window.show();
-                                let _ = window.set_focus();
+                                bring_forward(&window);
                             }
                         }
                     })
@@ -2188,18 +2379,70 @@ pub fn run() {
             // window hides it instead of quitting: the tray, and its update
             // check, stay. "Quit Geniuz" in the tray quits; opening Geniuz again
             // brings the window back (see single_instance above).
-            #[cfg(not(target_os = "macos"))]
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "main" {
+                if cfg!(not(target_os = "macos")) && window.label() == "main" {
                     api.prevent_close();
-                    let _ = window.hide();
+                    close_to_tray(window);
                 }
             }
-            #[cfg(target_os = "macos")]
-            let _ = (window, event);
         })
         .run(context)
         .expect("error while running geniuz-dashboard");
+}
+
+/// True while the page says that the window is about to be hidden.
+static HIDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How long that is said before the window goes (frontend/src/closingNote.js).
+const HIDES_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The window's X, on Windows and Linux: the window is hidden and Geniuz goes on in the
+/// tray. Someone who isn't told takes it for closed, so the first time the page says so
+/// before the window goes. Pressed again meanwhile, it goes at once; opened again from the
+/// tray, it stays.
+fn close_to_tray(window: &tauri::Window) {
+    use std::sync::atomic::Ordering::SeqCst;
+    use tauri::Emitter;
+    let say = !HIDING.swap(false, SeqCst) && PAGE_LISTENING.load(SeqCst) && first_time(&geniuz::data_dir().join("tray-explained"), &SAID_NOW);
+    // Closed from the taskbar while it was minimized: shown first, or it is said to nobody.
+    if say && window.is_minimized().unwrap_or(false) {
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+    if !say || window.emit("closing", ()).is_err() {
+        let _ = window.hide();
+        return;
+    }
+    HIDING.store(true, SeqCst);
+    let window = window.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(HIDES_AFTER);
+        if HIDING.swap(false, SeqCst) {
+            let _ = window.hide();
+        }
+    });
+}
+
+/// Whether the closing has been said since this program started.
+static SAID_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this is the first time, which it is once: an empty file at `mark` remembers.
+/// Where none can be made (before there is a data directory, or one that can't be written
+/// to) it is once for as long as this program runs, which `said` remembers.
+fn first_time(mark: &std::path::Path, said: &std::sync::atomic::AtomicBool) -> bool {
+    let already = said.swap(true, std::sync::atomic::Ordering::SeqCst);
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(mark) {
+        Ok(_) => !already,
+        Err(e) => e.kind() != std::io::ErrorKind::AlreadyExists && !already,
+    }
+}
+
+/// Show the window and bring it to the front, and keep it there if it was about to go.
+fn bring_forward(window: &tauri::WebviewWindow) {
+    HIDING.store(false, std::sync::atomic::Ordering::SeqCst);
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
 }
 
 /// Why the dashboard won't start, said where a person sees it: started from a launcher
@@ -2283,6 +2526,87 @@ mod tests {
             .collect();
         assert_eq!(granted, ["core:default", "core:window:allow-start-dragging", "dialog:allow-save", "dialog:allow-open"]);
         assert_eq!(capability["windows"], serde_json::json!(["main"]));
+    }
+
+    #[test]
+    fn what_is_said_the_first_time_is_said_once() {
+        let dir = std::env::temp_dir().join(format!("geniuz-first-time-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = || std::sync::atomic::AtomicBool::new(false);
+        assert!(first_time(&dir.join("said"), &now()));
+        assert!(!first_time(&dir.join("said"), &now()), "another day");
+        // Before there is a data directory: said, once while the program runs, and
+        // remembered as soon as there is somewhere to.
+        let run = now();
+        assert!(first_time(&dir.join("nowhere/said"), &run));
+        assert!(!first_time(&dir.join("nowhere/said"), &run));
+        std::fs::create_dir_all(dir.join("nowhere")).unwrap();
+        assert!(!first_time(&dir.join("nowhere/said"), &run), "told already, and now remembered");
+        assert!(!first_time(&dir.join("nowhere/said"), &now()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_model_on_its_way_is_told_from_one_that_failed_and_one_nobody_fetches() {
+        let dir = std::env::temp_dir().join(format!("geniuz-model-state-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(on_its_way(&dir.join("nowhere")), "missing");
+        let lock = std::fs::File::create(dir.join("download.lock")).unwrap();
+        assert_eq!(on_its_way(&dir), "missing", "left by an earlier download");
+        lock.try_lock().unwrap();
+        assert_eq!(on_its_way(&dir), "fetching");
+        std::fs::write(dir.join("fetch.failed"), "no network").unwrap();
+        assert_eq!(on_its_way(&dir), "fetching", "trying again");
+        lock.unlock().unwrap();
+        assert_eq!(on_its_way(&dir), "failed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_model_is_fetched_for_every_folder_that_waits_and_for_none_only_again() {
+        let asked = |waiting: &[&str], again, under_way| {
+            let all = std::cell::RefCell::new(Vec::new());
+            let waiting: Vec<String> = waiting.iter().map(|w| w.to_string()).collect();
+            let begun = begin_for(&waiting, again, |p| { all.borrow_mut().push(p.map(String::from)); under_way });
+            (begun, all.into_inner())
+        };
+        assert_eq!(asked(&["a", "b"], false, true), (Some(true), vec![Some("a".into()), Some("b".into())]));
+        assert_eq!(asked(&["a"], true, true), (Some(true), vec![Some("a".into())]));
+        assert_eq!(asked(&["a", "b"], false, false).0, Some(false), "declined, however many wait");
+        assert_eq!(asked(&[], false, true), (None, vec![]), "nothing waits, and nobody has wanted it");
+        assert_eq!(asked(&[], true, true), (Some(true), vec![None]));
+    }
+
+    #[test]
+    fn the_folders_are_filled_in_once_when_the_model_has_come() {
+        let away = std::sync::atomic::AtomicBool::new(false);
+        assert!(!has_come(&away, true), "here all along: the window saw to it as it opened");
+        away.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!has_come(&away, false), "it can't run here, so there is nothing to fill in with");
+        assert!(has_come(&away, true));
+        assert!(!has_come(&away, true), "once");
+    }
+
+    #[test]
+    fn the_model_is_said_to_be_on_its_way_only_while_it_is() {
+        let never = |_| -> Option<bool> { panic!("the folders were looked through") };
+        assert_eq!(how_the_model_is("fetching", false, true, never), "fetching", "another program's");
+        assert_eq!(how_the_model_is("missing", true, false, never), "fetching", "this one's");
+        for left in ["missing", "failed"] {
+            assert_eq!(how_the_model_is(left, false, true, never), "failed", "with a note of it or without");
+            assert_eq!(how_the_model_is(left, false, false, |_| Some(false)), "failed", "declined");
+            assert_eq!(how_the_model_is(left, false, false, |again| { assert_eq!(again, left == "failed"); Some(true) }), "fetching");
+            assert_eq!(how_the_model_is(left, false, false, |_| None), left);
+        }
+    }
+
+    #[test]
+    fn an_embedding_service_on_another_computer_is_named_without_its_password() {
+        assert_eq!(elsewhere("http://sam:secret@studio.local:11434/api/embed").as_deref(), Some("studio.local"));
+        assert_eq!(elsewhere(" https://10.0.0.7/api/embed ").as_deref(), Some("10.0.0.7"));
+        for here in ["http://localhost:11434/api/embed", "http://127.0.0.1:11434", "http://127.0.0.2/", "http://[::1]:11434/", "", "not an address"] {
+            assert_eq!(elsewhere(here), None, "{here}");
+        }
     }
 
     /// Everything under the frontend directory is built into the program and can be
@@ -2987,30 +3311,124 @@ mod tests {
         format!("http://{}/api/embed", addr)
     }
 
-    /// Without the built-in model's files on this computer, the window's backfill makes
-    /// a folder's missing vectors with the embedding service, as `geniuz backfill --all`
-    /// would, and downloads nothing. Shares GENIUZ_HOME with the test below; run first,
-    /// before anything there could fetch the model.
-    fn background_backfill_uses_the_embedding_service(dir: &std::path::Path) {
+    /// Nothing these tests do reaches a network: whatever isn't on this computer is asked for
+    /// through a proxy that takes the connection and says nothing, until it is let go and
+    /// closes each. What it returns lets go.
+    fn no_network() -> impl Fn() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let open = std::sync::Arc::new(std::sync::Mutex::new(Some(Vec::new())));
+        let held = open.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if let Some(held) = held.lock().unwrap().as_mut() { held.push(stream); }
+            }
+        });
+        for name in ["no_proxy", "all_proxy", "https_proxy", "http_proxy"] {
+            std::env::remove_var(name);
+        }
+        for name in ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY"] {
+            std::env::set_var(name, &proxy);
+        }
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+        move || drop(open.lock().unwrap().take())
+    }
+
+    /// The model comes first, as in the engine: memories kept without it wait for it, and
+    /// none is sent to an embedding service, set up or not. What the page is told is what is
+    /// so: that it is being fetched, that it failed, or nothing where a service stands in.
+    /// Shares GENIUZ_HOME with the test below; run first, before anything there keeps.
+    fn memories_wait_for_the_model_and_go_to_no_service(dir: &std::path::Path, let_go: impl Fn()) {
         struct Down;
         impl geniuz::embedding::EmbeddingBackend for Down {
             fn embed(&self, _: &str) -> Result<Vec<f32>, String> { Err("nothing can embed just now".into()) }
             fn name(&self) -> &str { "down" }
         }
+        let until = |what: &str, is: &dyn Fn() -> bool| {
+            let started = std::time::Instant::now();
+            while !is() {
+                assert!(started.elapsed() < std::time::Duration::from_secs(60), "never: {what}");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
         assert!(!geniuz::embedding::model_is_here(), "a scratch home has no model");
         let reg = Registry::from_env();
         let notes = reg.create("Notes", "", None).unwrap();
         let db = DatabaseManager::open_existing(&notes.db_path.to_string_lossy()).unwrap();
         db.keep_with_backend("kept while nothing could embed it", "unembedded", None, Some(&Down)).unwrap();
-        assert_eq!(db.unembedded_memories().unwrap().len(), 1);
+        let waits = |when: &str| {
+            assert_eq!(db.unembedded_memories().unwrap().len(), 1, "{when}: a memory kept earlier was sent to the service");
+        };
+        assert_eq!(folders_waiting(), [notes.db_path.to_string_lossy()], "the folder with a memory that waits, and no other");
 
+        // A service is set up, and answers. The model could still be fetched: it is.
         std::env::set_var("GENIUZ_EMBED_URL", embedding_service_here());
         backfill_in_background(&reg);
+        waits("as the window opens");
+        let now = search_model();
+        assert_eq!((now.state, now.stands_in), ("fetching", false));
+        assert!(WAS_AWAY.load(std::sync::atomic::Ordering::SeqCst), "so that its coming is seen");
+        until("the download is under way", &|| on_its_way(&dir.join("models")) == "fetching");
+        assert_eq!(search_model().state, "fetching");
+
+        // It fails: the service stands in for what is kept and looked for from now on, and
+        // there is nothing to say. The memory from before still waits.
+        let_go();
+        until("it has failed", &|| geniuz::later::resting());
+        let now = search_model();
+        assert_eq!((now.state, now.stands_in), ("ready", true));
+        backfill_in_background(&reg);
+        waits("with the service standing in");
+
+        // With no service it is said that it failed.
         std::env::remove_var("GENIUZ_EMBED_URL");
-        assert!(db.unembedded_memories().unwrap().is_empty(), "the memory has its vector");
-        assert!(db.ungisted_memories().unwrap().is_empty(), "and its gist has one");
+        assert_eq!(search_model().state, "failed");
+        assert!(dir.join("models/fetch.failed").exists(), "there is a note of it");
+        // And where the models can't have a directory (a drive that isn't there, one that can't be
+        // written to) there is no note, and no more is said to be on its way.
+        let file = dir.join("in-the-way");
+        std::fs::write(&file, "").unwrap();
+        std::env::set_var("GENIUZ_MODELS_PATH", file.join("models"));
+        *LOOKED_THROUGH.lock().unwrap() = None;
+        for _ in 0..3 {
+            assert_eq!(on_its_way(&file.join("models")), "missing");
+            assert_eq!(search_model().state, "failed");
+        }
+        assert!(LOOKED_THROUGH.lock().unwrap().is_none(), "and no folder's file is opened to find that out");
+        std::env::remove_var("GENIUZ_MODELS_PATH");
         assert!(!geniuz::embedding::model_is_here(), "and no model was downloaded");
-        assert!(!dir.join("models").join("model.onnx").exists());
+    }
+
+    /// Folders searched together have one allowance for the memories that wait for their
+    /// vectors: once it is spent, the folders after it are searched as they are.
+    /// Shares GENIUZ_HOME with the test below, so it runs in it.
+    fn folders_searched_together_share_one_allowance() {
+        struct Down;
+        impl geniuz::embedding::EmbeddingBackend for Down {
+            fn embed(&self, _: &str) -> Result<Vec<f32>, String> { Err("nothing can embed just now".into()) }
+            fn name(&self) -> &str { "down" }
+        }
+        struct Up;
+        impl geniuz::embedding::EmbeddingBackend for Up {
+            fn embed(&self, _: &str) -> Result<Vec<f32>, String> { Ok((0..384).map(|i| if i == 0 { 1.0 } else { 0.0 }).collect()) }
+            fn name(&self) -> &str { "up" }
+        }
+        let reg = Registry::from_env();
+        let waiting = |name: &str| {
+            let db = DatabaseManager::open_existing(&reg.create(name, "", None).unwrap().db_path.to_string_lossy()).unwrap();
+            db.keep_with_backend("the harbor plan", "harbor", None, Some(&Down)).unwrap();
+            assert_eq!(db.unembedded_count().unwrap(), 1);
+            db
+        };
+        let all = geniuz::window::Window::all();
+        let begun = std::time::Instant::now();
+        let late = begun.checked_sub(geniuz::db::FILL_BUDGET + std::time::Duration::from_secs(1)).unwrap();
+        let (first, last) = (waiting("Searched first"), waiting("Searched last"));
+        let (found, _) = search_one(&first, "harbor", &all, 5, Some(&Up), begun).unwrap();
+        assert_eq!((found.len(), first.unembedded_count().unwrap()), (1, 0), "within it, the memory gets its vector");
+        let (found, none_close) = search_one(&last, "harbor", &all, 5, Some(&Up), late).unwrap();
+        assert_eq!((found.len(), last.unembedded_count().unwrap()), (1, 1), "after it, it is found by its words and goes on waiting");
+        assert!(!none_close);
     }
 
     /// A settings file that can't be read is reported on the page, with its path, not
@@ -3151,8 +3569,10 @@ mod tests {
         // user, wherever GENIUZ_HOME is. These tests' helper has a name of its own.
         std::env::set_var("GENIUZ_EMBED_SOCKET", format!("dashboard-test-{}", std::process::id()));
         std::env::remove_var("XDG_RUNTIME_DIR");
+        let let_go = no_network();
         a_first_launch_with_no_folders_is_told_so();
-        background_backfill_uses_the_embedding_service(&dir);
+        memories_wait_for_the_model_and_go_to_no_service(&dir, let_go);
+        folders_searched_together_share_one_allowance();
         // Every keep below embeds with the service here: the built-in model's directory
         // can't be made (a file stands where it would go), so nothing is downloaded.
         let no_models = dir.join("no-models");
@@ -3170,6 +3590,7 @@ mod tests {
         let lines: Vec<&str> = r.lines.iter().map(|l| l.line.as_str()).collect();
         assert_eq!(lines, ["Asked Devin to retest.", "Devin filed issues."]);
         assert!(r.memories.is_empty());
+        assert_eq!(r.searched, 2);
         assert_eq!(r.scope, "searched: 2 memories · since 24h · grep \"Devin\" · 2 lines in 2 memories");
 
         let r = find("\"the PR\" Cubic".into(), "exact".into(), None, None, None).unwrap();

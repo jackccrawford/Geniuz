@@ -355,11 +355,18 @@ export async function mount(container) {
       resultsEl.appendChild(next);
     }
 
+    // The nearest there are are shown all the same: one of them may be it.
+    if (!empty && r.none_close) {
+      const far = document.createElement('p');
+      far.className = 'find-far';
+      far.textContent = 'Nothing here is close to that. These are the nearest:';
+      resultsEl.appendChild(far);
+    }
     if (!empty) resultsEl.appendChild(list);
 
     const scope = document.createElement('div');
     scope.className = 'find-scope';
-    scope.textContent = r.scope;
+    scope.textContent = `Searched ${fmt.number(r.searched)} ${r.searched === 1 ? 'memory' : 'memories'}`;
     resultsEl.appendChild(scope);
   }
 }

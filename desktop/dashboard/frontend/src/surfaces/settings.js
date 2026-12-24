@@ -144,7 +144,7 @@ export async function mount(container) {
     shell.appendChild(section('Writing', [
       row({
         title: 'Autocorrect as you type',
-        help: 'Off, a memory is kept exactly as you typed it; the AI that reads it understands a typo. On, your computer may change words as you write, and on a Mac a pending correction takes the first click on Keep.',
+        help: 'Off, a memory is kept exactly as you typed it; the AI that reads it understands a typo. On, your computer may change words as you write' + (document.documentElement.classList.contains('os-mac') ? ', and a pending correction takes the first click on Keep.' : '.'),
         control: switchFor('autocorrect'),
       }),
     ]));
@@ -231,10 +231,6 @@ export async function mount(container) {
     kv.className = 'kv-list';
     kv.innerHTML = `
       <div class="kv-list__row">
-        <div class="kv-list__key">Settings version</div>
-        <div class="kv-list__val" data-settings-version></div>
-      </div>
-      <div class="kv-list__row">
         <div class="kv-list__key">App version</div>
         <div class="kv-list__val">${escapeHtml(appVersion || '—')}</div>
       </div>
@@ -243,7 +239,6 @@ export async function mount(container) {
         <div class="kv-list__val">${escapeHtml(dataDir || '—')}</div>
       </div>
     `;
-    shows.push(() => { kv.querySelector('[data-settings-version]').textContent = String(live.stored().version ?? '—'); });
     aboutSection.appendChild(kv);
     shell.appendChild(aboutSection);
   }

@@ -17,9 +17,10 @@ import { openMemory } from '../components/memoryModal.js';
 import { openFolderDialog } from '../components/folderDialog.js';
 import { faceTile } from '../face.js';
 import { welcomePage } from '../components/noFolders.js';
-import { beforeDay, dayName, endOfDay } from '../days.js';
+import { sayToAI } from '../components/sayToAI.js';
+import { dayName, endOfDay, startingFrom } from '../days.js';
 import { daysMosaic } from '../components/daysMosaic.js';
-import { takeNewest, newLabel, steadyRead, onCount, nextFromDay, pagesRemain } from '../follow.js';
+import { takeNewest, newLabel, steadyRead, onCount, pagedList } from '../follow.js';
 
 // Stops the last list's watchers when a new list is drawn, so a list that has been
 // replaced holds nothing.
@@ -27,6 +28,9 @@ let stopThumbs = null;
 let stopFollowing = null;
 // The day the list was started from when its order was turned round: it stays that day.
 let dayKept = null;
+// The mosaic last drawn and the folder it is of: while that is on screen, the page drawn
+// in its place for the same folder (its order turned round) has one that is lit already.
+let lastMosaic = null;
 
 /**
  * `from`: the day the list starts from, pressed in the mosaic of days; null for its
@@ -65,15 +69,12 @@ export async function mount(container, { from = null, days = null } = {}) {
   const readStats = () => api.getFolderStats(mine);
   // How many memories stand before the first one listed: none, unless it starts from a day.
   let skipped = 0;
-  const placeOfDay = async (asc) => {
-    const { after, total } = await api.placeInFolder(mine, asc ? beforeDay(from) : endOfDay(from));
-    return { before: asc ? total - after : after, total };
-  };
+  const asc = (getState().sortDirection || 'desc') === 'asc';
+  const start = from ? startingFrom(from, asc, (at) => api.placeInFolder(mine, at)) : null;
   let stats, recent, kept;
   try {
-    const asc = (getState().sortDirection || 'desc') === 'asc';
     const readPage = async () => {
-      if (from) skipped = (await placeOfDay(asc)).before;
+      if (start) skipped = (await start.place()).before;
       return api.getRecentMemories(PAGE, skipped, asc, mine);
     };
     // Without its days the page is still the page.
@@ -107,8 +108,9 @@ export async function mount(container, { from = null, days = null } = {}) {
   const root = document.createElement('main');
   root.className = 'main';
 
-  const direction = getState().sortDirection || 'desc';
-  const oldestFirst = direction === 'asc';
+  // As it was read: the order can be turned round while it is on its way.
+  const oldestFirst = asc;
+  const direction = asc ? 'asc' : 'desc';
   const folder = (getState().folders?.folders || []).find((f) => f.current);
 
   // Header
@@ -153,10 +155,11 @@ export async function mount(container, { from = null, days = null } = {}) {
       <p class="folder-welcome__title">${escapeHtml(folder?.name || 'This folder')} is empty.</p>
       ${folder?.description ? '' : '<p>What should whoever comes here next know? Say so in its description.</p>'}
       <div class="folder-welcome__actions">
-        <button type="button" class="btn btn--primary" data-action="go-remember">Keep something here</button>
+        <button type="button" class="btn" data-action="go-remember">Keep something here</button>
         ${folder?.description ? '' : '<button type="button" class="btn btn--ghost" data-action="edit-folder">Add a description</button>'}
       </div>
     `;
+    if (folder) empty.querySelector('.folder-welcome__title').after(sayToAI(folder.name));
     empty.querySelector('[data-action="edit-folder"]')?.addEventListener('click', () => openFolderDialog(folder));
     const goBtn = empty.querySelector('[data-action="go-remember"]');
     if (goBtn) goBtn.addEventListener('click', () => document.dispatchEvent(new CustomEvent('geniuz:keep', { detail: folder?.uuid || null })));
@@ -214,11 +217,14 @@ export async function mount(container, { from = null, days = null } = {}) {
   // Memory "number": the oldest is #1 and the newest is the total, whichever way
   // the list runs, so a memory keeps its number when the order flips. Pages
   // arrive in the order shown, so a memory's number follows from its position.
-  let total = stats.total_memories ?? recent.length;
-  const numberAt = (i) => (direction === 'asc' ? skipped + i + 1 : total - skipped - i);
-  let loaded = recent;
-  let served = skipped + recent.length;
-  let more = recent.length === PAGE;
+  const list = pagedList({
+    first: recent, skipped, total: stats.total_memories ?? recent.length, pageSize: PAGE, oldestFirst,
+    read: (at) => api.getRecentMemories(PAGE, at, oldestFirst, mine),
+    // The counts come every 15 seconds, and a hundred kept since the last would put
+    // memories newer than the day on the page.
+    ...start,
+  });
+  const numberAt = (i) => (oldestFirst ? list.skipped + i + 1 : list.total - list.skipped - i);
 
   // The stream, with threads as a tree, like a file manager's folders.
   // The top level holds memories that answer nothing on screen,
@@ -231,7 +237,7 @@ export async function mount(container, { from = null, days = null } = {}) {
   // Rebuilt whenever a page arrives: what's loaded, who answers whom, the top level.
   let numbered, byKey, kids, top, numOf;
   function index() {
-    numbered = loaded.map((m, i) => ({ ...m, _num: numberAt(i) }));
+    numbered = list.loaded.map((m, i) => ({ ...m, _num: numberAt(i) }));
     byKey = new Map(numbered.map((m) => [idKey(m.uuid), m]));
     kids = new Map();
     for (const m of numbered) {
@@ -581,6 +587,7 @@ export async function mount(container, { from = null, days = null } = {}) {
   });
   // The days of this folder, above its list, where there is more than one to go to.
   const pressDay = async (day, toTop = false) => {
+    days.lit();
     // Newest first, the list from today back is the list from now, which follows the folder.
     const to = days.from === day || (!oldestFirst && day === dayName(new Date())) ? null : day;
     const list = days.root.nextElementSibling;
@@ -598,7 +605,8 @@ export async function mount(container, { from = null, days = null } = {}) {
   };
   if (!days && kept && new Set(kept.map((d) => d.date)).size > 1) {
     days = daysMosaic((day) => days.press(day), { tint: folder?.tint });
-    days.light(kept, 0);
+    days.light(kept, 0, lastMosaic?.folder === mine && lastMosaic.root.isConnected);
+    lastMosaic = { folder: mine, root: days.root };
   }
   if (days) {
     // The one on the page now answers the press.
@@ -649,7 +657,7 @@ export async function mount(container, { from = null, days = null } = {}) {
   pager.className = 'stream-pager';
   pager.setAttribute('role', 'status');
   const showPager = (text) => {
-    pager.textContent = text ?? (more ? 'Loading more…' : from ? (oldestFirst ? 'That is the newest one' : 'That is the first one kept here') : (total > PAGE ? `All ${fmt.number(total)} memories shown` : ''));
+    pager.textContent = text ?? (list.more ? 'Loading more…' : from ? (oldestFirst ? 'That is the newest one' : 'That is the first one kept here') : (list.total > PAGE ? `All ${fmt.number(list.total)} memories shown` : ''));
   };
   showPager();
   body.appendChild(pager);
@@ -665,21 +673,11 @@ export async function mount(container, { from = null, days = null } = {}) {
   const leaving = () => drawnOnce && !root.isConnected || !!root.closest('[inert]');
 
   async function loadMore() {
-    if (!more || loading || following || leaving()) return false;
+    if (!list.more || loading || following || leaving()) return false;
     loading = true;
     try {
-      // The offset counts rows the server has handed over, not rows kept: memories
-      // written while reading shift the newest-first list, and counting only the
-      // kept ones could ask for the same page forever.
-      const askedAt = served;
-      const next = await api.getRecentMemories(PAGE, askedAt, direction === 'asc', mine);
       // Left while it was read: nothing more is put on a page on its way out.
-      if (leaving()) return false;
-      const have = new Set(loaded.map((m) => m.uuid));
-      const heldBefore = loaded.length;
-      loaded = loaded.concat(next.filter((m) => !have.has(m.uuid)));
-      served = from ? nextFromDay({ skipped, held: loaded.length, heldBefore, askedAt, got: next.length }) : served + next.length;
-      more = pagesRemain({ got: next.length, pageSize: PAGE, oldestFirst, served, total });
+      if (!(await list.next(() => !leaving()))) return false;
       // Keep the reader's place by the thread they're looking at, not by pixels:
       // a reply arriving on this page can move its thread.
       const view = body.getBoundingClientRect();
@@ -703,7 +701,7 @@ export async function mount(container, { from = null, days = null } = {}) {
     }
     // Replies fold under their threads, so a page can add little height and leave
     // the end still in view; the observer won't fire again by itself, so ask here.
-    if (more && pager.getBoundingClientRect().top < body.getBoundingClientRect().bottom + 800) loadMore();
+    if (list.more && pager.getBoundingClientRect().top < body.getBoundingClientRect().bottom + 800) loadMore();
     return true;
   }
   new IntersectionObserver((seen) => { if (seen.some((x) => x.isIntersecting)) loadMore(); },
@@ -758,19 +756,13 @@ export async function mount(container, { from = null, days = null } = {}) {
         // memory: the count moves, and the pager has pages to bring again.
         const nowStats = await readStats();
         if (!root.isConnected || leaving()) return;
-        total = nowStats.total_memories ?? total;
+        list.grown(nowStats.total_memories ?? list.total);
         sub.textContent = countsLine(nowStats);
-        more = served < total;
       } else {
         const { stats: nowStats, page } = await steadyRead(readStats, () => api.getRecentMemories(PAGE, 0, false, mine));
         if (!root.isConnected || leaving()) return;
-        const took = takeNewest(loaded, page);
-        loaded = took.loaded;
-        // The list is an unbroken run from the newest again, so its length is where the
-        // next page starts.
-        served = loaded.length;
-        if (took.restarted) more = page.length === PAGE;
-        total = nowStats.total_memories ?? total;
+        const took = takeNewest(list.loaded, page);
+        list.fromTheTop(took.loaded, nowStats.total_memories ?? list.total, took.restarted ? page.length === PAGE : undefined);
         sub.textContent = countsLine(nowStats);
         index();
         const anew = drawStream();
@@ -794,12 +786,12 @@ export async function mount(container, { from = null, days = null } = {}) {
     if (!root.isConnected) return;
     if (oldestFirst && asked) {
       // Asked for: bring every one of them, a page at a time, and go to where they are.
-      while (more) {
+      while (list.more) {
         while (loading) await pause(50);
         if (!(await loadMore())) break;
       }
       body.scrollTop = body.scrollHeight;
-    } else if (more && pagerNear()) {
+    } else if (list.more && pagerNear()) {
       loadMore();
     }
   }
@@ -810,25 +802,23 @@ export async function mount(container, { from = null, days = null } = {}) {
     if (!root.isConnected) { document.removeEventListener('geniuz:folder-counts', onCounts); return; }
     if (leaving()) return;
     const now = (ev.detail || []).find((f) => f.uuid === folder?.uuid)?.memories;
-    if (now > total && now !== litFor) { litFor = now; relight(); }
+    if (now > list.total && now !== litFor) { litFor = now; relight(); }
     // Starting from a day back, what is new is not in this part of the list: the places
     // move along by as many, and nothing on the page does.
     if (from) {
-      if (!(now > total)) return;
+      if (!(now > list.total)) return;
       // Asked again, not worked out: one brought in with an old date stands elsewhere.
-      placeOfDay(oldestFirst).then((place) => {
+      start.place().then((place) => {
         if (leaving()) return;
-        skipped = place.before;
-        total = place.total;
-        served = skipped + loaded.length;
-        if (oldestFirst && served < total) { more = true; showPager(); if (pagerNear()) loadMore(); }
+        list.placed(place);
+        if (oldestFirst && list.more) { showPager(); if (pagerNear()) loadMore(); }
       }).catch((e) => console.error('[geniuz] finding the day\'s place failed:', e));
       return;
     }
-    switch (onCount({ now, total, oldestFirst, more, reading: reading() })) {
+    switch (onCount({ now, total: list.total, oldestFirst, more: list.more, reading: reading() })) {
       case 'count':
         // Past pages not yet read, so nothing on screen changes but the number.
-        total = now;
+        list.total = now;
         readStats()
           .then((s) => { if (root.isConnected && !leaving()) sub.textContent = countsLine(s); })
           .catch((e) => console.error('[geniuz] reading the folder\'s counts failed:', e));
@@ -839,7 +829,7 @@ export async function mount(container, { from = null, days = null } = {}) {
         break;
       case 'tell':
         // Pointing to where they are: the top of the list, or oldest first its end.
-        newBtn.innerHTML = `${oldestFirst ? arrowDown : arrowUp}<span>${escapeHtml(newLabel(now - total))}</span>`;
+        newBtn.innerHTML = `${oldestFirst ? arrowDown : arrowUp}<span>${escapeHtml(newLabel(now - list.total))}</span>`;
         newBtn.hidden = false;
         break;
       default:

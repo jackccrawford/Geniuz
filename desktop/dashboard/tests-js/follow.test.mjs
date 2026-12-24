@@ -5,7 +5,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { takeNewest, newLabel, steadyRead, onCount, pagesRemain, nextFromDay } from '../frontend/src/follow.js';
+import { takeNewest, newLabel, steadyRead, onCount, pagesRemain, pagedList } from '../frontend/src/follow.js';
 
 // A folder as the store returns it, newest first: memory n is the n-th ever kept.
 const folder = (count) => Array.from({ length: count }, (_, i) => ({ uuid: `m${count - i}` }));
@@ -176,32 +176,95 @@ test('a folder written to without pause: given up on with the count from before 
   assert.equal(read.stats.total_memories, 252);
 });
 
-test('a list that starts from a day misses none and numbers them right, whenever a memory is kept', () => {
-  const PAGE = 100;
-  // The page's own arithmetic (surfaces/recent.js), over a folder kept in while it is read:
-  // `kept` memories arrive before page `keepBefore`; it is heard of before page
-  // `hearBefore`, or while that page is on its way (`during`).
-  const walk = (keepBefore, hearBefore, during, kept = 1) => {
-    let folder = Array.from({ length: 500 }, (_, i) => 500 - i); // newest first, by number
-    let [total, skipped] = [500, 50];
-    let loaded = folder.slice(skipped, skipped + PAGE);
-    let served = skipped + PAGE;
-    const hear = () => { skipped = folder.indexOf(450); total = folder.length; served = skipped + loaded.length; };
-    for (let page = 1; page < 12; page += 1) {
-      if (page === keepBefore) folder = [...Array.from({ length: kept }, (_, i) => 500 + kept - i), ...folder];
-      if (page === hearBefore && !during) hear();
-      const askedAt = served;
-      const next = folder.slice(askedAt, askedAt + PAGE);
-      if (page === hearBefore && during) hear();
-      const heldBefore = loaded.length;
-      loaded = loaded.concat(next.filter((n) => !loaded.includes(n)));
-      served = nextFromDay({ skipped, held: loaded.length, heldBefore, askedAt, got: next.length });
-    }
-    return loaded.every((n, i) => n === total - skipped - i) && loaded.length === 450;
+// ---- pagedList: a folder that is written to while a list of it is read ----------------
+
+/**
+ * A folder of memories a minute apart, `t` their time, and a list of it that starts from
+ * `day`: newest first the first one no newer than it, oldest first the first no older.
+ * `lands(n, when)` is called before the n-th page's place is asked for ('before'), between
+ * that and the page ('between') and after the page ('after'), and says at which times more land.
+ */
+function dayList({ count = 500, day = 450, oldestFirst = false, lands = () => [], first = 100 }) {
+  let id = 0;
+  const row = (t) => ({ uuid: `r${(id += 1)}`, t });
+  let folder = Array.from({ length: count }, (_, i) => row(count - i));
+  const there = folder.slice();
+  const inOrder = () => (oldestFirst ? folder.slice().reverse() : folder);
+  const land = (times) => { folder = [...times.map(row), ...folder].sort((a, b) => b.t - a.t); };
+  const before = () => folder.filter((m) => (oldestFirst ? m.t < day : m.t > day)).length;
+  const asked = [];
+  let n = 0;
+  const list = pagedList({
+    first: inOrder().slice(before(), before() + first), skipped: before(), total: folder.length, pageSize: first, oldestFirst,
+    belongs: (m) => (oldestFirst ? m.t >= day : m.t <= day),
+    place: async () => { const at = { before: before(), total: folder.length }; land(lands(n, 'between')); return at; },
+    read: async (at) => { asked.push(at); const page = inOrder().slice(at, at + first); land(lands(n, 'after')); return page; },
+  });
+  return {
+    list, asked,
+    async toTheEnd() { for (let k = 0; list.more; k += 1) { assert.ok(k < 200, `still asking: ${asked.slice(-5)}`); n += 1; land(lands(n, 'before')); await list.next(); } },
+    /** Every row that was there and belongs to the list, and which of them it hasn't. */
+    missed: () => there.filter((m) => (oldestFirst ? m.t >= day : m.t <= day) && !list.loaded.some((x) => x.uuid === m.uuid)).length,
+    strays: () => list.loaded.filter((m) => (oldestFirst ? m.t < day : m.t > day)).length,
+    twice: () => list.loaded.length - new Set(list.loaded.map((m) => m.uuid)).size,
+    total: () => folder.length,
   };
-  for (const during of [false, true]) {
-    for (const [keep, heard] of [[1, 1], [1, 2], [2, 3], [2, 4], [3, 3]]) {
-      for (const many of [1, 30, 100]) assert.ok(walk(keep, heard, during, many), `${many} kept before page ${keep}, heard ${during ? 'during' : 'before'} ${heard}`);
-    }
+}
+const times = (n, t) => Array.from({ length: n }, () => t);
+const onlyFurther = (asked) => asked.every((at, i) => !i || at > asked[i - 1]);
+
+test('a list from a day holds nothing newer than it, however many are kept between two counts', async () => {
+  for (const many of [1, 30, 100, 250, 1000]) {
+    const l = dayList({ lands: (n, when) => (n === 2 && when === 'before' ? times(many, 600) : []) });
+    await l.toTheEnd();
+    assert.deepEqual([l.strays(), l.missed(), l.twice()], [0, 0, 0], `${many} kept`);
+    assert.equal(l.list.loaded.length, 450);
+    assert.ok(l.asked.length <= 6, `${l.asked.length} pages: those newer than the day are passed by, not read through`);
+    l.list.loaded.forEach((m, i) => assert.equal(l.list.total - l.list.skipped - i, m.t, 'each has its own number'));
   }
+});
+
+test('rows that land inside the list, as from a clock set back, never have it ask for one page twice', async () => {
+  for (const many of [1, 99, 100, 101, 350]) {
+    const l = dayList({ lands: (n, when) => (n === 1 && when === 'before' ? times(many, 440) : []) });
+    await l.toTheEnd();
+    assert.ok(onlyFurther(l.asked), `${l.asked}`);
+    assert.deepEqual([l.strays(), l.missed(), l.twice()], [0, 0, 0], `${many} landed`);
+    assert.ok(l.asked.length <= Math.ceil((450 + many) / 100), `${l.asked.length} pages for ${450 + many} rows`);
+  }
+});
+
+test('wherever rows land, and whenever, none that was there is missed, in either order', async () => {
+  let h = 7;
+  const chance = (n) => { h = (Math.imul(h, 1103515245) + 12345) & 0x7fffffff; return (h >> 8) % n; };
+  for (let run = 0; run < 400; run += 1) {
+    const oldestFirst = run % 2 === 1;
+    const day = oldestFirst ? 50 : 450;
+    const l = dayList({ oldestFirst, day, lands: (n, when) => (n > 6 || chance(3) ? [] : Array.from({ length: chance(260) }, () => (chance(2) ? chance(500) : 600 + n))) });
+    await l.toTheEnd();
+    assert.ok(onlyFurther(l.asked), `run ${run}: ${l.asked}`);
+    assert.deepEqual([l.strays(), l.missed(), l.twice()], [0, 0, 0], `run ${run}`);
+  }
+});
+
+test('told meanwhile that the day has moved, the list goes on from there', async () => {
+  let arrive;
+  const rows = Array.from({ length: 400 }, (_, i) => ({ uuid: `m${i}` }));
+  const l = pagedList({ first: rows.slice(50, 150), skipped: 50, total: 400, pageSize: 100, read: (at) => new Promise((ok) => { arrive = () => ok(rows.slice(at, at + 100)); }) });
+  const page = l.next();
+  l.placed({ before: 300, total: 650 });
+  arrive(); await page;
+  assert.deepEqual([l.skipped, l.total, l.served], [300, 650, 300]);
+  // Nothing is taken from a page no longer wanted.
+  const held = l.loaded;
+  const unwanted = l.next(() => false); arrive();
+  assert.equal(await unwanted, false);
+  assert.equal(l.loaded, held);
+});
+
+test('oldest first from a day, what is kept once its end is reached is still to come', async () => {
+  const l = dayList({ count: 120, day: 50, oldestFirst: true });
+  assert.equal(l.list.more, false);
+  l.list.placed({ before: 49, total: 121 });
+  assert.equal(l.list.more, true);
 });

@@ -30,6 +30,9 @@ import { isNoFolders } from './components/noFolders.js';
 import { pageDrawer } from './place.js';
 import { folderSwitcher } from './folderSwitch.js';
 import { notePlace, handOver, takeBackHandover, whereToStart } from './whereabouts.js';
+import { askWhen, lookAtStatus, lookNowAndThen, sayWhatNeeds } from './statusMark.js';
+import { followModel } from './modelNote.js';
+import { showClosingNote } from './closingNote.js';
 import { openFacePicker } from './components/facePicker.js';
 
 // Tag the document so CSS can target Tauri-specific rules.
@@ -131,7 +134,24 @@ async function bootstrap() {
   // change it before anyone listened, and draw nothing.
   subscribe((s) => { notePlace(sessionStorage, s); renderSurface(mainHost); });
   notePlace(sessionStorage, getState());
+  if (api.isTauri()) {
+    watchStatus();
+    // A memory kept or looked for is what brings the model here, the first time.
+    const { wanted } = followModel({ read: api.searchModel, say: (line) => aside.showModel(line) });
+    document.addEventListener('geniuz:keeping', wanted);
+    document.addEventListener('geniuz:find', (ev) => { if (ev.detail?.query) wanted(); });
+  }
   await renderSurface(mainHost);
+}
+
+// Whether anything on Status needs attention, for the mark beside it in the sidebar.
+function watchStatus() {
+  const { ask } = lookNowAndThen({
+    look: () => lookAtStatus(api, getState()),
+    say: (needs) => sayWhatNeeds(needs),
+    may: () => !document.hidden && getState().currentSurface !== 'status',
+  });
+  askWhen(ask, { win: window, doc: document, subscribe, state: getState });
 }
 
 // A Geniuz installed over the one this window is running: once seen, said in the
@@ -385,6 +405,7 @@ async function wireMenuEvents() {
 
   await listen('menu', (event) => handleNav(event.payload));
   await listen('tray-nav', (event) => handleNav(event.payload));
+  await listen('closing', showClosingNote);
   // A page asked for before this was listening (the Mac menu bar's Settings).
   api.takeStartupNav().then((id) => { if (id) handleNav(id); }).catch(() => {});
 }

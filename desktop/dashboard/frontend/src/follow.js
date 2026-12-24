@@ -60,15 +60,74 @@ export function pagesRemain({ got, pageSize, oldestFirst, served, total }) {
 }
 
 /**
- * Where the next page starts, for a list that starts from a day: after the `skipped` that
- * stand before its first, and the `held` that it holds. Counted from those and not from
- * what was asked for: a memory kept meanwhile moves everything along, newest first, and
- * the page after it brings one the list had. A page that brought nothing but those is
- * passed by, or it would be asked for again without end. `askedAt` is where the page was
- * asked for, and `got` how many it brought.
+ * The rows of a list that is read a page at a time, and where the next page starts.
+ *
+ * A page is asked for by how many rows stand before it, and the folder goes on being
+ * written to meanwhile: rows land before the list's first, inside what it holds, after
+ * what it holds (a computer whose clock was set back, memories brought in with old dates).
+ * So the next page starts where the last one ended. Whatever has landed since can only have
+ * pushed the rows not yet read further on, so none of them is passed over; a row the list
+ * has is left out when it comes again; and every page starts further on than the one before
+ * it, so one that brought nothing new is not asked for again.
+ *
+ * A list that starts from a day asks where that day stands before each page (`place`),
+ * and never starts one before it: what is newer than the day would come into the list.
+ * More can land between that answer and the page, so each row is looked at too (`belongs`).
+ *
+ * @param {{ first: { uuid: string }[], skipped?: number, total: number, pageSize: number, oldestFirst?: boolean,
+ *   read: (at: number) => Promise<{ uuid: string }[]>, place?: (() => Promise<{ before: number, total: number }>) | null,
+ *   belongs?: (row: any) => boolean }} how
+ *   `first`: the first page; `skipped`: how many rows of the folder stand before the list's first
  */
-export function nextFromDay({ skipped, held, heldBefore, askedAt, got }) {
-  return held > heldBefore || !got ? skipped + held : Math.max(skipped + held, askedAt + got);
+export function pagedList({ first, skipped = 0, total, pageSize, oldestFirst = false, read, place = null, belongs = () => true }) {
+  const list = {
+    loaded: first,
+    skipped,
+    total,
+    /** Where the last page ended: how many of the folder's rows are read, or stand before the list. */
+    served: skipped + first.length,
+    more: first.length === pageSize,
+
+    /** The day stands elsewhere now, or the folder holds more. */
+    placed({ before, total: now }) {
+      list.skipped = before;
+      list.total = now;
+      list.served = Math.max(list.served, before);
+      if (oldestFirst && list.served < now) list.more = true;
+    },
+
+    /**
+     * Read the next page. False where it is no longer wanted (`still` says no once it has
+     * arrived), and then the list is as it was.
+     */
+    async next(still = () => true) {
+      if (place) list.placed(await place());
+      const at = list.served;
+      const page = await read(at);
+      if (!still()) return false;
+      const have = new Set(list.loaded.map((m) => m.uuid));
+      list.loaded = list.loaded.concat(page.filter((m) => !have.has(m.uuid) && belongs(m)));
+      // (Told meanwhile that the day has moved on past it: from there, then.)
+      list.served = Math.max(at + page.length, list.skipped);
+      list.more = pagesRemain({ got: page.length, pageSize, oldestFirst, served: list.served, total: list.total });
+      return true;
+    },
+
+    /** The list starts from the folder's newest again, an unbroken run: its length is where the next page starts. */
+    fromTheTop(loaded, now, more = list.more) {
+      list.loaded = loaded;
+      list.served = loaded.length;
+      list.total = now;
+      list.more = more;
+    },
+
+    /** Oldest first, what was kept since is after the last one, for the pages to bring. */
+    grown(now) {
+      list.total = now;
+      list.more = list.served < now;
+    },
+  };
+  return list;
 }
 
 /**

@@ -1499,6 +1499,26 @@ pub struct AppServers {
     pub older_in: Vec<String>,
 }
 
+/// The servers, and for the apps on an older one the two times that explain it.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ServersNow {
+    #[serde(flatten)]
+    pub servers: Servers,
+    pub late: Vec<Late>,
+}
+
+/// When an app with an older server, or one that may be older, was opened, and when Geniuz
+/// was updated: "still the older one" alone reads, to someone who opened the app again just
+/// before the update, as if that had failed. In seconds since 1970. An app is only here
+/// where both are known and in that order.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Late {
+    pub app: String,
+    /// The one opened first, where several are open.
+    pub opened: i64,
+    pub updated: i64,
+}
+
 /// An app as [`app_of`] finds it.
 #[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1510,23 +1530,26 @@ pub(super) struct AppFound {
 }
 
 #[cfg(unix)]
-pub fn servers_running() -> Result<Servers, String> {
+pub fn servers_running() -> Result<ServersNow, String> {
     let own = std::env::current_exe().and_then(std::fs::canonicalize).map_err(|e| format!("this program's own file can't be found: {}.", e))?;
     // Where install.sh puts the command line. On Linux the window is a package of its own,
     // somewhere else, and those are its servers; each is judged by its own file, so one
     // whose command line was not updated with the window passes for current. On a Mac the
     // app brings its own command line, and one left there is another, older installation.
     let bin = if cfg!(target_os = "linux") { std::fs::canonicalize(crate::data_dir().join("bin")).ok() } else { None };
-    Ok(count_servers(&own, bin.as_deref(), &other_geniuz_programs()?, &owner_and_start, &program_of, &|pid| app_of(pid, &parent_of, &working_dir)))
+    let servers = other_geniuz_programs()?;
+    // After the servers: whatever started one of them is there to be found.
+    let there = Everything::now()?;
+    Ok(look_at_servers(&own, bin.as_deref(), &servers, &|pid| there.started(pid), &program_of, &|pid| app_of(pid, &|pid| there.parent(pid), &working_dir), &opened_at))
 }
 
 #[cfg(not(unix))]
-pub fn servers_running() -> Result<Servers, String> {
-    Ok(Servers::default())
+pub fn servers_running() -> Result<ServersNow, String> {
+    Ok(ServersNow::default())
 }
 
-/// [`servers_running`], with the programs and the looks at each of them given.
-#[cfg(unix)]
+/// [`look_at_servers`], without the times.
+#[cfg(all(unix, test))]
 pub(super) fn count_servers(
     own: &Path,
     bin: Option<&Path>,
@@ -1535,10 +1558,25 @@ pub(super) fn count_servers(
     file_of: &dyn Fn(u32) -> Option<PathBuf>,
     app: &dyn Fn(u32) -> Option<(u32, Option<AppFound>)>,
 ) -> Servers {
+    look_at_servers(own, bin, programs, started, file_of, app, &|_| None).servers
+}
+
+/// [`servers_running`], with the programs and the looks at each of them given.
+#[cfg(unix)]
+fn look_at_servers(
+    own: &Path,
+    bin: Option<&Path>,
+    programs: &[Running],
+    started: &dyn Fn(u32) -> Started,
+    file_of: &dyn Fn(u32) -> Option<PathBuf>,
+    app: &dyn Fn(u32) -> Option<(u32, Option<AppFound>)>,
+    opened: &dyn Fn(u32) -> Option<i64>,
+) -> ServersNow {
     let ours = |file: &Path| installation(file) == installation(own) || (bin.is_some() && file.parent() == bin);
     let mut found = Servers::default();
-    // How each is: 0 current, 1 it can't be told, 2 older. The app it belongs to, last.
-    let mut run_by: Vec<(u8, Option<(u32, Option<AppFound>)>)> = Vec::new();
+    // How each is: 0 current, 1 it can't be told, 2 older. When what it is older than was
+    // put in place. The app it belongs to, last.
+    let mut run_by: Vec<(u8, Option<i64>, Option<(u32, Option<AppFound>)>)> = Vec::new();
     for r in programs {
         let Some(named) = r.program.trim_end().strip_suffix(" mcp serve").map(Path::new) else { continue };
         let when = match started(r.pid) {
@@ -1551,12 +1589,14 @@ pub(super) fn count_servers(
         // replaced is found by the system where the old file went (an app moved aside, the
         // Trash), or nowhere, and would pass for another installation's (measured).
         let file = if named.is_absolute() { Some(named.to_path_buf()) } else { file_of(r.pid) };
+        let mut updated = when.and_then(|_| placed_at(own));
         match file.and_then(|f| std::fs::canonicalize(f).ok()) {
             Some(file) if ours(&file) => match when {
                 // Of its own installation, so that only its start is judged.
                 Some(when) => {
                     found.running += 1;
                     found.older += usize::from(!is_current(&file, &file, &r.program, when));
+                    updated = placed_at(&file);
                 }
                 None => found.unsure += 1,
             },
@@ -1568,18 +1608,27 @@ pub(super) fn count_servers(
         }
         if (found.running, found.unsure) != (running, unsure) {
             let how = if found.older > older { 2 } else if found.unsure > unsure { 1 } else { 0 };
-            run_by.push((how, app(r.pid)));
+            run_by.push((how, updated, app(r.pid)));
         }
     }
     // The older ones first, so that a program with one of each is an older one.
-    run_by.sort_by_key(|(how, _)| std::cmp::Reverse(*how));
+    run_by.sort_by_key(|(how, ..)| std::cmp::Reverse(*how));
     let mut seen = std::collections::HashSet::new();
-    for (how, program) in run_by {
+    // For each kind of app with a late one: when each of those was opened and Geniuz updated.
+    let mut times: Vec<(String, Vec<Option<(i64, i64)>>)> = Vec::new();
+    for (how, updated, program) in run_by {
         if program.as_ref().is_some_and(|(pid, _)| !seen.insert(*pid)) {
             continue; // another connection of the same one
         }
+        let since = if how > 0 { program.as_ref().and_then(|(pid, _)| opened(*pid)).zip(updated) } else { None };
         let app = program.and_then(|(_, app)| app);
         let name = app.as_ref().map(|a| a.other.clone().unwrap_or_else(|| a.name.to_string()));
+        if let Some(name) = name.as_ref().filter(|_| how > 0) {
+            match times.iter_mut().find(|(n, _)| n == name) {
+                Some((_, all)) => all.push(since),
+                None => times.push((name.clone(), vec![since])),
+            }
+        }
         let at = found.apps.iter().position(|a| a.name == name).unwrap_or_else(|| {
             found.apps.push(AppServers { name, ..AppServers::default() });
             found.apps.len() - 1
@@ -1590,7 +1639,83 @@ pub(super) fn count_servers(
         kind.unsure += usize::from(how == 1);
         if how > 0 { kind.older_in.extend(app.and_then(|a| a.place)); }
     }
-    found
+    // One that can't be told could be the oldest: then nothing is said.
+    let late = times.into_iter().filter_map(|(app, all)| {
+        let all = all.into_iter().collect::<Option<Vec<_>>>()?;
+        let (opened, updated) = (all.iter().map(|t| t.0).min()?, all.iter().map(|t| t.1).max()?);
+        (opened <= updated).then_some(Late { app, opened, updated })
+    });
+    ServersNow { late: late.collect(), servers: found }
+}
+
+/// When the program `file` was put where it is, in seconds since 1970: the change time
+/// [`is_current`] goes by, which a package's build times don't reach. An app bundle unpacked
+/// earlier and then moved into place keeps its files' times, so there the time the bundle
+/// was added to its directory counts where it is later.
+#[cfg(unix)]
+fn placed_at(file: &Path) -> Option<i64> {
+    use std::os::unix::fs::MetadataExt;
+    let changed = std::fs::metadata(file).ok()?.ctime();
+    #[cfg(target_os = "macos")]
+    if let Some(added) = installation(file).filter(|p| p.extension().is_some_and(|e| e == "app")).and_then(|b| added_at(&b)) {
+        return Some(changed.max(added));
+    }
+    Some(changed)
+}
+
+/// When macOS says something was added to the directory it is in (Finder's Date Added).
+#[cfg(target_os = "macos")]
+fn added_at(path: &Path) -> Option<i64> {
+    use std::os::unix::ffi::OsStrExt;
+    #[repr(C, packed(4))]
+    struct Answer {
+        length: u32,
+        added: libc::timespec,
+    }
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: all zeroes is a valid value of both. The path ends in a zero, the call is told
+    // the answer's size, and what it wrote is read only where it says it wrote all of it.
+    let mut asked: libc::attrlist = unsafe { std::mem::zeroed() };
+    asked.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+    asked.commonattr = libc::ATTR_CMN_ADDEDTIME;
+    let mut answer: Answer = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<Answer>();
+    let got = unsafe { libc::getattrlist(path.as_ptr(), (&raw mut asked).cast(), (&raw mut answer).cast(), size, 0) };
+    let (length, added) = (answer.length, answer.added);
+    (got == 0 && length as usize == size && added.tv_sec > 0).then_some(added.tv_sec)
+}
+
+/// When a program was started, in seconds since 1970, as the system keeps it: the same at
+/// every look, where a time worked out from `ps`'s "how long ago" can differ by a second.
+#[cfg(target_os = "macos")]
+fn opened_at(pid: u32) -> Option<i64> {
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: all zeroes is a valid value of it, the call is told its size, and it is
+    // read only where the whole of it was written.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let got = unsafe { libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    (got == size && info.pbi_start_tvsec > 0).then_some(info.pbi_start_tvsec as i64)
+}
+
+#[cfg(target_os = "linux")]
+fn opened_at(pid: u32) -> Option<i64> {
+    // SAFETY: sysconf only answers.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    started_in_proc(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?, &std::fs::read_to_string("/proc/stat").ok()?, ticks as i64)
+}
+
+/// A program's start from its `/proc/<pid>/stat` (field 22, in ticks since the computer was
+/// started) and `/proc/stat` (`btime`, when that was). Its name, in brackets, can hold anything.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn started_in_proc(stat: &str, system: &str, ticks: i64) -> Option<i64> {
+    let after: i64 = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()?;
+    let begun: i64 = system.lines().find_map(|l| l.strip_prefix("btime "))?.trim().parse().ok()?;
+    (ticks > 0).then(|| begun + after / ticks)
+}
+
+#[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+fn opened_at(_pid: u32) -> Option<i64> {
+    None
 }
 
 /// The app that runs the program `pid`: which program that is, and its name as a person
@@ -1663,8 +1788,59 @@ pub(super) fn app_of(pid: u32, up: &dyn Fn(u32) -> Option<(u32, String)>, place:
     None
 }
 
-/// A program's parent, and the name or path that one runs under, by `ps`.
+/// Every program running, by one `ps`. Asked for each server and each program above it, it
+/// was run a hundred times over for twenty servers, and Status asks every few seconds.
 #[cfg(unix)]
+struct Everything {
+    /// Read before `ps` runs, as in [`owner_and_start`].
+    at: std::time::SystemTime,
+    /// Each program's parent, its owner, how long it has run, and its name or path.
+    programs: std::collections::HashMap<u32, (u32, u32, String, String)>,
+}
+
+#[cfg(unix)]
+impl Everything {
+    fn now() -> Result<Everything, String> {
+        let at = std::time::SystemTime::now();
+        let out = std::process::Command::new("ps")
+            .args(["-A", "-ww", "-o", "pid=", "-o", "ppid=", "-o", "uid=", "-o", "etime=", "-o", "comm="])
+            .output()
+            .map_err(|e| format!("ps couldn't be run: {}", e))?;
+        if !out.status.success() {
+            return Err(format!("ps failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        let read = |line: &str| {
+            let mut rest = line;
+            // A name can hold spaces, so it is whatever follows the other four.
+            let mut next = || {
+                let (word, after) = rest.trim_start().split_once(char::is_whitespace)?;
+                rest = after;
+                Some(word)
+            };
+            let (pid, parent, owner, ago) = (next()?, next()?, next()?, next()?);
+            Some((pid.parse().ok()?, (parent.parse().ok()?, owner.parse().ok()?, ago.to_string(), rest.trim().to_string())))
+        };
+        Ok(Everything { at, programs: String::from_utf8_lossy(&out.stdout).lines().filter_map(read).collect() })
+    }
+
+    fn started(&self, pid: u32) -> Started {
+        let Some((_, owner, ago, _)) = self.programs.get(&pid) else { return Started::Gone };
+        // SAFETY: geteuid takes nothing and can't fail.
+        if *owner != unsafe { libc::geteuid() } {
+            return Started::AnotherPersons;
+        }
+        parse_etime(ago).and_then(|ago| self.at.checked_sub(ago)).map_or(Started::Unknown, Started::At)
+    }
+
+    /// A program's parent, and the name or path that one runs under.
+    fn parent(&self, pid: u32) -> Option<(u32, String)> {
+        let parent = self.programs.get(&pid)?.0;
+        self.programs.get(&parent).filter(|p| !p.3.is_empty()).map(|p| (parent, p.3.clone()))
+    }
+}
+
+/// A program's parent, and the name or path that one runs under, by `ps`.
+#[cfg(all(unix, test))]
 pub(super) fn parent_of(pid: u32) -> Option<(u32, String)> {
     let ps = |what: &str, pid: u32| {
         let out = std::process::Command::new("ps").args(["-o", what, "-p", &pid.to_string()]).output().ok()?;
@@ -1937,4 +2113,131 @@ pub(super) fn parse_tasklist(text: &str) -> Vec<Running> {
             is_geniuz_program(&name).then_some(Running { pid, program: name })
         })
         .collect()
+}
+
+#[cfg(all(test, unix))]
+mod times {
+    use super::*;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn now() -> i64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64
+    }
+
+    /// An app on an older server is given with when it was opened and when Geniuz was
+    /// updated; the one opened first, where there are several; not at all where a time
+    /// isn't known.
+    #[test]
+    fn a_late_app_has_the_two_times_that_explain_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = std::fs::canonicalize(tmp.path()).unwrap().join("Geniuz.app/Contents/Resources");
+        std::fs::create_dir_all(&app).unwrap();
+        let cli = app.join("geniuz");
+        std::fs::write(&cli, "program").unwrap();
+        let placed = placed_at(&cli).unwrap();
+        assert!((now() - placed).abs() < 60);
+        let serve = |pid| Running { pid, program: format!("{} mcp serve", cli.display()) };
+        // 1 and 2 are two of Cursor's, 3 is Claude Desktop's, 4 one of its started since.
+        let started = |pid: u32| Started::At(SystemTime::now() + Duration::from_secs(60) - Duration::from_secs(if pid == 4 { 0 } else { 600 }));
+        let named = |pid: u32| {
+            let (top, name) = if pid < 3 { (90 + pid, "Cursor") } else { (99, "Claude Desktop") };
+            Some((top, Some(AppFound { name, other: None, place: None })))
+        };
+        let look = |programs: &[Running], opened: &dyn Fn(u32) -> Option<i64>| look_at_servers(&cli, None, programs, &started, &|_| None, &named, opened).late;
+        let known = |pid: u32| Some(placed - i64::from(pid));
+        assert_eq!(
+            look(&[serve(1), serve(2), serve(3), serve(4)], &known),
+            [Late { app: "Cursor".into(), opened: placed - 92, updated: placed }, Late { app: "Claude Desktop".into(), opened: placed - 99, updated: placed }]
+        );
+        assert_eq!(look(&[serve(4)], &known), [], "not late");
+        assert_eq!(look(&[serve(1), serve(2)], &|pid| known(pid).filter(|_| pid == 91)), [], "the other could be the older");
+        assert_eq!(look(&[serve(1)], &|_| Some(placed + 5)), [], "opened after the update: the two can't both be right");
+    }
+
+    /// On Linux the command and the window are installed each by itself: what a server is
+    /// older than is its own file, not the window's.
+    #[test]
+    fn a_late_server_is_older_than_its_own_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let (window, bin) = (home.join("usr/geniuz-dashboard"), home.join("bin"));
+        std::fs::create_dir_all(window.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(&window, "program").unwrap();
+        std::thread::sleep(Duration::from_millis(2100));
+        let command = bin.join("geniuz.bin");
+        std::fs::write(&command, "program").unwrap();
+        let (windows, own) = (placed_at(&window).unwrap(), placed_at(&command).unwrap());
+        assert!(own >= windows + 2);
+        let there = [Running { pid: 1, program: format!("{} mcp serve", command.display()) }];
+        let named = |_: u32| Some((90, Some(AppFound { name: "Cursor", other: None, place: None })));
+        let long_ago = |_: u32| Started::At(SystemTime::now() - Duration::from_secs(600));
+        let look = |started: &dyn Fn(u32) -> Started| look_at_servers(&window, Some(&bin), &there, started, &|_| None, &named, &|_| Some(windows - 60)).late;
+        assert_eq!(look(&long_ago), [Late { app: "Cursor".into(), opened: windows - 60, updated: own }]);
+        assert_eq!(look(&|_| Started::AnotherPersons), [], "another person's app is not this person's to open again");
+    }
+
+    /// In a look at every program, another person's are told from one's own.
+    #[test]
+    fn another_persons_program_is_told_by_its_owner() {
+        // SAFETY: geteuid takes nothing and can't fail.
+        let me = unsafe { libc::geteuid() };
+        let at = SystemTime::now();
+        let one = |owner| (1, owner, "10:00".to_string(), "/usr/bin/geniuz".to_string());
+        let there = Everything { at, programs: [(5, one(me)), (6, one(me + 1)), (7, (1, me, "?".into(), String::new()))].into() };
+        assert!(matches!(there.started(5), Started::At(when) if when == at - Duration::from_secs(600)));
+        assert!(matches!(there.started(6), Started::AnotherPersons));
+        assert!(matches!(there.started(7), Started::Unknown));
+        assert!(matches!(there.started(8), Started::Gone));
+    }
+
+    /// An app unpacked earlier and then moved into place was put there when it was moved.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_app_moved_into_place_was_put_there_then() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (from, to) = (tmp.path().join("from"), tmp.path().join("to"));
+        std::fs::create_dir_all(from.join("Geniuz.app")).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(from.join("Geniuz.app/geniuz"), "program").unwrap();
+        let unpacked = placed_at(&from.join("Geniuz.app/geniuz")).unwrap();
+        std::thread::sleep(Duration::from_millis(2100));
+        std::fs::rename(from.join("Geniuz.app"), to.join("Geniuz.app")).unwrap();
+        assert!(placed_at(&to.join("Geniuz.app/geniuz")).unwrap() >= unpacked + 2);
+    }
+
+    /// One look at everything says of each program what a look at that one says.
+    #[test]
+    fn one_look_at_every_program_says_what_a_look_at_each_does() {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let there = Everything::now().unwrap();
+        for pid in [child.id(), std::process::id()] {
+            assert_eq!(there.parent(pid), parent_of(pid), "{pid}");
+            let (Started::At(one), Started::At(other)) = (there.started(pid), owner_and_start(pid)) else { panic!("{pid} is this person's, and running") };
+            let apart = one.duration_since(other).or_else(|_| other.duration_since(one)).unwrap();
+            assert!(apart < Duration::from_secs(10), "{apart:?}");
+        }
+        assert_eq!(there.parent(child.id()).unwrap().0, std::process::id());
+        assert!(matches!(there.started(1), Started::AnotherPersons | Started::At(_)));
+        assert!(matches!(there.started(u32::MAX - 1), Started::Gone));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn a_programs_start_is_read_as_the_system_keeps_it() {
+        // The name can hold spaces and brackets.
+        let stat = "4242 (a (odd) name) S 1 4242 4242 0 -1 4194560 1 2 3 4 5 6 7 8 20 0 9 0 360150 123 456";
+        assert_eq!(started_in_proc(stat, "cpu 1 2 3\nbtime 1798000000\nprocesses 9\n", 100), Some(1798003601));
+        assert_eq!(started_in_proc("4242 (x) S 1", "btime 1798000000\n", 100), None);
+        assert_eq!(started_in_proc(stat, "cpu 1\n", 100), None);
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let opened = opened_at(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            assert!((now() - opened.unwrap()).abs() < 10, "{opened:?}");
+        }
+        assert_eq!(opened_at(u32::MAX - 1), None);
+    }
 }

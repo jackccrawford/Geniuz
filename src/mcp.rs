@@ -78,7 +78,14 @@ fn tool_result(id: Value, text: &str, is_error: bool) -> JsonRpcResponse {
 ///
 /// Worded as explanation, not orders (Jack, 9 Nov): a model reads "do this, then that"
 /// from a tool as a possible injection, and asks before keeping on the user's behalf.
-const INSTRUCTIONS: &str = "Geniuz keeps notes that last beyond this chat, on this computer. \
+///
+/// "Notes" and not "memories", though everything a person sees says memories. Measured
+/// 24 Dec 2026 beside an app with a memory of its own (fresh claude -p, two requests to
+/// keep something, three models, 120 runs each): Geniuz was used 43 times with "notes" and
+/// 23 with "memories", which seems to read as a second copy of what the app has. Saying
+/// that every connected app can find them, here and in `keep`, made it 61. In 108
+/// conversations with nothing to keep, a close version of that sentence kept nothing.
+const INSTRUCTIONS: &str = "Geniuz keeps notes that last beyond this chat, on this computer, where every AI app connected to Geniuz can find them, not only this one. \
 Recall with no query shows the most recent notes, a quick way to see what's already known when a conversation starts; \
 a search then finds what's relevant to the topic at hand. \
 Many people like to be asked once whether notes should be kept. \
@@ -139,7 +146,7 @@ fn base_tool_definitions() -> Value {
         "tools": [
             {
                 "name": "keep",
-                "description": "Saves a note for later chats: a decision and why, a preference, project context, what to pick up next. It's found later by meaning, not exact words. Each note goes in a named folder, with a one-line gist.",
+                "description": "Saves a note for later chats, in this app or any other connected to Geniuz: a decision and why, a preference, project context, what to pick up next. It's found later by meaning, not exact words. Each note goes in a named folder, with a one-line gist.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -381,7 +388,15 @@ fn execute_keep(
     };
     // A memory's time is when it was kept, never a time the caller gives (Jack, 8 Nov):
     // something about the past is said in the gist and content.
-    match db.keep_with_images(content, gist, thread, &attach, backend) {
+    let kept = db.keep_with_images(content, gist, thread, &attach, backend);
+    if let Ok(k) = kept.as_ref() {
+        // Its vectors come once the model is here, without anyone asking. A service that
+        // stood in this time doesn't stop the model from being fetched.
+        if embedding::waiting_for_model() {
+            geniuz::later::when_the_model_is_here((!k.embedded).then_some(db.db_path.as_str()));
+        }
+    }
+    match kept {
         Ok(result) if result.embedded => (format!("Kept ({}){}", db.address(&result.uuid), with(&result)), false),
         // State, not instruction. This server exposes five tools and none of
         // them runs the CLI, so telling the caller to run `backfill` is a
@@ -399,7 +414,7 @@ fn execute_keep(
         Ok(result) => (
             format!(
                 "Kept ({}){}, {}",
-                db.address(&result.uuid), with(&result), without_embedding(embedding::meaning_cannot_run().is_some())
+                db.address(&result.uuid), with(&result), without_embedding(result.waiting_for_model, embedding::meaning_cannot_run().is_some())
             ),
             false,
         ),
@@ -410,23 +425,54 @@ fn execute_keep(
 /// How a memory kept without an embedding is found. Where the built-in search model
 /// can't run (`cannot_run`, from meaning_cannot_run), no backfill is named, since it
 /// couldn't work there: the CLI says the same.
-fn without_embedding(cannot_run: bool) -> &'static str {
-    if cannot_run {
+/// While it only waits for the model to be fetched (`waiting`), it gets its embedding by
+/// itself.
+fn without_embedding(waiting: bool, cannot_run: bool) -> &'static str {
+    if waiting {
+        "without an embedding for now: found by keywords until the search model is on this computer, and then by meaning too."
+    } else if cannot_run {
         "without an embedding: found by its words, as the built-in search model isn't running on this computer."
     } else {
-        "without an embedding for now: found by keywords until 'geniuz backfill' runs."
+        "without an embedding for now: found by keywords until a later search in its folder gives it one."
+    }
+}
+
+/// Said of an answer that went by words because the model isn't here. Has the model fetched
+/// beside the server's work, and says what came of that: saying it and starting it can't
+/// come apart. Memories brought from another computer may only ever be asked for, so this
+/// can't wait for a keep.
+fn no_model_yet() -> &'static str {
+    if embedding::nowhere_for_the_model() {
+        "(This went by words alone: the search model isn't on this computer, and the folder it belongs in can't be written to.)"
+    } else if geniuz::later::when_the_model_is_here(None) {
+        "(This went by words alone: the search model isn't on this computer yet. Geniuz fetches it in the background, once.)"
+    } else {
+        "(This went by words alone: the search model isn't on this computer yet. It couldn't be fetched just now, and Geniuz tries again later.)"
     }
 }
 
 /// Said after results when some memories in the folder have no embedding.
-fn unembedded_note(n: usize, cannot_run: bool) -> String {
+fn unembedded_note(n: usize, waiting: bool, cannot_run: bool) -> String {
     if cannot_run {
         return "\n\n(Found by their words: the built-in search model isn't running on this computer.)".to_string();
     }
+    // While the model isn't here (`waiting`), a service read the question, and it is sent
+    // no memories kept earlier: these wait for the model, and nothing is promised of it.
     format!(
-        "\n\n({} {} not embedded, so results may be incomplete until 'geniuz backfill' runs.)",
-        n, if n == 1 { "memory" } else { "memories" }
+        "\n\n({} {} not embedded yet, so results may be incomplete.{})",
+        n, if n == 1 { "memory" } else { "memories" },
+        if waiting { "" } else { " Each search here embeds more of them." }
     )
+}
+
+/// The terms of a recall's `grep`: a word or a list. An empty term, as a model may send
+/// for an optional field, is no term.
+fn grep_given(args: &Value) -> Vec<String> {
+    match args.get("grep") {
+        Some(Value::String(t)) => vec![t.clone()],
+        Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
+        _ => Vec::new(),
+    }.into_iter().filter(|t| !t.trim().is_empty()).collect()
 }
 
 fn execute_recall(db: &DatabaseManager, backend: Option<&dyn EmbeddingBackend>, params: &Value) -> (String, bool) {
@@ -436,12 +482,7 @@ fn execute_recall(db: &DatabaseManager, backend: Option<&dyn EmbeddingBackend>, 
         Err(e) => return (format!("Error: {}", e), true),
     };
     let thread = params.get("thread").and_then(|t| t.as_str()).map(str::trim).filter(|t| !t.is_empty());
-    // An empty term, as a model may send for an optional field, is no term.
-    let grep: Vec<String> = match params.get("grep") {
-        Some(Value::String(t)) => vec![t.clone()],
-        Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
-        _ => Vec::new(),
-    }.into_iter().filter(|t| !t.trim().is_empty()).collect();
+    let grep = grep_given(params);
     if !grep.is_empty() {
         let terms = match geniuz::dig::Terms::parse(&grep) {
             Ok(t) => t,
@@ -462,10 +503,17 @@ fn execute_recall(db: &DatabaseManager, backend: Option<&dyn EmbeddingBackend>, 
 
     // Semantic first, keyword fallback
     let mut mode = geniuz::dig::semantic_mode(query);
-    let results = match db.semantic_search_with(query, &window, limit, backend) {
-        Ok(r) if !r.is_empty() => r,
+    let mut none_close = false;
+    let by_words;
+    let results = match db.search(query, &window, limit, backend) {
+        Ok(found) if !found.entries.is_empty() => {
+            if found.by_words { mode = format!("keyword \"{query}\""); }
+            (none_close, by_words) = (found.none_close, found.by_words);
+            found.entries
+        }
         _ => {
             mode = format!("keyword \"{query}\"");
+            by_words = true;
             match db.keyword_search_in(query, &window, limit) {
                 Ok(r) => r,
                 Err(e) => return (format!("Error: {}", e), true),
@@ -474,17 +522,30 @@ fn execute_recall(db: &DatabaseManager, backend: Option<&dyn EmbeddingBackend>, 
     };
     let scope = scope(db, &window, &mode);
 
+    let no_model = by_words && embedding::waiting_for_model();
     if results.is_empty() {
-        return (format!("No memories found for that query.\n{scope}"), false);
+        let why = if no_model { format!("{}\n", no_model_yet()) } else { String::new() };
+        return (format!("No memories found for that query.\n{why}{scope}"), false);
     }
 
     // An MCP caller never sees stderr, so a partial index has to be said in
     // the response or it isn't said at all — the whole point of the audit
     // finding: unembedded memories were invisible rather than absent.
     let mut out = format_entries(&results, full, db);
-    if let Ok(n) = db.unembedded_count() {
+    if none_close {
+        out.push_str(&format!("\n{}", geniuz::db::Searched::none_close_line(&results.iter().collect::<Vec<_>>())));
+    }
+    if no_model {
+        // Whether or not these have embeddings: the question has none.
+        out.push_str(&format!("\n\n{}", no_model_yet()));
+    } else if let Ok(n) = db.unembedded_count() {
         if n > 0 {
-            out.push_str(&unembedded_note(n, embedding::meaning_cannot_run().is_some()));
+            let waiting = embedding::waiting_for_model();
+            if waiting {
+                // A service that stands in doesn't stop the model from being fetched.
+                geniuz::later::when_the_model_is_here(None);
+            }
+            out.push_str(&unembedded_note(n, waiting, embedding::meaning_cannot_run().is_some()));
         }
     }
     let harvest = db.harvest(&results, query).lines();
@@ -937,24 +998,23 @@ fn execute_recall_all(reg: &Registry, backend: Option<&dyn EmbeddingBackend>, ar
     if args.get("thread").and_then(|t| t.as_str()).is_some_and(|t| !t.trim().is_empty()) {
         return ("Error: a thread lives in one folder, so all can't be combined with thread.".to_string(), true);
     }
-    // An empty term, as a model may send for an optional field, is no term.
-    let grep: Vec<String> = match args.get("grep") {
-        Some(Value::String(t)) => vec![t.clone()],
-        Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
-        _ => Vec::new(),
-    }.into_iter().filter(|t| !t.trim().is_empty()).collect();
+    let grep = grep_given(args);
     if !grep.is_empty() {
         return execute_grep_all(reg, &grep, &window, args);
     }
     let limit = args.get("limit").and_then(|l| l.as_u64()).unwrap_or(10).min(100) as usize;
     let full = args.get("full").and_then(|f| f.as_bool()).unwrap_or(false);
     let query = args.get("query").and_then(|q| q.as_str()).map(str::trim).filter(|q| !q.is_empty());
-    let (search, mode) = match query {
+    let (search, mut mode) = match query {
         None => (Search::Recent, "recent".to_string()),
         Some(q) if backend.is_some_and(|b| b.embeds()) => (Search::Semantic(q, backend), geniuz::dig::semantic_mode(q)),
         Some(q) => (Search::Keyword(q), format!("keyword \"{q}\"")),
     };
     let found = search_across(reg, &search, &window, limit);
+    if let (Some(q), true) = (query, found.by_words) {
+        mode = format!("keyword \"{q}\"");
+    }
+    let no_model = mode.starts_with("keyword ") && embedding::waiting_for_model();
     let mut lines: Vec<String> = found
         .hits
         .iter()
@@ -974,6 +1034,11 @@ fn execute_recall_all(reg: &Registry, backend: Option<&dyn EmbeddingBackend>, ar
     // it was looked for, so nothing found reads as nothing in that scope.
     if found.hits.is_empty() {
         lines.push("No memories found.".to_string());
+    } else if found.none_close {
+        lines.push(geniuz::db::Searched::none_close_line(&found.hits.iter().map(|h| &h.entry).collect::<Vec<_>>()));
+    }
+    if no_model {
+        lines.push(no_model_yet().to_string());
     }
     if !found.skipped.is_empty() {
         lines.push(format!("Couldn't read: {}", found.skipped.join(", ")));
@@ -1619,9 +1684,10 @@ mod tests {
     /// recall don't name it; elsewhere they say a backfill makes up what's missing.
     #[test]
     fn no_backfill_is_named_where_the_search_model_cannot_run() {
-        assert!(without_embedding(false).contains("'geniuz backfill'"));
-        assert!(unembedded_note(2, false).contains("2 memories not embedded") && unembedded_note(2, false).contains("'geniuz backfill'"));
-        for said in [without_embedding(true).to_string(), unembedded_note(2, true)] {
+        assert!(without_embedding(false, false).contains("a later search"));
+        assert!(unembedded_note(2, false, false).contains("2 memories not embedded") && unembedded_note(2, false, false).contains("Each search"));
+        assert!(unembedded_note(1, true, false).ends_with("(1 memory not embedded yet, so results may be incomplete.)"));
+        for said in [without_embedding(false, true).to_string(), unembedded_note(2, false, true)] {
             assert!(!said.contains("backfill"), "{said}");
             assert!(said.contains("the built-in search model isn't running on this computer"), "{said}");
         }
@@ -2667,8 +2733,7 @@ mod tests {
         }
         let (out, is_err) = call_tool(&reg, None, "recall", &json!({ "open": [123] }));
         assert!(is_err && out.contains("open takes a list"), "{out}");
-        let req = |args: Value| JsonRpcRequest { jsonrpc: "2.0".into(), id: None, method: "tools/call".into(), params: json!({ "name": "recall", "arguments": args }) };
-        assert!(needs_the_model(&req(json!({ "query": "x", "open": "," }))), "separators only: the search runs, with its model");
+        assert!(asks_the_model(json!({ "query": "x", "open": "," })), "separators only: the search runs, with its model");
     }
 
     /// The welcome tool explains the same visit and carries the same page, every slot named.
@@ -2743,12 +2808,111 @@ mod tests {
         assert!(out["result"]["content"][0]["text"].as_str().unwrap().contains("doesn't take a parameter named folders"), "{out}");
     }
 
+    /// Whether a recall with these arguments asks anything of the search model, so much as
+    /// whether it is there: that alone loads it, or begins to fetch it.
+    fn asks_the_model(args: Value) -> bool {
+        struct Asked(std::cell::Cell<bool>);
+        impl EmbeddingBackend for Asked {
+            fn embed(&self, _: &str) -> Result<Vec<f32>, String> { self.0.set(true); Ok(vec![1.0; 384]) }
+            fn name(&self) -> &str { "asked" }
+            fn embeds(&self) -> bool { self.0.set(true); true }
+        }
+        let (_tmp, reg, work) = registry_with_work();
+        let kept = DatabaseManager::new(&work.db_path.to_string_lossy()).unwrap()
+            .keep_with_backend("pricing", "pricing", None, Some(&Asked(Default::default()))).unwrap();
+        let mut args = args;
+        if args.get("all").is_none() { args["folder"] = json!("Work"); }
+        // Any address or thread asked for is that memory's own.
+        if args["query"] == "ADDRESS" { args["query"] = json!(format!("{}:{}", work.short_id(), kept.uuid)); }
+        if args["thread"] == "THREAD" { args["thread"] = json!(kept.uuid); }
+        let asked = Asked(Default::default());
+        call_tool(&reg, Some(&asked), "recall", &args);
+        asked.0.get()
+    }
+
     #[test]
     fn open_does_not_wake_the_search_model() {
-        let req = |args: Value| JsonRpcRequest { jsonrpc: "2.0".into(), id: None, method: "tools/call".into(), params: json!({ "name": "recall", "arguments": args }) };
-        assert!(needs_the_model(&req(json!({ "query": "x" }))));
-        assert!(!needs_the_model(&req(json!({ "query": "x", "open": ["13625F6B:3487B9B0"] }))));
-        assert!(needs_the_model(&req(json!({ "query": "x", "open": null }))));
+        assert!(asks_the_model(json!({ "query": "x" })));
+        assert!(!asks_the_model(json!({ "query": "x", "open": ["13625F6B:3487B9B0"] })));
+        assert!(asks_the_model(json!({ "query": "x", "open": null })));
+    }
+
+    /// An address, a thread and exact words are looked up, not searched for: none
+    /// of them waits for the model to load, or begins fetching it. An optional field sent
+    /// empty is as good as absent.
+    #[test]
+    fn only_a_search_by_meaning_wakes_the_search_model() {
+        for args in [
+            json!({ "query": "ADDRESS" }),
+            json!({ "query": "pricing", "grep": "Cubic" }),
+            json!({ "query": "pricing", "grep": ["", "Cubic"], "all": true }),
+            json!({ "query": "pricing", "thread": "THREAD" }),
+            json!({ "query": " " }),
+            json!({}),
+        ] {
+            assert!(!asks_the_model(args.clone()), "{args}");
+        }
+        assert!(asks_the_model(json!({ "query": "pricing", "grep": [" "], "thread": "" })));
+        assert!(asks_the_model(json!({ "query": "pricing", "all": true })));
+    }
+
+    /// A keep the model isn't here for hands its folder over to be filled in when it is.
+    #[test]
+    fn a_keep_that_waits_for_the_model_hands_its_folder_over() {
+        let (_tmp, reg, work) = registry_with_work();
+        let (text, _) = call_tool(&reg, Some(&embedding::NotHereYet), "keep", &json!({ "folder": "Work", "content": "the harbor plan", "gist": "harbor" }));
+        assert!(text.contains("until the search model is on this computer"), "{text}");
+        assert!(geniuz::later::is_waiting(&work.db_path.to_string_lossy()), "its folder was not handed over");
+        // Its answers say that they went by words, and why, whether or not anything was
+        // found. (Here the model has nowhere to go: tests/first_keep.rs has the rest.)
+        for query in ["harbor", "nothing of the kind"] {
+            for place in [json!({ "folder": "Work" }), json!({ "all": true })] {
+                let mut args = place; args["query"] = json!(query);
+                let (text, _) = call_tool(&reg, Some(&embedding::NotHereYet), "recall", &args);
+                assert!(text.contains("can't be written to") && !text.contains("in the background"), "{text}");
+            }
+        }
+    }
+
+    /// In one folder and across all of them, an answer with nothing close in it says so.
+    #[test]
+    fn a_recall_with_nothing_close_says_so() {
+        struct Far;
+        impl EmbeddingBackend for Far {
+            fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
+                let mut v = vec![0.0; 384];
+                v[usize::from(text == "asked")] = 1.0;
+                Ok(v)
+            }
+            fn name(&self) -> &str { "far" }
+        }
+        let (_tmp, reg, _work) = registry_with_work();
+        call_tool(&reg, Some(&Far), "keep", &json!({ "folder": "Work", "content": "lunch at noon", "gist": "lunch" }));
+        for place in [json!({ "folder": "Work" }), json!({ "all": true })] {
+            let ask = |q: &str| { let mut a = place.clone(); a["query"] = json!(q); call_tool(&reg, Some(&Far), "recall", &a).0 };
+            let text = ask("asked");
+            assert!(text.contains("lunch") && text.contains("This one isn't close to what was asked (it scores 0.000)."), "{text}");
+            assert!(!ask("dinner").contains("isn't close"), "{}", ask("dinner"));
+        }
+    }
+
+    /// Until the model is here a search goes by the question's words, and says so.
+    #[test]
+    fn a_search_made_without_the_model_is_said_to_be_by_words() {
+        struct Reads;
+        impl EmbeddingBackend for Reads {
+            fn embed(&self, _: &str) -> Result<Vec<f32>, String> { Ok(vec![1.0; 384]) }
+            fn name(&self) -> &str { "reads" }
+        }
+        let (_tmp, reg, _work) = registry_with_work();
+        call_tool(&reg, Some(&Reads), "keep", &json!({ "folder": "Work", "content": "pricing for the spring launch", "gist": "pricing" }));
+        for args in [json!({ "folder": "Work", "query": "pricing" }), json!({ "all": true, "query": "pricing" })] {
+            let (text, _) = call_tool(&reg, Some(&embedding::NotHereYet), "recall", &args);
+            assert!(text.contains("spring") || text.contains("pricing"), "{text}");
+            assert!(text.lines().last().unwrap().contains("keyword \"pricing\""), "{args}: {text}");
+            let (text, _) = call_tool(&reg, Some(&Reads), "recall", &args);
+            assert!(text.lines().last().unwrap().contains("search \"pricing\""), "{args}: {text}");
+        }
     }
 
     #[test]
@@ -2880,13 +3044,6 @@ mod tests {
         let (text, is_error) = call_tool(&reg, Some(&held), "recall", &json!({ "folder": "Work", "query": "pricing" }));
         assert!(!is_error && text.contains("pricing"), "{text}");
         assert!(held.0.get() > kept, "the search didn't use the model the server holds: {text}");
-        // And the server builds it for such a search, as for a keep.
-        let request = |args: Value| -> JsonRpcRequest {
-            serde_json::from_value(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "recall", "arguments": args } })).unwrap()
-        };
-        assert!(needs_the_model(&request(json!({ "folder": "Work", "query": "pricing" }))));
-        assert!(!needs_the_model(&request(json!({ "folder": "Work", "query": " " }))));
-        assert!(!needs_the_model(&request(json!({ "folder": "Work" }))));
     }
 
     /// The story tool hands over the method written into Geniuz, for the topic given:
@@ -2930,31 +3087,7 @@ pub fn serve() {
     // says what is wrong with it. Opened here to say so early, one that another program
     // was moving or copying kept a client waiting, for half a minute in a trial.
 
-    // Build the embedding backend once and reuse it for every
-    // remember call. Constructing a fresh ort::Session per call inside a
-    // long-lived MCP subprocess produces wrong-dimension output on Windows;
-    // reuse matches the CLI pattern in main.rs and also eliminates per-call
-    // model-load overhead. Soft-fail to keyword-only if backend init fails.
-    // It is built the first time a call needs it, not at start: on a first start
-    // that means fetching the model, and a client waiting on its handshake for
-    // that long gives up and ends the server.
-    let mut backend: Option<Option<Box<dyn EmbeddingBackend>>> = None;
-    // Nor is the model fetched inside a call: a client may give up on a keep that takes
-    // minutes and send it again, and the first is kept all the same, so a memory would
-    // be kept twice. Without the model's files here, the first call that needs it starts
-    // the fetch on a thread of its own and is answered without it (NotHereYet), as is
-    // every call until the fetch ends. The model is then built as above, from the files
-    // if they came, and without a download if they didn't. Where the built-in model is
-    // known not to run here, there is nothing to fetch: the embedding service, if one
-    // answers, is used from the first call.
-    let mut fetch: Option<std::thread::JoinHandle<()>> = None;
-    let load_backend = || match embedding::create_backend_without_download() {
-        Ok(b) => Some(b),
-        Err(e) => {
-            eprintln!("[geniuz] Embedding backend unavailable ({}); MCP remember will soft-fail to keyword-only.", e);
-            None
-        }
-    };
+    let model = ServerModel::default();
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -2990,26 +3123,7 @@ pub fn serve() {
             }
         };
 
-        // The search model is built the first time a call needs it (see above), and
-        // only for a message that will be answered.
-        let needs = request.id.is_some() && needs_the_model(&request);
-        if needs && backend.is_none() && fetch.as_ref().is_none_or(|f| f.is_finished()) {
-            if embedding::model_is_here() || fetch.is_some() || embedding::meaning_cannot_run().is_some() {
-                backend = Some(load_backend());
-            } else {
-                fetch = Some(std::thread::spawn(|| {
-                    if let Err(e) = embedding::fetch_model() {
-                        eprintln!("[geniuz] The search model couldn't be fetched: {}", e);
-                    }
-                }));
-            }
-        }
-        let held = backend.as_ref().and_then(|b| b.as_deref());
-        let held = match held {
-            None if needs && (backend.is_none() || !embedding::model_is_here()) => Some(&embedding::NotHereYet as &dyn EmbeddingBackend),
-            held => held,
-        };
-        let Some(response) = respond(&reg, held, &request) else {
+        let Some(response) = respond(&reg, Some(&model), &request) else {
             continue;
         };
 
@@ -3019,21 +3133,38 @@ pub fn serve() {
     }
 }
 
-/// Whether answering this message can use the search model: a keep, or a search by
-/// meaning, in one folder or across every folder. Everything else is answered without
-/// building it, so that a client's first messages never wait for the model to be fetched.
-fn needs_the_model(request: &JsonRpcRequest) -> bool {
-    if request.method != "tools/call" {
-        return false;
+/// The server's search model, loaded the first time something is to be embedded and kept
+/// from then on. Constructing a fresh ort::Session per call inside a long-lived MCP
+/// subprocess produces wrong-dimension output on Windows, and is slow anywhere.
+///
+/// Nothing waits for it that needn't. It is not loaded at start: a client waiting on its
+/// handshake gives up and ends the server. A keep asks for it only once the memory is
+/// written, and a recall by address, thread or exact words never does. And it is not
+/// fetched inside a call: a client may give up on a keep that takes minutes and send it
+/// again, and the memory would be kept twice. Without the model's files here, a keep
+/// or a search by meaning starts the fetch beside the server's work (see
+/// `geniuz::later`), and each call until it ends is answered without.
+///
+/// A service standing in for the model is given up for it once its files are here.
+#[derive(Default)]
+struct ServerModel(std::cell::RefCell<Option<std::rc::Rc<dyn EmbeddingBackend>>>);
+
+impl ServerModel {
+    fn loaded(&self) -> Result<std::rc::Rc<dyn EmbeddingBackend>, String> {
+        let held = self.0.borrow().clone();
+        if let Some(b) = held.filter(|b| b.name() != embedding::SERVICE || !embedding::model_is_here()) {
+            return Ok(b);
+        }
+        let made: std::rc::Rc<dyn EmbeddingBackend> = embedding::create_backend()?.into();
+        *self.0.borrow_mut() = Some(made.clone());
+        Ok(made)
     }
-    let tool_name = request.params.get("name").and_then(|n| n.as_str()).unwrap_or("");
-    let arguments = request.params.get("arguments");
-    // open is read before query, so a call with both never searches.
-    let opens = arguments.is_some_and(|a| !matches!(open_given(a), OpenGiven::Nothing));
-    let searches = tool_name == "recall"
-        && !opens
-        && arguments.and_then(|a| a.get("query")).and_then(|q| q.as_str()).is_some_and(|q| !q.trim().is_empty());
-    matches!(tool_name, "keep" | "remember") || searches
+}
+
+impl EmbeddingBackend for ServerModel {
+    fn embed(&self, text: &str) -> Result<Vec<f32>, String> { self.loaded()?.embed(text) }
+    fn name(&self) -> &str { if self.0.borrow().as_ref().is_some_and(|b| b.name() == embedding::SERVICE) { embedding::SERVICE } else { "server" } }
+    fn embeds(&self) -> bool { self.loaded().is_ok() }
 }
 
 /// The answer to one message, or `None` when it gets none. A message without an id

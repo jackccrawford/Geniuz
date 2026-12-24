@@ -589,6 +589,8 @@ struct MenuSnapshotTests {
             memory("2", "The kitchen quote: went with the second contractor, start 12 January", ago: 26 * 3600, in: ("A", "")),
         ]
         try draw(s, as: "one-folder")
+        s.versionToShow = "5.4.2 test3"
+        try draw(s, as: "a-test-build")
     }
 
     @Test(.enabled(if: MenuSnapshotTests.dir != nil)) func nothingKeptYet() throws {
@@ -607,5 +609,46 @@ struct MenuSnapshotTests {
         s.cliOnPath = false
         s.recentMemories = [memory("1", "Thank you. Great job.", ago: 30 * 86400, in: ("A", ""))]
         try draw(s, as: "things-to-do")
+    }
+}
+
+/// The version the menu shows: with a test build's name, and a release's alone.
+struct ShownVersionTests {
+    @Test func aBuildMadeToBeTriedNamesItself() {
+        let shown = { (name: Any?) in GeniuzService.shownVersion(["CFBundleShortVersionString": "5.4.2", "GeniuzTestBuild": name as Any]) }
+        #expect(shown("test3") == "5.4.2 test3")
+        #expect(shown(" ") == "5.4.2")
+        #expect(shown("") == "5.4.2")
+        #expect(GeniuzService.shownVersion(["CFBundleShortVersionString": "5.4.2"]) == "5.4.2", "a release")
+    }
+
+    /// As it is on screen, with this copy's own Info.plist: no test name put there.
+    @Test func theCopyBuiltHereIsNoTestBuild() {
+        #expect(Bundle.main.infoDictionary?["GeniuzTestBuild"] == nil)
+    }
+}
+
+/// Whether the program Claude Desktop starts answers (ClaudeCommand).
+struct ClaudeCommandTests {
+    /// A program called geniuz, in a directory of its own.
+    func program(_ body: String) throws -> String {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("geniuz-command-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let path = dir.appendingPathComponent("geniuz").path
+        try "#!/bin/sh\n\(body)\n".write(toFile: path, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+        return path
+    }
+
+    @Test func oneThatFailsIsBrokenAndOneThatAnswersIsNot() throws {
+        #expect(ClaudeCommand.works(try program("echo geniuz 5.4.2"), probe: true))
+        #expect(!ClaudeCommand.works(try program("exit 3"), probe: true))
+        #expect(!ClaudeCommand.works("/nowhere/geniuz", probe: true))
+    }
+
+    @Test func oneThatNeverAnswersIsNotWaitedForAndNotCalledBroken() throws {
+        let began = Date()
+        #expect(ClaudeCommand.answers(try program("exec sleep 60"), within: 0.5))
+        #expect(Date().timeIntervalSince(began) < 20)
     }
 }

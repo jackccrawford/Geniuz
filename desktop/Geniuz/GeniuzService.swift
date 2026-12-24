@@ -491,6 +491,18 @@ class GeniuzService: ObservableObject {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
     }
 
+    /// The version as a person sees it: a build made to be tried has its name beside it, as
+    /// the window shows it (GENIUZ_TEST_BUILD, put in Info.plist by ship.sh), since two of
+    /// them look the same otherwise. A release has none. For showing only: `appVersion` is
+    /// what is compared.
+    static func shownVersion(_ info: [String: Any]?) -> String {
+        let version = info?["CFBundleShortVersionString"] as? String ?? "0.0.0"
+        let name = (info?["GeniuzTestBuild"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? version : "\(version) \(name)"
+    }
+
+    lazy var versionToShow = GeniuzService.shownVersion(Bundle.main.infoDictionary)
+
     /// Where the dashboard reads the last check's answer, so both surfaces agree
     /// without the dashboard asking GitHub too.
     var updateFilePath: String { "\(dataDir)/update.json" }

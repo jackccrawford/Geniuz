@@ -29,8 +29,8 @@ pub fn embed_via_socket(text: &str) -> Option<Vec<f32>> {
         return embed_on_stream(s, text);
     }
 
-    // Connection failed — try auto-spawning
-    if std::env::var("GENIUZ_EMBED_SPAWN").ok().as_deref() == Some("1") {
+    // Connection failed — try auto-spawning, where the built-in model is here for it to load
+    if std::env::var("GENIUZ_EMBED_SPAWN").ok().as_deref() == Some("1") && crate::embedding::model_is_here() && crate::embedding::meaning_cannot_run().is_none() {
         spawn_server();
     } else {
         return None;

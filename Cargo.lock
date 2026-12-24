@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "geniuz"
-version = "5.4.1"
+version = "5.4.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",

@@ -1,6 +1,7 @@
 //! Addresses and search across every folder.
 
 use super::*;
+use crate::db::Searched;
 
 /// Split an address like `13625F6B:3487B9B0` into folder and memory.
 pub fn parse_address(text: &str) -> Option<(String, String)> {
@@ -39,28 +40,48 @@ pub struct Across {
     pub skipped: Vec<String>,
     /// Folders known but not usable right now, each with the reason: see [`not_searched`].
     pub not_searched: Vec<(String, String)>,
+    /// True where every folder that holds something could only be searched by the
+    /// question's words: see [`crate::db::Searched`].
+    pub by_words: bool,
+    /// True where nothing found in any folder is close to what was asked: see
+    /// [`crate::db::CLOSE`].
+    pub none_close: bool,
 }
 
 /// Search every visible folder and merge: best score first, then newest.
 pub fn search_across(reg: &Registry, search: &Search, window: &Window, limit: usize) -> Across {
     let scan = reg.scan();
-    let mut out = Across { hits: Vec::new(), searched: 0, memories: 0, skipped: Vec::new(), not_searched: not_searched(&scan) };
+    let mut out = Across { hits: Vec::new(), searched: 0, memories: 0, skipped: Vec::new(), not_searched: not_searched(&scan), by_words: false, none_close: false };
+    let (mut by_words, mut by_meaning) = (false, false);
+    let (mut none_close, mut some_close) = (false, false);
+    // One allowance for all the folders together: each may hold memories that wait for
+    // their vectors, and a search of hundreds must not stop to fill in every one.
+    let started = std::time::Instant::now();
+    let question = match search {
+        Search::Semantic(q, Some(backend)) => Some(crate::embedding::ForOneQuestion::new(*backend, q)),
+        _ => None,
+    };
     for folder in scan.folders {
         let found = crate::db::DatabaseManager::open_existing(&folder.db_path.to_string_lossy()).and_then(|db| {
-            let mut entries = match search {
-                Search::Recent => db.recent_in(window, limit),
-                Search::Keyword(q) => db.keyword_search_in(q, window, limit),
+            let by_its_words = |q: &str| db.keyword_search_in(q, window, limit).map(|entries| Searched { entries, by_words: true, none_close: false });
+            let mut found = match search {
+                Search::Recent => Searched { entries: db.recent_in(window, limit)?, by_words: false, none_close: false },
+                Search::Keyword(q) => by_its_words(q)?,
                 // As in one folder: failing to search by meaning falls back to words.
-                Search::Semantic(q, backend) => db
-                    .semantic_search_with(q, window, limit, *backend)
-                    .or_else(|_| db.keyword_search_in(q, window, limit)),
-            }?;
-            db.mark_images(&mut entries);
-            db.mark_replies(&mut entries);
-            Ok((entries, db.count_in(window)?))
+                Search::Semantic(q, _) => db
+                    .search_filling(q, window, limit, question.as_ref().map(|q| q as &dyn EmbeddingBackend), crate::db::FILL_BUDGET.saturating_sub(started.elapsed()))
+                    .or_else(|_| by_its_words(q))?,
+            };
+            db.mark_images(&mut found.entries);
+            db.mark_replies(&mut found.entries);
+            Ok((found, db.count_in(window)?))
         });
         match found {
-            Ok((entries, count)) => {
+            Ok((Searched { entries, by_words: words, none_close: far }, count)) => {
+                none_close |= far;
+                some_close |= !far && !entries.is_empty();
+                by_words |= words && count > 0;
+                by_meaning |= !words;
                 out.searched += 1;
                 out.memories += count;
                 out.hits.extend(entries.into_iter().map(|entry| Hit { folder: folder.clone(), entry }));
@@ -76,6 +97,8 @@ pub fn search_across(reg: &Registry, search: &Search, window: &Window, limit: us
             .then_with(|| b.entry.created_at.cmp(&a.entry.created_at))
     });
     out.hits.truncate(limit);
+    out.by_words = by_words && !by_meaning;
+    out.none_close = none_close && !some_close;
     out
 }
 
@@ -373,7 +396,7 @@ pub struct BackfillReport {
 /// rest still run. Only the model failing to load ends the run, since no folder
 /// after that would fare better. Folders with nothing to do are left out.
 pub fn backfill_all(reg: &Registry) -> BackfillReport {
-    backfill_all_with(reg, crate::embedding::create_backend)
+    backfill_all_with(reg, crate::embedding::create_backend_fetching)
 }
 
 /// [`backfill_all`], with the model loaded by `load`: a program's background work

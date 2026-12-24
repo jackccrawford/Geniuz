@@ -75,8 +75,9 @@ export async function mount(container) {
   locCard.innerHTML = `
     <h2 class="data-card__title">Where your memory lives</h2>
     <div class="data-card__body">
-      <p>Your memory is on this computer. No cloud. No account. No telemetry.</p>
-      <p><span class="data-card__path data-loc-path"></span></p>
+      <p>Your memories are on this computer. There\u2019s no account, and nothing you keep is sent to us. Geniuz goes online to look for a new version (at GitHub, and Settings can turn that off), and once to fetch what it needs to search by meaning (from Hugging Face).</p>
+      <p class="data-elsewhere" hidden></p>
+      <p class="data-loc-line"><span class="data-card__path data-loc-path"></span></p>
       <p class="data-loc-stats" style="color:var(--ink-3);font-size:var(--fs-micro);"></p>
     </div>
     <div class="data-card__actions">
@@ -86,6 +87,15 @@ export async function mount(container) {
     </div>
   `;
   body.appendChild(locCard);
+
+  // Set up by the person, to stand in for the built-in model where that can't be had: then
+  // words do leave this computer.
+  api.embedsElsewhere().then((host) => {
+    if (!host) return;
+    const p = locCard.querySelector('.data-elsewhere');
+    p.textContent = `You have set up ${host} for search by meaning. While Geniuz can\u2019t do that here by itself, what you keep and look for is sent there.`;
+    p.hidden = false;
+  }).catch(() => {});
 
   const locPath = locCard.querySelector('.data-loc-path');
   const locStats = locCard.querySelector('.data-loc-stats');
@@ -118,8 +128,8 @@ export async function mount(container) {
   exportCard.innerHTML = `
     <h2 class="data-card__title">Export</h2>
     <div class="data-card__body">
-      <p>Export a copy of <span class="data-export-name"></span> as one file. Plain SQLite,
-      portable, yours. Open it with any SQLite tool, back it up, or move it to another machine.</p>
+      <p>Export makes one file with everything in <span class="data-export-name"></span>. Copy it, back it up, or move it to another computer.</p>
+      <p style="color:var(--ink-3);font-size:var(--fs-micro);">It is a plain SQLite database, which any SQLite tool opens.</p>
     </div>
     <div class="data-card__actions">
       <button type="button" class="btn btn--primary" data-action="export"></button>
@@ -139,11 +149,9 @@ export async function mount(container) {
   const show = async () => {
     if (!exporting) clearFeedback(exportResult);
     if (!chosen) {
-      locPath.textContent = '(no folder)';
-      locStats.textContent = '';
-      exportName.textContent = 'a folder';
-      exportBtn.textContent = 'Export…';
-      exportBtn.disabled = true;
+      // Nowhere to open and nothing to export yet: what is said of a folder is still true.
+      for (const el of [locCard.querySelector('.data-loc-line'), locStats, locCard.querySelector('.data-card__actions'), exportCard.querySelector('.data-card__actions')]) el.hidden = true;
+      exportName.textContent = 'a folder, once there is one';
       return;
     }
     if (folderSelect) {

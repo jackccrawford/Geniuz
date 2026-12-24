@@ -12,8 +12,12 @@ import * as api from '../api.js';
 import * as fmt from '../format.js';
 import { getState } from '../store.js';
 import { noFoldersPage } from '../components/noFolders.js';
+import { connecting } from '../components/sayToAI.js';
+import { connectedApp } from '../talk.js';
 import { OUTDATED, outdatedAdvice } from '../outdated.js';
-import { ofApps, ofFolders, samePath, statusSummary } from '../statusSummary.js';
+import { asItIs, lookAgain, ofApps, samePath, statusSummary, whatNeeds } from '../statusSummary.js';
+import { modelRow, notYet, stillToCome } from '../modelNote.js';
+import { sayWhatNeeds } from '../statusMark.js';
 
 // How often the page looks again whether an AI app still runs the older Geniuz: it is
 // what is kept open while that is put right.
@@ -22,8 +26,7 @@ const LOOK_AGAIN = 4000;
 /** `over`: the page on screen, to be drawn again in place, with nothing shown meanwhile. */
 export async function mount(container, { over = null } = {}) {
   if (getState().noFolders) {
-    container.innerHTML = '';
-    container.appendChild(noFoldersPage('Status'));
+    await withoutFolders(container);
     return;
   }
   if (!over) container.innerHTML = `<div class="surface-loading">Reading status…</div>`;
@@ -90,28 +93,42 @@ export async function mount(container, { over = null } = {}) {
   const folder = (folders || []).find((f) => f.current) || null;
   const folderBytes = await api.getFolderStats(folder?.uuid || null).then((st) => st.storage_bytes).catch(() => null);
 
-  // Every memory embedded is well; any that isn't can't be found by meaning, and most of
-  // them not is worse. No memories → nothing to judge.
-  const wait = memCount && embCount != null ? Math.max(0, memCount - embCount) : 0;
-  const indexedDot = !memCount || embCount == null ? 'plain' : !wait ? 'ok' : indexedPct < 50 ? 'bad' : 'warn';
+  const [version, checked, servers, model] = await Promise.all([
+    api.getAppVersion().catch(() => null),
+    api.getUpdate().catch(() => null),
+    api.serversRunning().catch(() => null),
+    api.searchModel().catch(() => null),
+  ]);
+  // A newer Geniuz installed while this window was open: the window is still the
+  // older one, and would otherwise call itself up to date.
+  const stale = !!status?.replaced_since_start || !!getState().outdated;
+  const update = checked?.newer || null;
+  const list = getState().folders;
+  // With one folder there is no whole to tell apart from it.
+  const only = folders?.length === 1 && !list.archived?.length && !list.unavailable && !list.blocked && !list.unusable;
+  const { needs, apps, wait, indexed: indexedDot } = whatNeeds({
+    status, servers, model, update, list, isMac: /Mac/.test(navigator.platform),
+    stale: stale && `${OUTDATED} ${outdatedAdvice(/Mac/.test(navigator.platform))}`,
+    unread: [memCount, embCount, dataBytes, only ? 0 : folderBytes, folders, servers].some((x) => x === null || x === undefined),
+  });
+
+  const allMemories = folders ? folders.reduce((sum, f) => sum + (Number(f.memories) || 0), 0) : null;
+  const modelSays = modelRow(model, allMemories);
   const embeddedValue =
     embCount === null || embCount === undefined || memCount === null || memCount === undefined
       ? '—'
       : !memCount ? '—' : !wait ? (memCount === 1 ? 'Yes' : 'All of them')
+        : stillToCome(model) ? notYet(wait, model)
         : `${fmt.number(embCount)} of ${fmt.number(memCount)}${indexedPct === null || indexedPct === undefined ? '' : ` (${Math.min(99, Math.floor(indexedPct))}%)`}`;
 
 
   // ---- All folders ---------------------------------------------------------------
-  const allMemories = folders ? folders.reduce((sum, f) => sum + (Number(f.memories) || 0), 0) : null;
   const modelBytes = Number(status?.models_bytes) || 0;
   const where = [
     row('Data location', dataDir ? escapeHtml(dataDir) : '—', 'plain'),
     // The model is far larger than a new person's memories: said, or they wonder what grew.
     row('Size on disk', size(dataBytes) + (modelBytes && dataBytes ? ` · ${size(modelBytes)} of it is the search model` : ''), 'plain'),
   ];
-  // With one folder there is no whole to tell apart from it.
-  const list = getState().folders;
-  const only = folders?.length === 1 && !list.archived?.length && !list.unavailable && !list.blocked && !list.unusable;
   if (!only) {
     body.appendChild(section('All folders', [
       row('Folders', folders ? fmt.number(folders.length) : '—', 'plain'),
@@ -125,27 +142,17 @@ export async function mount(container, { over = null } = {}) {
     row('Memories', memCount === null || memCount === undefined ? '—' : fmt.number(memCount), 'plain'),
     row('Can be found by meaning', embeddedValue, indexedDot),
     // With nothing embedded yet there is no model to name, and nothing wrong.
-    row('Search model', embedModel ? escapeHtml(embedModel) : '—', embedModel || !embCount ? 'plain' : 'warn'),
+    row('Search model', modelSays ? escapeHtml(modelSays) : embedModel ? escapeHtml(embedModel) : '—', modelSays || embedModel || !embCount ? 'plain' : 'warn'),
     ...(only ? where : [row('Size on disk', size(folderBytes), 'plain')]),
   ]));
 
   // ---- Version section -----------------------------------------------------
   // The menu-bar app checks for releases; this shows its last answer. The one
   // action on this page: a newer release opens in the browser.
-  const [version, checked, servers] = await Promise.all([
-    api.getAppVersion().catch(() => null),
-    api.getUpdate().catch(() => null),
-    api.serversRunning().catch(() => null),
-  ]);
   const connected = cdConfigured && cdHasGeniuz;
-  const apps = ofApps(servers, { configured: cdConfigured, hasGeniuz: cdHasGeniuz }, /Mac/.test(navigator.platform));
-  const appsSection = section('AI apps', apps.rows.map((a) => row(a.label, a.title ? `<span title="${escapeHtml(a.title)}">${escapeHtml(a.says)}</span>` : escapeHtml(a.says), a.state)));
-  const update = checked?.newer || null;
+  const appsSection = aiApps(apps, servers, status);
   const when = checked?.checked_at ? new Date(checked.checked_at) : null;
   const lastCheck = when && !isNaN(when) ? when.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : null;
-  // A newer Geniuz installed while this window was open: the window is still the
-  // older one, and would otherwise call itself up to date.
-  const stale = !!status?.replaced_since_start || !!getState().outdated;
   const versionSection = section('This copy of Geniuz', [
     row('Version',
       stale
@@ -171,21 +178,7 @@ export async function mount(container, { over = null } = {}) {
   ].filter(Boolean)));
 
   // ---- The page in one line -------------------------------------------------
-  const unread = [memCount, embCount, dataBytes, only ? 0 : folderBytes, folders, servers].some((x) => x === null || x === undefined);
-  const { state, head, says } = statusSummary([
-    (indexedDot === 'warn' || indexedDot === 'bad') && {
-      state: indexedDot,
-      says: `${fmt.number(wait)} ${wait === 1 ? 'memory' : 'memories'} in ${folder?.name || 'this folder'} can't be found by meaning yet, only by words.`,
-    },
-    !embedModel && !!embCount && { state: 'warn', says: 'The model that finds by meaning isn\u2019t known.' },
-    cdConfigured && !cdHasGeniuz && !apps.rows.some((a) => a.label === 'Claude Desktop' && a.state === 'ok') && { state: 'warn', says: 'Claude Desktop is here, and Geniuz isn\u2019t in its settings.' },
-    connected && cdHome && !(dataDir && samePath(cdHome, dataDir)) && { state: 'warn', says: 'Claude Desktop is given another data location than the one this window shows.' },
-    stale ? { state: 'warn', says: `${OUTDATED} ${outdatedAdvice(/Mac/.test(navigator.platform))}` }
-      : update && { state: 'warn', says: `Geniuz ${update.version} is available.` },
-    ...apps.needs,
-    ...ofFolders(getState().folders),
-    unread && { state: 'warn', says: 'Some of what is below couldn\u2019t be read just now.' },
-  ]);
+  const { state, head, says } = statusSummary(needs);
   const line = document.createElement('section');
   line.className = `status-summary is-${state}`;
   line.innerHTML = `<span class="status-row__dot${state === 'ok' ? '' : ` is-${state}`}" aria-hidden="true"></span>
@@ -194,6 +187,7 @@ export async function mount(container, { over = null } = {}) {
 
   const scrolled = over?.querySelector('.main-body')?.scrollTop || 0;
   if (over && !over.isConnected) return; // gone to another page meanwhile
+  sayWhatNeeds(needs.length > 0);
   if (over && over.innerHTML === root.innerHTML) return; // as it was: a press or words chosen on it stay
   container.innerHTML = '';
   container.appendChild(root);
@@ -201,7 +195,7 @@ export async function mount(container, { over = null } = {}) {
 
   // While it is up: a newer Geniuz installed, an AI app opened again, or the window come
   // back to from putting something right. Once this page is drawn again, its successor looks.
-  let known = JSON.stringify(servers);
+  let known = asItIs(servers, model, wait);
   let looking = false; // one look at a time, however slow the answer
   const again = () => { stop(); mount(container, { over: root }).then((read) => {
     if (read === false) known = ''; // so that the next look asks again
@@ -223,11 +217,11 @@ export async function mount(container, { over = null } = {}) {
     timer = setInterval(live(async () => {
       if (document.hidden || looking) return;
       looking = true;
-      const now = await api.serversRunning().catch(() => null);
+      const now = await lookAgain(api, wait);
       looking = false;
       // (Stopped meanwhile: the page is being drawn again already.)
-      if (!timer || !root.isConnected || !now || JSON.stringify(now) === known) return;
-      known = JSON.stringify(now); // where it changes no word on the page, it is not asked about again
+      if (!timer || !root.isConnected || !now || now === known) return;
+      known = now; // where it changes no word on the page, it is not asked about again
       again();
     }), LOOK_AGAIN);
   };
@@ -241,7 +235,35 @@ export async function mount(container, { over = null } = {}) {
   start();
 }
 
+/** Before there is a folder: whether an AI is connected, which comes first, and then the way to make one. */
+async function withoutFolders(container) {
+  const read = async () => {
+    const [servers, claude] = await Promise.all([api.serversRunning().catch(() => null), api.claudeDesktop().catch(() => null)]);
+    const apps = ofApps(servers, { configured: claude?.claude_desktop_configured, hasGeniuz: claude?.claude_desktop_has_geniuz }, /Mac/.test(navigator.platform));
+    return aiApps(apps, servers, claude);
+  };
+  const page = noFoldersPage('Status');
+  let apps = await read();
+  page.querySelector('.main-body').prepend(apps);
+  container.replaceChildren(page);
+  // Come back to from connecting one.
+  window.addEventListener('focus', async function again() {
+    if (!page.isConnected) { window.removeEventListener('focus', again); return; }
+    const now = await read();
+    if (now.innerHTML === apps.innerHTML) return;
+    apps.replaceWith(now);
+    apps = now;
+  });
+}
+
 // ---- helpers ---------------------------------------------------------------
+
+/** The AI apps, a row for each kind; and where none is connected, how to connect one. */
+function aiApps(apps, servers, claude) {
+  const sec = section('AI apps', apps.rows.map((a) => row(a.label, a.title ? `<span title="${escapeHtml(a.title)}">${escapeHtml(a.says)}</span>` : escapeHtml(a.says), a.state)));
+  if ((servers || claude) && !connectedApp(servers, claude)) sec.appendChild(connecting());
+  return sec;
+}
 
 function section(label, rowsHtml) {
   const sec = document.createElement('section');

@@ -12,18 +12,30 @@ enum ClaudeCommand {
         return answers(command)
     }
 
-    private static func answers(_ command: String) -> Bool {
+    /// How long a program has to say its version. The first start of one macOS hasn't seen
+    /// yet takes seconds, while it is checked.
+    static let timeLimit: TimeInterval = 10
+
+    /// False only for a program that couldn't be run, or said it had failed. One that hasn't
+    /// answered in time is stopped, and its entry left as it is: slow is not known to be
+    /// broken, and the entry may be the person's own.
+    static func answers(_ command: String, within limit: TimeInterval = timeLimit) -> Bool {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: command)
         process.arguments = ["--version"]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
+        let ended = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in ended.signal() }
         do {
             try process.run()
-            process.waitUntilExit()
-            return process.terminationStatus == 0
         } catch {
             return false
         }
+        guard ended.wait(timeout: .now() + limit) == .success else {
+            kill(process.processIdentifier, SIGKILL)
+            return true
+        }
+        return process.terminationStatus == 0
     }
 }
