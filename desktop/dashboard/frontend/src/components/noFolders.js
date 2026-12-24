@@ -4,6 +4,7 @@
 // offers the same New folder dialog as the sidebar's "+".
 
 import { openFolderDialog } from './folderDialog.js';
+import { sayToAI } from './sayToAI.js';
 import { getState, navigate } from '../store.js';
 
 // The start of what the app's backend says when there is no folder to show
@@ -79,6 +80,7 @@ export function welcomePage() {
         <h2 class="welcome__ask">What would you like it to remember first?</h2>
         <div class="welcome__choices"></div>
         <p class="welcome__other">Or <button type="button" class="welcome__own">make a folder of your own</button>. You can have as many as you like, and change them later.</p>
+        <h2 class="welcome__ask">Then talk to your AI</h2>
       </div>
     </div>
   `;
@@ -95,6 +97,7 @@ export function welcomePage() {
     b.addEventListener('click', () => openFolderDialog(null, { name: ask ? '' : name, description }));
     choices.appendChild(b);
   }
+  root.querySelector('.welcome').append(sayToAI('Work', 'That is how Geniuz is used: it remembers what you ask it to, and what matters as you go.'));
   root.querySelector('.welcome__own').addEventListener('click', () => openFolderDialog());
   return root;
 }

@@ -172,15 +172,19 @@ impl Settings {
         // A name of its own, made new: two saves at once, or one that stopped halfway,
         // never put the other's half-written file in place.
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = path.with_extension(format!("json.tmp.{}.{}", std::process::id(), n));
         // On disk before the rename: on some file systems a crash after it could otherwise
         // leave an empty settings.json, which no surface can read.
-        let f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+        let (tmp, f) = loop {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = path.with_extension(format!("json.tmp.{}.{}", std::process::id(), n));
+            match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(f) => break (tmp, f),
+                // Left by a program that had this process ID before and ended partway
+                // through a save. It is not this save's to touch: the next name is free.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("write {}: {}", tmp.display(), e)),
+            }
+        };
         // From here the file is this save's own, and is removed again if the save fails.
         // Closed before the rename, which Windows needs.
         let write = |mut f: fs::File| -> std::io::Result<()> {
@@ -323,6 +327,23 @@ mod tests {
         assert!(shared.is_dir());
         let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left.len(), 2, "a temporary file was left: {left:?}");
+    }
+
+    /// A crash partway through a save leaves its temporary file, and a later program can
+    /// be given the same process ID: its saves go through all the same.
+    #[test]
+    fn a_temporary_file_left_by_a_crash_does_not_stop_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        // More names than the saves of the other tests in this process can use up.
+        let left = |n: u32| dir.path().join(format!("settings.json.tmp.{}.{}", std::process::id(), n));
+        for n in 0..2000 {
+            std::fs::write(left(n), "half").unwrap();
+        }
+        let s = Settings { recent_memories_count: 7, ..Settings::default() };
+        s.save_to(&path).unwrap();
+        assert_eq!(Settings::load_strict_from(&path).unwrap().recent_memories_count, 7);
+        assert!((0..2000).all(|n| std::fs::read_to_string(left(n)).unwrap() == "half"), "what was left is not this save's to touch");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 // Run from the repository root:  node --test desktop/dashboard/tests-js/*.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mosaicOfDays, levels, beforeDay, endOfDay, nextKept, dayName, dayOf, weeksToShow, spanWords, monthsUnder } from '../frontend/src/days.js';
+import { mosaicOfDays, levels, beforeDay, endOfDay, nextKept, dayName, dayOf, weeksToShow, spanWords, monthsUnder, weekBegins, daysBeside, startingFrom } from '../frontend/src/days.js';
 
 const monday = new Date(2026, 11, 21, 17, 0); // a Monday
 
@@ -94,4 +94,45 @@ test('the busiest day is one day, or none is singled out', () => {
   assert.deepEqual([...new Set(levels(week([1, 1, 1, 1, 1, 1, 1])).values())], [1]);
   const m = mosaicOfDays([...week([1, 1, 2, 2, 3, 9, 9])].map(([date, count]) => ({ date, count })), monday, 26);
   assert.equal(m.busiest, null);
+});
+
+test('a week begins where the reader\u2019s does, and today is still in the last one', () => {
+  assert.deepEqual(['en-US', 'de-DE', 'en-GB', 'ar-EG'].map(weekBegins), [0, 1, 1, 6]);
+  assert.equal(weekBegins('not a locale'), 0);
+  const days = (begins, today = monday) => mosaicOfDays([], today, 26, begins).weeks.at(-1).map((d) => d?.day ?? null);
+  assert.deepEqual(days(1), ['2026-12-21', null, null, null, null, null, null]);
+  assert.deepEqual(days(1, new Date(2026, 11, 20, 9)).at(-1), '2026-12-20', 'a Sunday ends a week that begins on Monday');
+  assert.deepEqual(days(6).slice(0, 3), ['2026-12-19', '2026-12-20', '2026-12-21']);
+  // Kept first on a Sunday: a week of its own where weeks begin on Monday.
+  const since = [{ date: '2026-05-31', count: 1 }];
+  assert.equal(weeksToShow(since, monday, 90, 0), 30);
+  assert.equal(weeksToShow(since, monday, 90, 1), 31);
+});
+
+test('the days named beside the mosaic stand by their own rows', () => {
+  for (const begins of [0, 1, 6]) {
+    const week = mosaicOfDays([], new Date(2026, 11, 26, 9), 3, begins).weeks[1];
+    const beside = daysBeside(begins);
+    assert.deepEqual(beside.map((b) => b.day).sort(), [1, 3, 5]);
+    for (const { row, day } of beside) assert.equal(dayOf(week[row].day).getDay(), day);
+  }
+  assert.deepEqual(daysBeside(0).map((b) => b.row), [1, 3, 5]);
+  assert.deepEqual(daysBeside(1).map((b) => b.row), [0, 2, 4]);
+});
+
+test('a list from a day begins at that day\u2019s edge, in either order, and holds what is on its side of it', async () => {
+  const day = '2026-12-20';
+  const stored = (d) => d.toISOString().slice(0, 19).replace('T', ' ');
+  // The first and last second of the day, here, and those beside them.
+  const [eve, first, last, next] = [[19, 23, 59, 59], [20, 0, 0, 0], [20, 23, 59, 59], [21, 0, 0, 0]].map((t) => ({ created_at: stored(new Date(2026, 11, ...t)) }));
+  const folder = [next, next, next, last, first, eve, eve];
+  const placeOf = async (at) => ({ after: folder.filter((m) => m.created_at > at).length, total: folder.length });
+  const newest = startingFrom(day, false, placeOf);
+  assert.deepEqual(await newest.place(), { before: 3, total: 7 });
+  assert.deepEqual([eve, first, last, next].map(newest.belongs), [true, true, true, false]);
+  const oldest = startingFrom(day, true, placeOf);
+  assert.deepEqual(await oldest.place(), { before: 2, total: 7 });
+  assert.deepEqual([eve, first, last, next].map(oldest.belongs), [false, true, true, true]);
+  folder.push(next);
+  assert.deepEqual(await newest.place(), { before: 4, total: 8 }, 'asked again each time');
 });

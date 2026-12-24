@@ -127,6 +127,21 @@ impl Registry {
                 short, name
             ));
         }
+        // Nor beside a file that can't be read just now and may be this very folder: once
+        // it could be read again there would be two copies, and both would be blocked. A
+        // directory named for another folder's ID holds that folder, and stops nothing.
+        let maybe_it = scan.unreadable.iter().find(|(p, _)| {
+            let dir = if p.is_dir() { Some(p.as_path()) } else { p.parent() };
+            let name = dir.and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if is_folder_id(&name) { same_short(&name) } else { !p.is_dir() }
+        });
+        if let Some((at, why)) = maybe_it {
+            return Err(format!(
+                "Not restored. {} {}, so Geniuz can't tell whether this folder is already in use there. Nothing was changed.",
+                at.display(),
+                unreadable_reason(at, why)
+            ));
+        }
         if scan.folders.iter().any(|f| name_key(&f.name) == name_key(&folder.name)) {
             return Err(format!(
                 "Not restored. There's already a folder called \"{}\". Rename that one first.",

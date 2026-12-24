@@ -154,7 +154,11 @@ words they hold, so a topic, a name or a term all work in one query.
    Those are your next hops.
 3. List exactly what you found: `--grep Devin`, or `--thread 3487B9B0` to
    read the whole conversation.
-4. Read the last line. `searched: 312 memories · since 7d · grep "Cubic"`
+4. A search gives its nearest results however far they are. When none is close it
+   says so (`None of these is close to what was asked`; `none_close` in `--json`).
+   Its absence says nothing: a memory on the same subject scores much as the answer
+   would, and in a large folder something is always near. The memory itself tells.
+5. Read the last line. `searched: 312 memories · since 7d · grep "Cubic"`
    says what "nothing found" means: nothing *in that scope*.
 
 `--count` gives the number alone: the memories in the window, those holding
@@ -168,6 +172,11 @@ or ID also gives its row as stored (`stored`) and whether its words and its gist
 each searchable by meaning (`embedded.words`, `embedded.gist`: an object here, where
 `keep --json` gives one yes or no). A line `--grep` finds carries its memory's `memory_uuid`,
 address and `created_utc`, but not `parent_uuid`.
+
+A memory that others reply to says how many (`· 2 replies`; `replies` in `--json`),
+and opened alone it names the newest (`newest reply: ADDRESS`; `newest_reply`). A
+memory can't be changed, so a correction is a reply: the newest one may put right what
+the old one says.
 
 Through MCP the same works as `recall` arguments: `folder`, `all`, `since`,
 `until`, `grep` (a word or a list), `thread`. `query` takes an address too.
@@ -236,6 +245,6 @@ There is no edit and no delete (an image is the one exception, above: its owner 
 
 ## How it works
 
-Memories live in a SQLite database. Search uses a local BERT model, or Ollama when that model can't load (on this computer, unless `GENIUZ_EMBED_URL` names another): by default nothing is sent off this computer, and it works fully offline. The model downloads once (about 127 MB) the first time Geniuz needs it, usually when a memory is first kept. Memories are then embedded as they are kept, their words and their gist each, when the model is available. When neither can embed it, the memory is kept anyway, and found by its words until `geniuz backfill` embeds it.
+Memories live in a SQLite database. Search uses a local BERT model, or Ollama when that model can't load (on this computer, unless `GENIUZ_EMBED_URL` names another): by default nothing is sent off this computer, and it works fully offline. The model downloads once (about 127 MB): after a memory is first kept, or, through MCP and in the dashboard, beside the first search by meaning. A memory is written before anything is fetched, and stopping the download loses nothing. A search on the command line doesn't download it. Memories are then embedded as they are kept, their words and their gist each. One kept while nothing could embed it is found by its words meanwhile, and embedded by a later search in its folder once the model is here, or at once by `geniuz backfill`.
 
 Search reads your query two ways together. By meaning: "authentication middleware" matches a memory about "token validation ordering" because the ideas overlap. By words: a name or a specific term in the query lifts the memories that hold it. A memory's gist counts as much as its body, so a gist that says plainly what the memory is makes it easy to find.

@@ -139,7 +139,7 @@ export async function mount(container) {
         autocomplete="off"
         autocorrect="off"
         required
-        placeholder="One line saying what this is"
+        placeholder="The roof quote came in at $18,400"
       />
     </label>
     <label class="remember-field">
@@ -213,6 +213,8 @@ export async function mount(container) {
   const sayWhere = () => {
     const into = folders.find((f) => f.uuid === chosenFolder());
     header.querySelector('.main-header__title').textContent = into ? `Keep in ${into.name}` : 'Keep';
+    // In a folder with nothing in it there is nothing to reply to.
+    form.querySelector('.reply-field').hidden = into?.memories === 0 && !reply;
   };
 
   // What a reply answers is read before it is written; a new memory starts with its words.
@@ -385,7 +387,7 @@ export async function mount(container) {
   const setGistHint = () => {
     gistHint.textContent = reply
       ? '· your answer in a line'
-      : '· the short line you\'ll find it by, e.g. "The roof quote came in at $18,400"';
+      : '· one line that says it by itself. Lists and searches show this line, for you and for your AI';
   };
 
   const setReply = (m) => {
@@ -395,6 +397,7 @@ export async function mount(container) {
     setGistHint();
     if (!reply && asReply) placeReply(false);
     if (reply) {
+      form.querySelector('.reply-field').hidden = false;
       replyChosen.querySelector('.reply-chosen__gist').innerHTML = gistHtml(reply.gist);
       replyChosen.querySelector('.reply-chosen__gist').title = reply.gist || '';
       replyChosen.querySelector('.reply-chosen__id').textContent = address(reply.folder, reply.uuid);
@@ -652,6 +655,7 @@ export async function mount(container) {
     const content = contentInput.value.trim();
     if (keeping || !content || !gist) return;
     keeping = true;
+    document.dispatchEvent(new CustomEvent('geniuz:keeping'));
     // Marked before the first wait below: the page can be left during any of them
     // (preparing images takes a while), and a Keep opened then must not offer these
     // words as never kept. A keep that fails takes the mark off again.

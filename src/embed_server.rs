@@ -117,8 +117,16 @@ fn main() {
         std::process::exit(0);
     }
 
-    // Load ONNX backend (one-time cost)
+    // Load ONNX backend (one-time cost). Never fetched here: a search on the command line
+    // starts this helper, and must not download anything by it.
     let backend = match embedding::create_backend() {
+        // Only the built-in model is served. Whoever asks this helper takes its answers for
+        // that model's: stored as such, compared as such, and given older memories to embed.
+        // Where a service stands in, each program asks it by its own name.
+        Ok(b) if b.name() == embedding::SERVICE => {
+            eprintln!("[geniuz-embed] The built-in search model isn't available here, and this helper serves no other.");
+            std::process::exit(1);
+        }
         Ok(b) => {
             eprintln!("[geniuz-embed] {} ready", b.name());
             b

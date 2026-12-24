@@ -86,6 +86,16 @@ export function serversRunning() {
   return invoke('servers_running');
 }
 
+/** The other computer memories' words are sent to for search by meaning, where one was set up; else null. */
+export function embedsElsewhere() {
+  return invoke('embeds_elsewhere');
+}
+
+/** How the model that search by meaning needs is getting here: { state, bytes } (modelNote.js). */
+export function searchModel() {
+  return invoke('search_model');
+}
+
 /** True when a Geniuz has been installed over the one this window is running. */
 export function windowOutdated() {
   return invoke('window_outdated');
@@ -236,6 +246,11 @@ export function getThreadChain(uuid, limit = 100, folder = null) {
  */
 export function getStatus() {
   return invoke('get_status');
+}
+
+/** What Claude Desktop's settings say of Geniuz; with or without a folder. As in getStatus. */
+export function claudeDesktop() {
+  return invoke('claude_desktop');
 }
 
 /**

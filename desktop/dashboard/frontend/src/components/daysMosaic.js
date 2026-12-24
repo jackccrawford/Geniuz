@@ -3,7 +3,7 @@
 // the top of a folder's own page. A day pressed is where the list under it starts from.
 
 import * as fmt from '../format.js';
-import { mosaicOfDays, nextKept, dayName, dayOf, weeksToShow, spanWords, monthsUnder } from '../days.js';
+import { mosaicOfDays, nextKept, dayName, dayOf, weeksToShow, spanWords, monthsUnder, weekBegins, daysBeside } from '../days.js';
 import { TINTS, tintOf } from '../face.js';
 
 const el = (tag, className, text) => {
@@ -16,6 +16,9 @@ const el = (tag, className, text) => {
 // As in styles.css: a tile and its gap, and the least the words beside the mosaic need.
 const TILE_STEP = 16;
 const WORDS_WIDE = 216;
+// How long after one week the next is lit, and how long a tile takes, in milliseconds.
+const LIT_APART = 14;
+const LIT_TAKES = 420;
 
 export const unreadWords = (n) => `${n === 1 ? 'one folder' : `${n} folders`} couldn't be read just now`;
 
@@ -36,8 +39,18 @@ export function daysMosaic(pressed, { tint = '' } = {}) {
   const tiles = el('div', 'days__tiles');
   const months = el('div', 'days__months');
   months.setAttribute('aria-hidden', 'true');
+  // Every other day of the week beside its row. Each tile says its own day.
+  const begins = weekBegins();
+  const week = el('div', 'days__week');
+  week.setAttribute('aria-hidden', 'true');
+  week.append(...daysBeside(begins).map(({ row, day }) => {
+    // (The 4th of January 2026 was a Sunday.)
+    const d = el('span', '', new Date(2026, 0, 4 + day, 12).toLocaleDateString(undefined, { weekday: 'short' }));
+    d.style.gridRow = row + 1;
+    return d;
+  }));
   const grid = el('div', 'days__grid');
-  grid.append(tiles, months);
+  grid.append(week, tiles, months);
   const says = el('div', 'days__says');
   says.setAttribute('role', 'status');
   const big = el('span', 'days__big');
@@ -73,13 +86,13 @@ export function daysMosaic(pressed, { tint = '' } = {}) {
     const style = getComputedStyle(root);
     const room = root.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
     const beside = style.flexDirection === 'column' ? 0 : WORDS_WIDE + (parseFloat(style.columnGap) || 0);
-    return (room - beside + 3) / TILE_STEP;
+    return (room - beside - (tiles.offsetLeft - grid.offsetLeft) + 3) / TILE_STEP;
   };
   const draw = (days, first) => {
     const today = new Date();
     counted = days;
-    weeks = weeksToShow(days, today, fits());
-    const laid = mosaicOfDays(days || [], today, weeks);
+    weeks = weeksToShow(days, today, fits(), begins);
+    const laid = mosaicOfDays(days || [], today, weeks, begins);
     made = days ? laid : null;
     const cells = laid.weeks.flat();
     months.replaceChildren(...monthsUnder(laid.weeks).map(({ week, date }) => {
@@ -100,7 +113,7 @@ export function daysMosaic(pressed, { tint = '' } = {}) {
         t.setAttribute('aria-label', `${longDay(c.day)}, ${words(c.count)}`);
       }
       // Lit a week at a time, from the oldest.
-      if (first) t.style.animationDelay = `${Math.floor(i / 7) * 14}ms`;
+      if (first) t.style.animationDelay = `${Math.floor(i / 7) * LIT_APART}ms`;
       return t;
     }));
     tiles.classList.toggle('is-lighting', first);
@@ -126,14 +139,17 @@ export function daysMosaic(pressed, { tint = '' } = {}) {
     to.tabIndex = 0;
     to.focus();
   });
+  // Lit once. The class is taken off when the last tile is lit, or before, if the mosaic is
+  // about to be moved to another page: moved with it on, every tile would be lit again.
+  const lit = () => tiles.classList.remove('is-lighting');
   draw(null, false);
   // Another width may hold more weeks, or fewer. A day pressed that is no longer among
   // them stays what the list starts from.
   new ResizeObserver(() => {
-    if (!root.clientWidth || weeksToShow(counted, new Date(), fits()) === weeks) return;
+    if (!root.clientWidth || weeksToShow(counted, new Date(), fits(), begins) === weeks) return;
     draw(counted, false);
   }).observe(root);
-  return { root, colour, drawn: (day) => { failure = false; mark(day); }, light: (days, unread) => { missed = unread ? unreadWords(unread) : ''; draw(days, !made); },
+  return { root, colour, drawn: (day) => { failure = false; mark(day); }, light: (days, unread, already = false) => { missed = unread ? unreadWords(unread) : ''; const first = !made && !already; draw(days, first); if (first) setTimeout(lit, weeks * LIT_APART + LIT_TAKES); }, lit,
     failed: () => { failure = true; say(null); },
     focus: (day) => (tiles.querySelector(`button[data-day="${day}"]`) || tiles.querySelector('button[tabindex="0"]'))?.focus({ preventScroll: true }) };
 }

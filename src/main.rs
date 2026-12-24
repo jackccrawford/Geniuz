@@ -570,6 +570,24 @@ fn scope_json(db: &db::DatabaseManager, window: &geniuz::window::Window, mode: &
     })
 }
 
+/// Said of an answer that went by words because the model isn't here: what would bring it.
+/// A search on the command line doesn't fetch it, and a keep doesn't try again soon after a
+/// try that failed.
+fn no_model_yet() -> String {
+    use geniuz::embedding;
+    if embedding::nowhere_for_the_model() {
+        return "(This went by words alone: the search model isn't on this computer, and the folder it belongs in can't be written to.)".to_string();
+    }
+    let what = if embedding::another_is_fetching() {
+        "It is being fetched now."
+    } else if embedding::fetch_failed_lately() {
+        "It couldn't be fetched a short while ago; a later keep tries again, or 'geniuz backfill' does now."
+    } else {
+        "The next keep brings it, or 'geniuz backfill' does now."
+    };
+    format!("(This went by words alone: the search model isn't on this computer yet. {what})")
+}
+
 /// `recall --all`: every folder, merged, each result labelled with its address.
 /// `action` names the command in --json: `recent` reads every folder too, where there
 /// is no first folder, and its output keeps its own name.
@@ -583,12 +601,16 @@ fn recall_all(
         Some(q) => geniuz::embedding::search_backend(q).ok(),
         _ => None,
     };
-    let (search, mode) = match query {
+    let (search, mut mode) = match query {
         None => (Search::Recent, "recent".to_string()),
         Some(q) if backend.is_none() => (Search::Keyword(q), format!("keyword \"{q}\"")),
         Some(q) => (Search::Semantic(q, backend.as_deref()), geniuz::dig::semantic_mode(q)),
     };
     let found = search_across(&reg, &search, window, limit);
+    if let (Some(q), true) = (query, found.by_words) {
+        mode = format!("keyword \"{q}\"");
+    }
+    let no_model = mode.starts_with("keyword ") && geniuz::embedding::waiting_for_model();
     let content = |hit: &geniuz::folders::Hit| -> Option<String> {
         if !full { return None; }
         db::DatabaseManager::open_existing(&hit.folder.db_path.to_string_lossy()).ok()?
@@ -609,7 +631,7 @@ fn recall_all(
             v["folder"] = serde_json::json!(h.folder.name);
             v
         }).collect();
-        return serde_json::to_string_pretty(&serde_json::json!({
+        let mut out = serde_json::json!({
             "ok": true, "action": action, "count": data.len(), "memories": data,
             "searched": {
                 "folders": found.searched, "memories": found.memories, "mode": mode, "since": window.since_label, "until": window.until_label,
@@ -617,7 +639,9 @@ fn recall_all(
             },
             "skipped": found.skipped,
             "folders_not_searched": found.not_searched.iter().map(|(folder, reason)| serde_json::json!({ "folder": folder, "reason": reason })).collect::<Vec<_>>(),
-        })).map_err(|e| e.to_string());
+        });
+        if found.none_close && !found.hits.is_empty() { out["none_close"] = serde_json::json!(true); }
+        return serde_json::to_string_pretty(&out).map_err(|e| e.to_string());
     }
 
     let mut lines = Vec::new();
@@ -633,6 +657,11 @@ fn recall_all(
     }
     if found.hits.is_empty() {
         lines.push("No memories found.".to_string());
+    } else if found.none_close {
+        lines.push(db::Searched::none_close_line(&found.hits.iter().map(|h| &h.entry).collect::<Vec<_>>()));
+    }
+    if no_model {
+        lines.push(no_model_yet());
     }
     if !found.skipped.is_empty() {
         lines.push(format!("Couldn't read: {}", found.skipped.join(", ")));
@@ -1054,7 +1083,8 @@ fn capture_files(
         lines.push(match (&refused, geniuz::embedding::meaning_cannot_run()) {
             (Some(why), _) => format!("Found by their words: the search model didn't embed them: {}.", why),
             (None, Some(_)) => "Found by their words: the built-in search model isn't running on this computer ('geniuz status' says why).".to_string(),
-            (None, None) => "Run 'geniuz backfill' to enable semantic search.".to_string(),
+            (None, None) if geniuz::embedding::waiting_for_model() => "Found by their words for now, and by meaning once the search model is on this computer.".to_string(),
+            (None, None) => "Found by their words for now: later searches in this folder embed them, or 'geniuz backfill' now.".to_string(),
         });
     }
     if complete {
@@ -1069,6 +1099,42 @@ fn capture_files(
         lines.extend(in_part.iter().map(|(p, failed, of, why)| format!("  {}: {} of {} sections not kept ({})", p.display(), failed, of, why)));
     }
     Err(lines.join("\n"))
+}
+
+/// Put this on standard output now. What was said stands whatever comes after, and a
+/// reader that has gone away ends nothing: the memory it told of is kept.
+fn say(text: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+}
+
+/// Fetch the search model once what was asked for is done and said, and give the
+/// memories waiting in `db` their vectors. Everything here goes to standard error, and
+/// none of it can fail the command. Not tried when another of Geniuz's programs is
+/// fetching it, nor soon after a try that failed: those memories get their vectors from
+/// a later search.
+///
+/// Where the model can't be had, a service may stand in: it is sent the memory `just`
+/// kept, as every keep after this one is, and none kept before.
+fn fetch_model_after(
+    db: &db::DatabaseManager, just: Option<(&mut db::KeepResult, &str, &str)>,
+    fetching: fn() -> Result<Box<dyn geniuz::embedding::EmbeddingBackend>, String>,
+) {
+    use geniuz::embedding;
+    if embedding::another_is_fetching() || embedding::fetch_failed_lately() {
+        return;
+    }
+    eprintln!("[geniuz] Fetching the search model now, once (about 127 MB). What was kept is safe: stopping this loses nothing.");
+    match fetching() {
+        Ok(backend) if backend.name() == embedding::SERVICE => {
+            let embedded = just.is_some_and(|(kept, content, gist)| { db.embed_kept(kept, content, gist, Some(backend.as_ref())); kept.embedded });
+            eprintln!("[geniuz] The search model couldn't be fetched. The embedding service is used in its place{}. A later keep tries again.",
+                if embedded { ", and has embedded this" } else { "" });
+        }
+        Ok(backend) => db.fill_in(backend.as_ref(), std::time::Duration::from_secs(10)),
+        Err(e) => eprintln!("[geniuz] The search model couldn't be fetched: {}. A later keep tries again.", e.trim_end_matches('.')),
+    }
 }
 
 /// What `backfill --all` says of what it did.
@@ -1101,6 +1167,11 @@ fn backfill_folder(
 ) -> Result<String, String> {
     let todo = db.unembedded_memories()?.len() + db.ungisted_memories()?.len();
     if todo == 0 {
+        // Nothing lacks a vector, as in a folder brought from another computer, but a
+        // search here still needs the model to read its question.
+        if geniuz::embedding::waiting_for_model() {
+            load()?;
+        }
         return Ok("All memories cached.".to_string());
     }
     println!("[backfill] {} to embed...", todo);
@@ -1267,7 +1338,7 @@ fn run_command(cli: Cli) -> Result<String, String> {
             let picking = std::cell::Cell::new(std::time::Duration::ZERO);
             let gist = geniuz::gist::pick(&text, |t| {
                 if backend.get().is_none() {
-                    let _ = backend.set(geniuz::embedding::create_backend()?);
+                    let _ = backend.set(geniuz::embedding::create_backend_fetching()?);
                 }
                 // Timed without the one-off load of the model, which a window keeps loaded.
                 let started = std::time::Instant::now();
@@ -1345,7 +1416,12 @@ fn run_command(cli: Cli) -> Result<String, String> {
                 return Ok(String::new());
             }
 
-            capture_files(&db, &files, &missing, split, gist_prefix.as_deref().unwrap_or(""), geniuz::embedding::create_backend)
+            let captured = capture_files(&db, &files, &missing, split, gist_prefix.as_deref().unwrap_or(""), geniuz::embedding::create_backend)?;
+            say(&format!("{}\n", captured));
+            if geniuz::embedding::waiting_for_model() && db.unembedded_count().unwrap_or(0) > 0 {
+                fetch_model_after(&db, None, geniuz::embedding::create_backend_fetching);
+            }
+            Ok(String::new())
         }
 
         Command::Keep { content, gist, parent, image, image_id, json } => {
@@ -1418,14 +1494,15 @@ fn run_command(cli: Cli) -> Result<String, String> {
                     .map_err(|e| if source == "-" { e } else { format!("{}: {}", source, e) })?));
             }
             attach.extend(image_id.iter().map(|id| db::Attach::Existing(id.clone())));
-            let result = if attach.is_empty() {
-                db.keep(&resolved, &gist, parent.as_deref())?
-            } else {
-                db.keep_with_images(&resolved, &gist, parent.as_deref(), &attach, None)?
-            };
-
+            // Written first, and said. Its vectors can wait on the model loading, on an
+            // embedding service or on a download, and ending the command meanwhile loses
+            // nothing.
+            let mut result = db.keep_words(&resolved, &gist, parent.as_deref(), &attach)?;
             let address = db.address(&result.uuid);
             if json {
+                // One JSON object says how it went, so it is said after a model that is
+                // here has been tried. It never waits for a download.
+                db.embed_kept(&mut result, &resolved, &gist, None);
                 let mut out = serde_json::json!({
                     "ok": true, "action": "remember", "uuid": result.uuid, "address": address,
                     "embedded": result.embedded,
@@ -1441,10 +1518,11 @@ fn run_command(cli: Cli) -> Result<String, String> {
                     out["note"] = match (&result.why_not_embedded, geniuz::embedding::meaning_cannot_run()) {
                         (Some(why), _) => format!("Found by its words: the search model didn't embed it: {}.", why).into(),
                         (None, Some(_)) => "Found by its words: the built-in search model isn't running on this computer ('geniuz status' says why).".into(),
-                        (None, None) => "Found by keywords only for now: run 'geniuz backfill' later to make it searchable by meaning.".into(),
+                        (None, None) if result.waiting_for_model => "Found by keywords only for now: it becomes searchable by meaning once the search model is on this computer.".into(),
+                        (None, None) => "Found by keywords only for now: a later search in its folder makes it searchable by meaning, or 'geniuz backfill' now.".into(),
                     };
                 }
-                Ok(serde_json::to_string_pretty(&out).unwrap())
+                say(&format!("{}\n", serde_json::to_string_pretty(&out).unwrap()));
             } else {
                 // An image already in the folder keeps the ID its file gave it.
                 let with = on_screen(&match result.images.len() {
@@ -1457,20 +1535,23 @@ fn run_command(cli: Cli) -> Result<String, String> {
                 if let Some(path) = &from_file {
                     eprintln!("The words came from the file: {}", path);
                 }
-                if result.embedded {
-                    Ok(format!("✅ Kept {}{}", address, with))
-                } else {
-                    let how = match (&result.why_not_embedded, geniuz::embedding::meaning_cannot_run()) {
-                        (Some(why), _) => format!("found by its words: the search model didn't embed it: {}", why),
-                        (None, Some(_)) => "found by its words: the built-in search model isn't running on this computer".to_string(),
-                        (None, None) => "found by keywords only for now: run 'geniuz backfill' later".to_string(),
-                    };
-                    Ok(format!(
-                        "✅ Kept {}{} ({})",
-                        address, with, how
-                    ))
-                }
+                // The one Kept line, begun before anything is waited for.
+                say(&format!("✅ Kept {}{}", address, with));
+                db.embed_kept(&mut result, &resolved, &gist, None);
+                say(&match (&result.why_not_embedded, geniuz::embedding::meaning_cannot_run()) {
+                    _ if result.embedded => "\n".to_string(),
+                    (Some(why), _) => format!(" (found by its words: the search model didn't embed it: {})\n", why),
+                    (None, Some(_)) => " (found by its words: the built-in search model isn't running on this computer)\n".to_string(),
+                    (None, None) if result.waiting_for_model => " (found by keywords for now, and by meaning once the search model is here)\n".to_string(),
+                    (None, None) => " (found by keywords only for now; a later search embeds it, or 'geniuz backfill' now)\n".to_string(),
+                });
             }
+            // A service that stood in this time doesn't stop the model from being fetched.
+            if geniuz::embedding::waiting_for_model() {
+                let given = (!result.embedded).then_some((&mut result, resolved.as_str(), gist.as_str()));
+                fetch_model_after(&db, given, geniuz::embedding::create_backend_fetching);
+            }
+            Ok(String::new())
         }
 
         Command::Image { admin: Some(cli::ImageCommand::Admin { action }), .. } => {
@@ -1739,16 +1820,15 @@ fn run_command(cli: Cli) -> Result<String, String> {
             }
 
             // What kind of search this is, for the scope line.
-            let semantic_ready = db.embedding_count().map(|n| n > 0).unwrap_or(false);
             let mut mode = match query.as_deref() {
                 _ if random => "random".to_string(),
                 None => "recent".to_string(),
                 Some(q) if looks_like_uuid(q) => format!("id {}", q.trim()),
-                Some(q) if !semantic_ready => format!("keyword \"{q}\""),
                 Some(q) => geniuz::dig::semantic_mode(q),
             };
             // One memory opened by its address or its ID, rather than found by a search.
             let mut opened_one = false;
+            let (mut none_close, mut by_words) = (false, false);
             let mut entries = if random {
                 match db.random_in(&window)? {
                     Some(e) => vec![e],
@@ -1772,7 +1852,10 @@ fn run_command(cli: Cli) -> Result<String, String> {
                         }
                     }
                 } else {
-                    db.semantic_search_in(q, &window, limit)?
+                    let found = db.search(q, &window, limit, None)?;
+                    if found.by_words { mode = format!("keyword \"{q}\""); }
+                    (none_close, by_words) = (found.none_close, found.by_words);
+                    found.entries
                 }
             };
             db.mark_images(&mut entries);
@@ -1811,6 +1894,8 @@ fn run_command(cli: Cli) -> Result<String, String> {
                 if let Ok(n) = db.unembedded_count() {
                     if n > 0 { out["unembedded"] = serde_json::json!(n); }
                 }
+                // There only when true: its absence doesn't say that something is close.
+                if none_close { out["none_close"] = serde_json::json!(true); }
                 return Ok(serde_json::to_string_pretty(&out).unwrap());
             }
 
@@ -1821,7 +1906,8 @@ fn run_command(cli: Cli) -> Result<String, String> {
             }
             if entries.is_empty() {
                 let note = if by_default { empty_first_folder(&db).map(|n| format!("\n{n}")).unwrap_or_default() } else { String::new() };
-                return Ok(format!("No memories found.\n{scope}{note}"));
+                let why = if by_words && geniuz::embedding::waiting_for_model() { format!("{}\n", no_model_yet()) } else { String::new() };
+                return Ok(format!("No memories found.\n{why}{scope}{note}"));
             }
             let harvest = db.harvest(&entries, query.as_deref().unwrap_or(""));
 
@@ -1846,16 +1932,22 @@ fn run_command(cli: Cli) -> Result<String, String> {
                     lines.push(String::new());
                 }
             }
+            if none_close {
+                lines.push(db::Searched::none_close_line(&entries.iter().collect::<Vec<_>>()));
+            }
             // Unembedded memories are keyword-findable but invisible to
             // ranking. Say so, so the gap reads as absent rather than as
             // nothing-was-there.
             if let Ok(n) = db.unembedded_count() {
-                if n > 0 && geniuz::embedding::meaning_cannot_run().is_some() {
+                if by_words && geniuz::embedding::waiting_for_model() {
+                    // Whether or not these have embeddings: the question has none.
+                    lines.push(format!("\n{}", no_model_yet()));
+                } else if n > 0 && geniuz::embedding::meaning_cannot_run().is_some() {
                     // No backfill is advised where the engine can't run it.
                     lines.push("\n(Found by their words: the built-in search model isn't running on this computer.)".to_string());
                 } else if n > 0 {
                     lines.push(format!(
-                        "\n({} {} not embedded, so these results may be incomplete. Run 'geniuz backfill'.)",
+                        "\n({} {} not embedded yet, so these results may be incomplete. Each search here embeds more of them; 'geniuz backfill' does all of them now.)",
                         n, if n == 1 { "memory" } else { "memories" }
                     ));
                 }
@@ -2092,7 +2184,7 @@ fn run_command(cli: Cli) -> Result<String, String> {
                 }
                 return backfill_all_text(report);
             }
-            backfill_folder(&get_db()?, geniuz::embedding::create_backend)
+            backfill_folder(&get_db()?, geniuz::embedding::create_backend_fetching)
         }
 
         Command::Status { json } => {
@@ -2258,6 +2350,22 @@ mod skill_tests {
         assert!(s.starts_with("---\nname: geniuz\n"), "header first: {}", &s[..60.min(s.len())]);
         assert!(s.contains(&format!("\nversion: \"{}\"\n", env!("CARGO_PKG_VERSION"))));
         assert!(!s.contains("{{"), "a placeholder was left unstamped");
+    }
+
+    /// A search through MCP brings the model too, and one on the command line doesn't.
+    #[test]
+    fn the_skill_says_what_brings_the_model() {
+        let s = super::skill_text();
+        assert!(s.contains("beside the first search by meaning") && s.contains("A search on the command line doesn't download it"));
+    }
+
+    /// Someone reading an old memory finds its correction only through its replies.
+    #[test]
+    fn the_skill_says_how_a_reply_is_seen() {
+        let s = super::skill_text();
+        for told in ["`replies` in `--json`", "`newest reply: ADDRESS`", "`newest_reply`"] {
+            assert!(s.contains(told), "the skill leaves out {told}");
+        }
     }
 
     #[test]
@@ -2510,8 +2618,26 @@ mod capture_tests {
         let out = capture_files(&db, &[a], &[], true, "", none).unwrap();
         assert!(out.contains("✅ Captured: 3 memories from 1 file(s)"), "{out}");
         assert_eq!(db.unembedded_count().unwrap(), 3);
-        // Said how they are found: a backfill, or why the model isn't running.
-        assert!(out.contains("backfill") || out.contains("isn't running"), "{out}");
+        assert!(out.contains("once the search model is on this computer"), "{out}");
+    }
+
+    /// Once the model has come, the command line gives what waits its vectors. A service
+    /// that stands in is sent only what was just kept.
+    #[test]
+    fn what_waits_is_filled_in_after_the_fetch() {
+        struct Service;
+        impl EmbeddingBackend for Service {
+            fn embed(&self, _: &str) -> Result<Vec<f32>, String> { Ok(vec![1.0; 384]) }
+            fn name(&self) -> &str { "ollama" }
+        }
+        for (fetching, left) in [(works as fn() -> _, 0), (|| Ok(Box::new(Service) as _), 1), (none, 2)] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = folder(dir.path());
+            db.keep_words("kept before", "before", None, &[]).unwrap();
+            let mut just = db.keep_words("just kept", "just", None, &[]).unwrap();
+            super::fetch_model_after(&db, Some((&mut just, "just kept", "just")), fetching);
+            assert_eq!(db.unembedded_count().unwrap(), left);
+        }
     }
 
     /// A backfill is advised only when something was kept without its meaning.

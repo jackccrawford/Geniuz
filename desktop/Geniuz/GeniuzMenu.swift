@@ -188,7 +188,7 @@ struct GeniuzMenu: View {
     /// How much the folder shown holds, with its name: alone, the number reads as
     /// everything there is.
     private var headerDetail: String {
-        let version = "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0")"
+        let version = "v\(service.versionToShow)"
         guard service.folderExists else { return version }
         if service.showsAllFolders {
             return "\(service.memoryCountIsPart ? "At least " : "")\(formattedCount(service.memoryCount)) in \(formattedCount(service.folders.count)) folders · \(version)"
@@ -476,7 +476,7 @@ struct GeniuzAboutView: View {
         Form {
             Section("Geniuz") {
                 LabeledContent("Version") {
-                    Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?")
+                    Text(service.versionToShow)
                         .font(.system(.caption, design: .monospaced))
                 }
                 HStack {

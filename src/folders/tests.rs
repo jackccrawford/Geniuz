@@ -707,6 +707,32 @@ fn crossing_drives_carries_writes_still_in_the_wal_and_retires_the_original() {
     assert!(retired.join(DB_FILE).is_file(), "the original is retired, never deleted");
 }
 
+/// Only the two files SQLite keeps beside the folder's own are left out of the copy: a
+/// file of the person's whose name happens to end the same way goes along with the rest.
+#[test]
+fn a_move_to_another_drive_takes_a_file_whose_name_ends_like_sqlites_own() {
+    let (tmp, reg) = setup();
+    let f = reg.create("Work", "", None).unwrap();
+    add_memory(&f.db_path, M1);
+    let dir = f.db_path.parent().unwrap().to_path_buf();
+    std::fs::write(dir.join("harbor-wal"), "the wall by the harbor").unwrap();
+    std::fs::write(dir.join("notes.db-shm"), "theirs").unwrap();
+    let dest = tmp.path().join("drive");
+    std::fs::create_dir_all(&dest).unwrap();
+    copy_then_retire(&dir, &dest, &f, quiesce(&f.db_path).unwrap()).unwrap();
+    let there = dest.join(&f.uuid);
+    assert_eq!(std::fs::read_to_string(there.join("harbor-wal")).unwrap(), "the wall by the harbor");
+    assert_eq!(std::fs::read_to_string(there.join("notes.db-shm")).unwrap(), "theirs");
+    assert_eq!(read_identity(&there.join(DB_FILE)).unwrap().stats().unwrap().0, 1);
+
+    // A directory with such a name is not a file, so the folder isn't moved without it.
+    let g = reg.create("Garden", "", None).unwrap();
+    let dir = g.db_path.parent().unwrap().to_path_buf();
+    std::fs::create_dir(dir.join("stone-wal")).unwrap();
+    let err = copy_then_retire(&dir, &dest, &g, quiesce(&g.db_path).unwrap()).unwrap_err();
+    assert!(err.contains("something other than files"), "{err}");
+}
+
 /// Both of SQLite's locks on a folder, as another program would find them: the one on
 /// its file and the one on its index.
 #[cfg(unix)]
@@ -2009,6 +2035,78 @@ fn an_archived_folder_can_be_seen_and_restored_unchanged() {
     assert_eq!(back.db_path, f.db_path);
     assert_eq!(back.description, "note");
     assert!(reg.archived().is_empty());
+}
+
+/// A search of many folders spends one allowance on memories that wait for a vector, not
+/// one in each: with hundreds of folders it would otherwise stop for minutes.
+#[test]
+fn a_search_of_many_folders_fills_in_for_one_allowance() {
+    struct Slow;
+    impl EmbeddingBackend for Slow {
+        fn embed(&self, _: &str) -> Result<Vec<f32>, String> {
+            std::thread::sleep(crate::db::FILL_BUDGET / 5);
+            Ok(vec![1.0; 384])
+        }
+        fn name(&self) -> &str { "slow" }
+    }
+    let (_tmp, reg) = setup();
+    let dbs: Vec<_> = (0..5).map(|n| {
+        let f = reg.create(&format!("Folder {n}"), "", None).unwrap();
+        let db = crate::db::DatabaseManager::open_existing(&f.db_path.to_string_lossy()).unwrap();
+        for m in 0..4 { db.keep_words(&format!("memory {m}"), "m", None, &[]).unwrap(); }
+        db
+    }).collect();
+    let found = search_across(&reg, &Search::Semantic("memory", Some(&Slow)), &Window::all(), 50);
+    assert_eq!(found.hits.len(), 20, "all are found, by their words where not by meaning");
+    let left: usize = dbs.iter().map(|db| db.unembedded_count().unwrap()).sum();
+    assert!((10..20).contains(&left), "{left} left of 20");
+}
+
+/// A copy in use that can't be read just now may be the very folder being restored:
+/// brought back beside it, both would be blocked once it could be read again.
+#[test]
+fn restoring_is_refused_while_a_file_that_may_be_the_same_folder_cannot_be_read() {
+    let (tmp, reg) = setup();
+    let f = reg.create("Scratch", "", None).unwrap();
+    reg.archive("Scratch").unwrap();
+    let drive = tmp.path().join("drive");
+    let elsewhere = reg.create("Elsewhere", "", Some(&drive)).unwrap();
+    let broken = |name: &str| {
+        std::fs::create_dir_all(drive.join(name)).unwrap();
+        std::fs::write(drive.join(name).join(DB_FILE), "not a database, for now").unwrap();
+        drive.join(name)
+    };
+    // Named for this folder's ID, and in a directory named for no ID at all.
+    for name in [f.uuid.as_str(), "copied by hand"] {
+        let dir = broken(name);
+        assert!(reg.scan().unreadable.iter().any(|(p, _)| canonical(p) == canonical(&dir.join(DB_FILE))), "{:?}", reg.scan().unreadable);
+        let err = reg.restore("Scratch").map(|f| f.db_path).unwrap_err();
+        assert!(err.starts_with("Not restored.") && err.contains(name) && err.contains("can't tell"), "{err}");
+        assert_eq!(reg.archived().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    // Nor is a directory that can't be looked in, whatever is in it: only a folder's own,
+    // named for its ID, says which folder it holds. (Import asks the same.)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let (shut, archived) = (tmp.path().join("shut"), reg.archived());
+        reg.create("Shut in", "", Some(&shut)).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = reg.scan().unreadable;
+        let back = reg.restore("Scratch");
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !unreadable.is_empty() {
+            assert_eq!(back.unwrap().uuid, archived[0].uuid);
+        } else {
+            back.unwrap(); // root reads everything
+        }
+        reg.archive("Scratch").unwrap();
+    }
+    // One in a directory named for another folder's ID is that folder's.
+    broken("0BADF00D-0000-4000-A000-000000000001");
+    assert_eq!(reg.restore("Scratch").unwrap().uuid, f.uuid);
+    assert_eq!(reg.find("Elsewhere").unwrap().uuid, elsewhere.uuid);
 }
 
 #[test]

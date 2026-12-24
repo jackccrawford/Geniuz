@@ -306,6 +306,13 @@ fn may_be_another_name(_: &Path) -> bool {
     false
 }
 
+/// Whether this is the name of one of the two files SQLite keeps beside the folder's
+/// own: they are part of the database, which is copied through its connection. Any
+/// other name that ends the same way is a file of the person's, and moves with the rest.
+fn beside_the_database(name: &str) -> bool {
+    name.strip_prefix(DB_FILE).is_some_and(|rest| rest == "-wal" || rest == "-shm")
+}
+
 /// The words in one of a move's own small files, in a directory others may write in.
 /// Not read when it may be another name for a file SQLite has open (see
 /// `may_be_another_name`): that is as if it couldn't be read.
@@ -450,11 +457,11 @@ pub(super) fn copy_then_retire(dir: &Path, dest: &Path, folder: &Folder, lock: C
     let entries = std::fs::read_dir(dir).map_err(|e| format!("Couldn't read {}: {}", dir.display(), e))?;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !(name.ends_with("-wal") || name.ends_with("-shm")) && !entry.path().is_file() {
+        if !beside_the_database(&name) && !entry.path().is_file() {
             return Err(format!("{} holds something other than files, so it wasn't moved.", dir.display()));
         }
         // The other files are copied by opening them: see `may_be_another_name`.
-        if !(name == DB_FILE || name.ends_with("-wal") || name.ends_with("-shm")) && may_be_another_name(&entry.path()) {
+        if !(name == DB_FILE || beside_the_database(&name)) && may_be_another_name(&entry.path()) {
             return Err(another_name_refusal(dir, &name));
         }
     }
@@ -500,7 +507,7 @@ pub(super) fn copy_then_retire(dir: &Path, dest: &Path, folder: &Folder, lock: C
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with("-wal") || name.ends_with("-shm") {
+        if beside_the_database(&name) {
             continue;
         }
         if !path.is_file() {

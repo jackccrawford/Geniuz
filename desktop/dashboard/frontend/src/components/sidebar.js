@@ -10,6 +10,7 @@ import { faceTile } from '../face.js';
 import { CHOICES, ORDERS, orderFrom, pressed } from '../folderOrder.js';
 import * as su from '../stream-ui.js';
 import { foldersWithNew, readSeen, thisLook } from '../whatsNew.js';
+import { onWhatNeeds, statusWords } from '../statusMark.js';
 import { openFolderDialog } from './folderDialog.js';
 
 // Collapsing. Below this width the sidebar collapses to its
@@ -610,7 +611,13 @@ export function sidebar({ version, stats, folders }) {
     footer.textContent = storageUnit ? `${storageNum} ${storageUnit} \u00b7 this folder` : '';
   };
   sayStorage(stats);
-  aside.appendChild(footer);
+  // While the model that search by meaning needs is on its way (modelNote.js).
+  const coming = document.createElement('p');
+  coming.className = 'sidebar-model';
+  coming.setAttribute('role', 'status');
+  coming.hidden = true;
+  aside.showModel = (line) => { if (coming.textContent !== line) coming.textContent = line; coming.hidden = !line; };
+  aside.append(coming, footer);
 
   const applyActive = (currentSurface) => {
     for (const b of [...folderButtons, ...buttons]) {
@@ -626,6 +633,22 @@ export function sidebar({ version, stats, folders }) {
   const footerFor = (surface) => { footer.hidden = surface !== 'recent'; };
   footerFor(getState().currentSurface);
   subscribe((s) => footerFor(s.currentSurface));
+
+  // Something on Status needs attention (statusMark.js): said beside it, in the page's own
+  // sign and in words, until it is put right.
+  const statusBtn = buttons.find((b) => b.dataset.surface === 'status');
+  const mark = document.createElement('span');
+  mark.className = 'status-row__dot is-warn sidebar-item__mark';
+  mark.setAttribute('aria-hidden', 'true');
+  mark.hidden = true;
+  statusBtn.appendChild(mark);
+  onWhatNeeds((needs) => {
+    const { label, tip, title } = statusWords(needs);
+    mark.hidden = !needs;
+    statusBtn.setAttribute('aria-label', label);
+    statusBtn.dataset.tip = tip;
+    statusBtn.title = title;
+  }, () => aside.isConnected);
 
   // What is new: a folder holding something kept since Lately was last looked at says
   // New until it is shown, where its menu's dots appear under the pointer; Lately says how many.
