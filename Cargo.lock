@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "geniuz"
-version = "5.4.2"
+version = "5.4.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -676,6 +676,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokenizers",
+ "unicode-normalization-alignments",
  "ureq",
  "uuid",
  "webp",

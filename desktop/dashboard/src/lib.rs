@@ -860,17 +860,31 @@ fn find(
         }
         let mut found = Vec::new();
         let started = std::time::Instant::now();
+        // The question is read once for all the folders, and the same answer serves when
+        // some are asked again.
+        let once = backend.as_deref().map(|b| geniuz::embedding::ForOneQuestion::new(b, &query));
+        let once = once.as_ref().map(|q| q as &dyn geniuz::embedding::EmbeddingBackend);
+        let mut searched = Vec::new();
         for f in &targets {
             let db = open(f)?;
             pool += db.count_in(&window).unwrap_or(0);
-            let (entries, none_close) = search_one(&db, &query, &window, limit, backend.as_deref(), started)?;
+            let one = search_one(&db, &query, &window, limit, once, started)?;
+            searched.push(((f, db), one));
+        }
+        geniuz::db::spelt_alike(&mut searched, |(_, db), known| {
+            db.search_knowing(&query, &window, limit, once, None, known)
+                .or_else(|_| db.keyword_search_knowing(&query, &window, limit, known))
+        });
+        for ((f, db), one) in searched {
+            let after: Vec<bool> = (0..one.entries.len()).map(|i| one.only_other_accents(i)).collect();
+            let geniuz::db::Searched { entries, none_close, .. } = one;
             if !entries.is_empty() {
                 close.push(!none_close);
             }
             add_harvest(&db.harvest(&entries, &query));
             let mut entries = entries;
             db.mark_images(&mut entries);
-            for e in entries {
+            for (e, after) in entries.into_iter().zip(after) {
                 // How many of the names it holds, read as the search reads them: only
                 // needed to merge several folders' lists.
                 let held = if targets.len() < 2 || asked.is_empty() {
@@ -879,7 +893,7 @@ fn find(
                     let body = db.get_full_content(&e.memory_uuid).ok().flatten().unwrap_or_default();
                     dig::names_in(&asked, &format!("{}\n{}", e.gist, body))
                 };
-                found.push((e, f, held));
+                found.push((e, f, (held, after)));
             }
         }
         memories = in_find_order(found, targets.len(), limit);
@@ -925,33 +939,33 @@ fn find(
     })
 }
 
-/// One folder's part of a search that began at `started`: what it found, and whether none
-/// of it is close. All the folders share one allowance for the memories that still wait
+/// One folder's part of a search that began at `started`: what it found, and how. All the folders share one allowance for the memories that still wait
 /// for their vectors, as on the command line: each may hold some, and a search of
 /// hundreds must not stop at every one. By its words where it can't be searched by meaning.
 fn search_one(
     db: &DatabaseManager, query: &str, window: &geniuz::window::Window, limit: usize,
     backend: Option<&dyn geniuz::embedding::EmbeddingBackend>, started: std::time::Instant,
-) -> Result<(Vec<MemoryEntry>, bool), String> {
+) -> Result<geniuz::db::Searched, String> {
     let left = geniuz::db::FILL_BUDGET.saturating_sub(started.elapsed());
     db.search_filling(query, window, limit, backend, left)
-        .map(|s| (s.entries, s.none_close))
-        .or_else(|_| db.keyword_search_in(query, window, limit).map(|entries| (entries, false)))
+        .or_else(|_| db.keyword_search_knowing(query, window, limit, &Default::default()))
 }
 
 /// What Find's search by meaning found, in the order it is shown, cut to `limit`.
-/// Each entry carries how many of the query's names it holds. One folder's list
-/// keeps the order its search gave, names first; several are merged in that same
-/// order: more names first, then by score (none yet comes after any), then newest.
+/// Each entry carries how many of the query's names it holds, and whether it holds the
+/// words only with other accents. One folder's list keeps the order its search gave, names
+/// first; several are merged in that same order: more names first, then by score (none yet
+/// comes after any), then those with a word as it was typed, then newest.
 fn in_find_order(
-    mut found: Vec<(MemoryEntry, &Folder, usize)>,
+    mut found: Vec<(MemoryEntry, &Folder, (usize, bool))>,
     folders: usize,
     limit: usize,
 ) -> Vec<(MemoryEntry, &Folder)> {
     if folders > 1 {
         found.sort_by(|a, b| {
-            b.2.cmp(&a.2)
+            b.2.0.cmp(&a.2.0)
                 .then_with(|| b.0.score.unwrap_or(f32::MIN).total_cmp(&a.0.score.unwrap_or(f32::MIN)))
+                .then(a.2.1.cmp(&b.2.1))
                 .then_with(|| b.0.created_at.cmp(&a.0.created_at))
         });
     }
@@ -2992,21 +3006,25 @@ mod tests {
         // One folder, in the order its search gave: two name hits (one not yet
         // embedded), then meaning.
         let one = vec![
-            (entry("named-low", Some(0.4), "2026-01-01"), &a, 1),
-            (entry("named-unembedded", None, "2026-01-02"), &a, 1),
-            (entry("meaning-high", Some(0.9), "2026-01-03"), &a, 0),
-            (entry("meaning-mid", Some(0.7), "2026-01-04"), &a, 0),
+            (entry("named-low", Some(0.4), "2026-01-01"), &a, (1, false)),
+            (entry("named-unembedded", None, "2026-01-02"), &a, (1, false)),
+            (entry("meaning-high", Some(0.9), "2026-01-03"), &a, (0, false)),
+            (entry("meaning-mid", Some(0.7), "2026-01-04"), &a, (0, false)),
         ];
         assert_eq!(ids(&in_find_order(one, 1, 40)), ["named-low", "named-unembedded", "meaning-high", "meaning-mid"]);
 
         // Two folders, each full to the limit: the name hits stay, and come first.
         let two = vec![
-            (entry("a-named-low", Some(0.3), "2026-01-01"), &a, 1),
-            (entry("a-meaning", Some(0.95), "2026-01-02"), &a, 0),
-            (entry("b-named-unembedded", None, "2026-01-03"), &b, 1),
-            (entry("b-meaning", Some(0.9), "2026-01-04"), &b, 0),
+            (entry("a-named-low", Some(0.3), "2026-01-01"), &a, (1, false)),
+            (entry("a-meaning", Some(0.95), "2026-01-02"), &a, (0, false)),
+            (entry("b-named-unembedded", None, "2026-01-03"), &b, (1, false)),
+            (entry("b-meaning", Some(0.9), "2026-01-04"), &b, (0, false)),
         ];
         assert_eq!(ids(&in_find_order(two, 2, 3)), ["a-named-low", "b-named-unembedded", "a-meaning"]);
+
+        // By words alone nothing has a score: a word as typed comes before a newer accented one.
+        let words = vec![(entry("accented", None, "2026-01-09"), &a, (0, true)), (entry("typed", None, "2026-01-01"), &b, (0, false))];
+        assert_eq!(ids(&in_find_order(words, 2, 1)), ["typed"]);
     }
 
     /// Exact over several folders counts the lines of every folder, and says when the
@@ -3227,7 +3245,10 @@ mod tests {
         assert_eq!(pick_folder_look(beta.uuid.clone(), n).unwrap().face, first.face, "past the last, round to the first");
         // Renamed, it is picked for afresh: the order kept was for the old name.
         reg.rename(&beta.uuid, "Beta").unwrap();
-        assert_ne!(pick_folder_look(beta.uuid.clone(), 0).unwrap().face, "🌱");
+        // (Not "another than 🌱": nothing tells the faces apart for this name, so the first
+        // is drawn from the folder's ID, and is that one once in as many runs as there are.)
+        let afresh = faces::all()[faces::ranked("Beta", "", &beta.uuid, None)[0]].0;
+        assert_eq!(pick_folder_look(beta.uuid.clone(), 0).unwrap().face, afresh);
         assert_eq!(look(&list_folders(), &beta.uuid), (String::new(), String::new()), "picking changes nothing");
         assert!(pick_folder_look("No such folder".into(), 0).is_err());
         assert!(!geniuz::embedding::model_is_here(), "and picking fetched no model");
@@ -3421,12 +3442,13 @@ mod tests {
             db
         };
         let all = geniuz::window::Window::all();
+        let (first, last) = (waiting("Searched first"), waiting("Searched last"));
+        // Once they are made, which can take a busy computer longer than the allowance.
         let begun = std::time::Instant::now();
         let late = begun.checked_sub(geniuz::db::FILL_BUDGET + std::time::Duration::from_secs(1)).unwrap();
-        let (first, last) = (waiting("Searched first"), waiting("Searched last"));
-        let (found, _) = search_one(&first, "harbor", &all, 5, Some(&Up), begun).unwrap();
+        let geniuz::db::Searched { entries: found, .. } = search_one(&first, "harbor", &all, 5, Some(&Up), begun).unwrap();
         assert_eq!((found.len(), first.unembedded_count().unwrap()), (1, 0), "within it, the memory gets its vector");
-        let (found, none_close) = search_one(&last, "harbor", &all, 5, Some(&Up), late).unwrap();
+        let geniuz::db::Searched { entries: found, none_close, .. } = search_one(&last, "harbor", &all, 5, Some(&Up), late).unwrap();
         assert_eq!((found.len(), last.unembedded_count().unwrap()), (1, 1), "after it, it is found by its words and goes on waiting");
         assert!(!none_close);
     }
@@ -3569,6 +3591,10 @@ mod tests {
         // user, wherever GENIUZ_HOME is. These tests' helper has a name of its own.
         std::env::set_var("GENIUZ_EMBED_SOCKET", format!("dashboard-test-{}", std::process::id()));
         std::env::remove_var("XDG_RUNTIME_DIR");
+        // Before a download the engine is tried in a throwaway copy of the program, which
+        // here is this test runner: it would run every test once more first, for longer, on a
+        // busy computer, than the minute the download is waited for. This says not to.
+        std::env::set_var("GENIUZ_ENGINE_CHECK", "1");
         let let_go = no_network();
         a_first_launch_with_no_folders_is_told_so();
         memories_wait_for_the_model_and_go_to_no_service(&dir, let_go);

@@ -99,7 +99,7 @@ fn tool_definitions() -> Value {
     let mut tools = base_tool_definitions();
     let folder = json!({
         "type": "string",
-        "description": "Which folder to read, by name or 8-character ID. Choose one with the folders tool. Left out, this reads the folder set for where you were started (a .geniuz-folder file or GENIUZ_DB); else the first folder (My memory), where there is one; else every folder, as all does. An unknown name is an error, never a different folder."
+        "description": "Which folder to read, by name or 8-character ID. Choose one with the folders tool. Left out, this reads the folder set for where you were started (a .geniuz-folder file or GENIUZ_DB); else the first folder, where an older Geniuz made one; else every folder, as all does. An unknown name is an error, never a different folder."
     });
     for tool in tools["tools"].as_array_mut().into_iter().flatten() {
         if tool["name"] != "folders" && tool["name"] != "story" && tool["name"] != "welcome" {
@@ -152,7 +152,7 @@ fn base_tool_definitions() -> Value {
                     "properties": {
                         "content": {
                             "type": "string",
-                            "description": "The full detail. Write for a future you that knows nothing about this session. Include names, numbers, decisions, reasoning, context."
+                            "description": "The full detail. Write for a future you that knows nothing about this session. Include names, numbers, decisions, reasoning, context. A note can't be taken back, and whoever uses the folder can read it, so passwords, keys, card numbers and other people's personal details are better off elsewhere; a note can say where."
                         },
                         "gist": {
                             "type": "string",
@@ -608,7 +608,7 @@ fn execute_folders(reg: &Registry, params: &Value) -> (String, bool) {
         let found = match params.get("face").and_then(|f| f.as_str()) {
             Some(face) => reg.set_face(q, face),
             None => reg.find(q),
-        };
+        }.map_err(|e| if e.starts_with("No folder") { no_such_folder(reg, q) } else { e });
         return match found {
             Ok(f) => {
                 let (count, last) = f.stats().unwrap_or((0, None));
@@ -729,10 +729,41 @@ fn open_for_call(reg: &Registry, params: &Value) -> Result<DatabaseManager, Stri
         Some(q) => crate::open_resolved(|| {
             reg.find(q)
                 .map(geniuz::folders::Found::from)
-                .map_err(|e| if e.starts_with("No folder") { format!("No folder called \"{}\". The folders tool lists them.", q) } else { e })
+                .map_err(|e| if e.starts_with("No folder") { no_such_folder(reg, q) } else { e })
         }),
-        None => crate::get_db().map_err(|e| if e == geniuz::folders::NO_FOLDER_NAMED { no_folder_named(reg) } else { e }),
+        None => crate::get_db().map_err(|e| {
+            if e == geniuz::folders::NO_FOLDER_NAMED {
+                no_folder_named(reg)
+            } else if geniuz::folders::refused_over_a_place_file(&e) {
+                format!("{e} The folders tool lists them; folder names one.")
+            } else {
+                e
+            }
+        }),
     }
+}
+
+/// What a call that names a folder that isn't there is told: which there are, and that one
+/// can be made. (24 Dec 2026: in a study on an empty Geniuz, 36 of 95 tries to keep named
+/// a folder that didn't exist, and were told only that the folders tool lists them, which
+/// it couldn't: there were none.)
+fn no_such_folder(reg: &Registry, asked: &str) -> String {
+    const NAMED: usize = 10;
+    // Asked for by a name that is put away: a new one of that name would stand in its way.
+    if reg.archived().iter().any(|f| f.name.eq_ignore_ascii_case(asked.trim()) || f.short_id().eq_ignore_ascii_case(asked.trim())) {
+        return format!("No folder called \"{asked}\" is in use. One is archived, with everything in it: the person can restore it in the Geniuz window, or with `geniuz folder restore`.");
+    }
+    let scan = reg.scan();
+    if scan.is_empty() {
+        return format!("No folder called \"{asked}\". {NO_FOLDERS_YET}");
+    }
+    let names: Vec<&str> = scan.folders.iter().map(|f| f.name.as_str()).collect();
+    let there = match names.len() {
+        0 => "The folders tool lists them".to_string(),
+        n if n <= NAMED => format!("The folders here: {}. The folders tool lists them with what each is for", names.join(", ")),
+        n => format!("There are {n} folders; the folders tool lists them"),
+    };
+    format!("No folder called \"{asked}\". {there}, and makes a new one, given create.")
 }
 
 /// What a call that names no folder is told where there is none to read by default:
@@ -925,6 +956,10 @@ pub(crate) fn grep_all_scope(found: &GrepAll, grep: &[String]) -> String {
     let mut line = format!("searched: {} · grep \"{}\"", geniuz::dig::count(found.searched, "folder", "folders"), grep.join(" "));
     if !found.window.is_empty() {
         line.push_str(&format!(" · {}", found.window));
+    }
+    // Or a list cut at the limit reads as all there is.
+    if found.lines > found.hits.len() {
+        line.push_str(&format!(" · {} lines in {}, the newest {} shown", found.lines, geniuz::dig::count(found.memories, "memory", "memories"), found.hits.len()));
     }
     line
 }
@@ -1792,6 +1827,34 @@ mod tests {
         assert!(out.contains("five"), "{out}");
     }
 
+    /// Told only that a tool lists the folders, an AI on an empty Geniuz tried the next name
+    /// instead of making one.
+    #[test]
+    fn a_folder_that_is_not_there_is_answered_with_those_that_are_and_how_to_make_one() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let reg = Registry::new(&home);
+        let keep = |folder: &str| call_tool(&reg, None, "keep", &json!({ "folder": folder, "content": "c", "gist": "g" }));
+        assert_eq!(keep("Trips"), ("Error: No folder called \"Trips\". There are no folders yet. The folders tool makes one, given create.".to_string(), true));
+        reg.create("Garden", "", None).unwrap();
+        reg.create("Kitchen", "", None).unwrap();
+        let (said, is_err) = keep("Trips");
+        assert!(is_err && said.contains("\"Trips\". The folders here: Garden, Kitchen. ") && said.contains("makes a new one, given create"), "{said}");
+        let (said, _) = call_tool(&reg, None, "recall", &json!({ "folder": "Trips" }));
+        assert!(said.contains("Garden, Kitchen"), "{said}");
+        for i in 0..9 { reg.create(&format!("More {i}"), "", None).unwrap(); }
+        let (said, _) = keep("Trips");
+        assert!(said.contains("There are 11 folders") && !said.contains("Garden"), "{said}");
+        assert!(reg.find("Trips").is_err(), "nothing is made by asking");
+        // The folders tool answers in the same terms, and one that is put away is said so.
+        assert!(call_tool(&reg, None, "folders", &json!({ "name": "Trips" })).0.contains("There are 11 folders"));
+        reg.archive("Garden").unwrap();
+        for said in [keep("garden").0, call_tool(&reg, None, "folders", &json!({ "name": "Garden" })).0] {
+            assert!(said.contains("One is archived") && !said.contains("given create"), "{said}");
+        }
+    }
+
     #[test]
     fn folders_can_create_a_folder() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -2556,6 +2619,7 @@ mod tests {
         let grep = vec!["harbor".to_string()];
         let terms = geniuz::dig::Terms::parse(&grep).unwrap();
         let cut = grep_all_json(&grep_all(&reg, &terms, &Window::all(), 1), &grep);
+        assert!(cut["searched"].as_str().unwrap().contains(" lines in ") && cut["searched"].as_str().unwrap().ends_with("the newest 1 shown"), "{cut}");
         assert_eq!(cut["count"], 1, "{cut}");
         assert_eq!((cut["lines"].as_u64(), cut["memories"].as_u64()), (Some(3), Some(2)), "{cut}");
         // Exactly as many as the limit reads differently from a listing cut at it.

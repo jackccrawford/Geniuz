@@ -93,7 +93,7 @@ geniuz mcp serve
 geniuz settings list
 ```
 
-On Windows, in cmd or Windows PowerShell 5.1, keep long text from a file in place of the pipe, with the file's name in double quotes: `-c "@notes.md"`. cmd's `echo` keeps the quote marks, and that PowerShell turns every character outside ASCII (an accent, a dash) into a question mark on its way through a pipe. The quotes are for PowerShell, which reads an unquoted `@notes.md` as something of its own and stops with an error; they do no harm in cmd.
+On Windows, in cmd or Windows PowerShell 5.1, keep long text from a file in place of the pipe, with the file's name in double quotes: `-c "@notes.md"`. cmd's `echo` keeps the quote marks, and that PowerShell turns every character outside ASCII (an accent, a dash) into a question mark on its way through a pipe. The quotes are for PowerShell, which reads an unquoted `@notes.md` as something of its own and stops with an error; they do no harm in cmd. That PowerShell also splits text given on the line where it holds double quotes, and a file has to be saved as UTF-8: what it writes with `>` isn't.
 
 `keep` answers with the new memory's address, such as `Kept 13625F6B:F96D91B4`. Anyone can open it from any folder with `geniuz recall 13625F6B:F96D91B4`, so it's the thing to pass along.
 
@@ -147,7 +147,7 @@ The list of memories follows its folder while the window is open. What your AI o
 
 On a Mac, the menubar shows the newest memories of all your folders, each with its folder and when it was kept; its pulldown narrows that to one folder. Click a memory there to open it in the dashboard.
 
-To give a project its own folder for reading, put the folder's name or ID in a `.geniuz-folder` file in the project: `recall` run there, by you or an agent, reads that folder when none is named. Keeping still names its folder every time.
+To give a project its own folder for reading, put the folder's name or ID in a `.geniuz-folder` file in the project: `recall` run there, by you or an agent, reads that folder when none is named. It has to be a plain file with nothing else in it. A link, or a file with more in it, isn't used: `recall` says so and asks you to name a folder. Keeping still names its folder every time.
 
 ### Where a memory goes
 
@@ -172,6 +172,8 @@ A memory can show up to five images: a screenshot, a chart, a photo of a whitebo
 **Through an AI tool**, `keep` takes `images` (file paths, or the IDs of images already kept), and `recall` takes `image` to hand one back to look at. A result line names a memory's images after the gist, such as `· image 1B2C3D4E`. The picture is only loaded when it is asked for by that ID, so recalling a memory costs nothing extra.
 
 Geniuz reads PNG, JPEG, GIF, WebP, BMP and TIFF files of up to 40 MB. It keeps each one as WebP, no wider or taller than 1568 pixels, inside the folder's own file. There are no loose image files to lose, and Export carries them.
+
+When an AI looks at an image, or at anything it recalls, the company that provides it may add a notice of its own, for instance not to reproduce protected material. Geniuz doesn't write that notice and never sees it. It is no judgement on the image or on whoever kept it, and no reason to stop using a folder.
 
 ### Taking an image back
 

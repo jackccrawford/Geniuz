@@ -129,7 +129,7 @@ pub(super) fn read_identity(db: &Path) -> Option<Folder> {
 /// folders is read by line, by people and by AI tools, and a line separator in a name
 /// (U+2028, U+2029: line breaks that are not control characters) would start a line that
 /// reads as another folder. A memory's own words keep theirs.
-fn on_one_line(text: &str) -> String {
+pub(super) fn on_one_line(text: &str) -> String {
     as_shown(text, &[]).replace(['\u{2028}', '\u{2029}'], "\u{FFFD}")
 }
 

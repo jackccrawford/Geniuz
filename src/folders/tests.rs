@@ -1896,10 +1896,11 @@ fn a_wrong_name_errors_and_never_falls_back() {
 
 /// A `.geniuz-folder` in a parent everyone can write to, such as /tmp, may be another
 /// account's. Only a plain file is read: a pipe would be waited on for ever, and a link
-/// to a device read without end. (Who owns it can't be changed from a test.)
+/// to a device read without end. A link is refused: whoever made it meant one folder.
+/// (Who owns it can't be changed from a test.)
 #[cfg(unix)]
 #[test]
-fn a_dotfile_that_is_not_a_plain_file_is_passed_over() {
+fn a_dotfile_that_is_not_a_plain_file_is_never_read() {
     let (tmp, reg) = setup();
     let first = reg.resolve(None, None, None).unwrap();
     for (n, plant) in ["fifo", "device"].iter().enumerate() {
@@ -1919,7 +1920,7 @@ fn a_dotfile_that_is_not_a_plain_file_is_passed_over() {
             let _ = tx.send(Registry::new(home).resolve(None, None, Some(&deep)));
         });
         let got = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap_or_else(|_| panic!("{plant}: still reading it"));
-        assert_eq!(got.unwrap(), first, "{plant}");
+        if *plant == "fifo" { assert_eq!(got.unwrap(), first) } else { assert!(got.unwrap_err().contains("it is a link")) }
     }
 }
 
@@ -1971,6 +1972,160 @@ fn a_dotfile_swapped_for_a_pipe_after_it_is_checked_is_not_waited_on() {
     }
     swapping.join().unwrap();
     assert!(finished.is_ok(), "a pipe put in the file's place after the check was waited on");
+}
+
+/// Nor is a link put there after the check followed. The file it leads to can be this
+/// user's own, so looking again at what was opened would not tell.
+#[cfg(unix)]
+#[test]
+fn a_dotfile_swapped_for_a_link_after_it_is_checked_is_not_followed() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let tmp = TempDir::new().unwrap();
+    let shared = tmp.path();
+    let (dotfile, plain, other) = (shared.join(DOTFILE), shared.join("plain"), shared.join("other"));
+    std::fs::write(&plain, "Home").unwrap();
+    std::fs::write(&other, "Work").unwrap();
+
+    let stop = AtomicBool::new(false);
+    let (mut read, mut passed_over, mut followed) = (0, 0, 0);
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            let (a, b) = (shared.join("a"), shared.join("b"));
+            while !stop.load(Ordering::Relaxed) {
+                std::fs::hard_link(&plain, &a).unwrap();
+                std::fs::rename(&a, &dotfile).unwrap();
+                std::os::unix::fs::symlink(&other, &b).unwrap();
+                std::fs::rename(&b, &dotfile).unwrap();
+            }
+        });
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < until {
+            match read_dotfile(shared) {
+                Some((_, Ok(says))) if says == "Home" => read += 1,
+                // A link seen as one is refused: nothing was followed.
+                Some((_, Err(_))) => passed_over += 1,
+                Some(_) => followed += 1,
+                None => passed_over += 1,
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    assert_eq!(followed, 0, "a link put in the file's place after the check was followed");
+    assert!(read > 0 && passed_over > 0, "the two were not both met: {read}, {passed_over}");
+}
+
+/// Whatever the reason a `.geniuz-folder` gives no folder, it is told by where the file
+/// is, never by what it says: the same words asked for by name are said back.
+#[test]
+fn no_refusal_repeats_what_a_dotfile_says() {
+    let (tmp, reg) = setup();
+    let work = reg.create("Work", "", None).unwrap();
+    let dir = tmp.path().join("project");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(DOTFILE);
+    // Asked for twice: by the file, and by name.
+    let told = |says: &str| {
+        std::fs::write(&file, says).unwrap();
+        (reg.resolve(None, None, Some(&dir)).unwrap_err(), reg.resolve(Some(says), None, None).unwrap_err())
+    };
+    let at = file.display().to_string();
+
+    let (of_the_file, asked) = told("wOrKs");
+    assert_eq!(of_the_file, format!("No folder was named, and {at} names no folder on this computer."));
+    assert!(asked.starts_with("No folder called \"wOrKs\""), "{asked}");
+
+    // Being changed by another program just now.
+    let lock = std::fs::File::open(reg.home.join(LOCK_FILE)).unwrap();
+    lock.lock().unwrap();
+    let (of_the_file, asked) = told("wOrKs");
+    drop(lock);
+    assert!(of_the_file.contains("being changed just now") && of_the_file.contains(&at) && !of_the_file.contains("wOrKs"), "{of_the_file}");
+    assert!(asked.contains("\"wOrKs\""), "{asked}");
+
+    // Two folders of that name, in a file changed after it was made; then two whose IDs
+    // begin the same.
+    let other = reg.create("Other", "", None).unwrap();
+    replace_meta(&other.db_path, KEY_NAME, "Work").unwrap();
+    let (of_the_file, asked) = told("wOrK");
+    assert!(of_the_file.contains("more than one folder") && of_the_file.contains(&at) && !of_the_file.contains("wOrK"), "{of_the_file}");
+    assert!(asked.contains("\"wOrK\""), "{asked}");
+    replace_all_meta(&other.db_path, &[(KEY_NAME, "Other".into()), (KEY_UUID, format!("{}{}", &work.uuid[..8], &other.uuid[8..]))]).unwrap();
+    let short = work.short_id().to_lowercase();
+    let (of_the_file, asked) = told(&short);
+    assert!(of_the_file.contains("more than one folder") && of_the_file.contains(&at) && !of_the_file.contains(&short), "{of_the_file}");
+    assert!(asked.contains(&short), "{asked}");
+
+    // Two copies of one: said in the folder's own name, which is the person's.
+    replace_meta(&other.db_path, KEY_UUID, &other.uuid).unwrap();
+    copy_dir(work.db_path.parent().unwrap(), &reg.home.join("copy"));
+    let (of_the_file, _) = told("wOrK");
+    assert!(of_the_file.starts_with("\"Work\" has two copies") && of_the_file.contains(&at) && !of_the_file.contains("wOrK"), "{of_the_file}");
+}
+
+/// One name or ID alone on one line, in the plain text any editor writes. Blank lines and
+/// spaces around it don't count.
+#[test]
+fn a_dotfile_holds_one_name_or_id_and_nothing_else() {
+    let tmp = TempDir::new().unwrap();
+    let file = tmp.path().join(DOTFILE);
+    assert_eq!(dotfile_says(&file), Ok(None), "no file");
+    let says = |body: &[u8]| {
+        std::fs::write(&file, body).unwrap();
+        dotfile_says(&file)
+    };
+    let (long, id) = ("é".repeat(MAX_NAME), uuid::Uuid::new_v4().to_string());
+    for (body, says_so) in [
+        ("Work", "Work"), ("Work\n", "Work"), ("\r\n  Client notes \r\n\r\n", "Client notes"), ("13625F6B\n", "13625F6B"),
+        (id.as_str(), id.as_str()), (long.as_str(), long.as_str()),
+    ] {
+        assert_eq!(says(body.as_bytes()), Ok(Some(says_so.to_string())), "{body:?}");
+    }
+    for body in ["", "  \n\n"] {
+        assert_eq!(says(body.as_bytes()), Err("it is empty"), "{body:?}");
+    }
+    for body in [
+        "Work\nHome", "Work\r\nHome\r\n", "Work\rHome", "Work\u{2028}Home", "Work\u{2029}Home", "Work\u{85}Home", "Work\tHome", "Work\0Home",
+        "\u{1b}[2JWork", &format!("{long}é"), &"Work ".repeat(819), &"é".repeat(2049),
+        // The rest is there, however far down.
+        &format!("Work{}Home", "\n".repeat(5000)),
+    ] {
+        assert_eq!(says(body.as_bytes()), Err("it holds something other than a folder's name or ID"), "{body:?}");
+    }
+    // "Work" as Windows PowerShell 5.1 writes it with `>`, in UTF-16.
+    assert_eq!(says(b"\xff\xfeW\0o\0r\0k\0\r\0\n\0"), Err("it isn't UTF-8 text"));
+}
+
+/// Each one passed over on the way up is there to be named, with the reason, as far as the
+/// nearest that counts, usable or not; and that one decides.
+#[test]
+fn those_passed_over_are_named_up_to_the_one_that_counts() {
+    let (tmp, reg) = setup();
+    let home = reg.create("Home", "", None).unwrap();
+    let (top, middle, deep) = (tmp.path().join("top"), tmp.path().join("top/middle"), tmp.path().join("top/middle/deep"));
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(top.join(DOTFILE), "Work, and more\nWork").unwrap();
+    std::fs::create_dir(deep.join(DOTFILE)).unwrap();
+    let not_plain = [(deep.join(DOTFILE), "it isn't a plain file")];
+    assert_eq!(dotfiles_passed_over(&deep), not_plain);
+    assert!(reg.resolve(None, None, Some(&deep)).unwrap_err().contains(MORE_THAN_A_NAME));
+
+    std::fs::write(middle.join(DOTFILE), "Home").unwrap();
+    assert_eq!(dotfiles_passed_over(&deep), not_plain);
+    assert_eq!(dotfiles_passed_over(&middle), []);
+    assert_eq!(reg.resolve(None, None, Some(&deep)).unwrap(), home.db_path);
+
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(middle.join(DOTFILE)).unwrap();
+        // Whether it leads to a file that names a folder or nowhere.
+        std::fs::write(tmp.path().join("which"), "Home").unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("which"), middle.join(DOTFILE)).unwrap();
+        for _ in 0..2 {
+            assert_eq!(dotfiles_passed_over(&middle), []);
+            assert!(reg.resolve(None, None, Some(&middle)).unwrap_err().contains(A_LINK));
+            let _ = std::fs::remove_file(tmp.path().join("which"));
+        }
+    }
 }
 
 #[test]
@@ -6168,4 +6323,44 @@ fn what_was_kept_each_day_is_counted_in_every_folder_together() {
     let (days, unread) = kept_by_day(&written, "2026-02-02 00:00:00", &mut seen);
     assert_eq!(unread, 1);
     assert_eq!(days.values().sum::<i64>(), 2, "Beta's two");
+}
+
+/// Several folders searched together are one search: what one holds, another's like of it
+/// is not taken for.
+#[test]
+fn a_word_one_folder_holds_as_typed_is_not_taken_for_its_like_in_another() {
+    struct Even;
+    impl EmbeddingBackend for Even {
+        fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
+            let mut v = vec![0.0; 384];
+            if text.starts_with("? ") { v[0] = 1.0 } else { (v[0], v[1]) = (0.2, 0.96f32.sqrt()) }
+            Ok(v)
+        }
+        fn name(&self) -> &str { "even" }
+    }
+    let (_tmp, reg) = setup();
+    let keep = |folder: &str, text: &str| {
+        let f = reg.scan().folders.into_iter().find(|f| f.name == folder).unwrap_or_else(|| reg.create(folder, "", None).unwrap());
+        crate::db::DatabaseManager::open_existing(&f.db_path.to_string_lossy()).unwrap().keep_with_backend(text, text, None, Some(&Even)).unwrap();
+    };
+    keep("Farm", "the horse needs new shoes");
+    keep("Farm", "ein schöner Abend war schön");
+    let meaning = |q: &str| -> Vec<(String, f32)> {
+        search_across(&reg, &Search::Semantic(&format!("? {q}"), Some(&Even)), &Window::all(), 9).hits.into_iter().map(|h| (h.entry.gist, h.entry.score.unwrap())).collect()
+    };
+    let words = |q: &str| -> Vec<String> { search_across(&reg, &Search::Keyword(q), &Window::all(), 9).hits.into_iter().map(|h| h.entry.gist).collect() };
+    let about = |x: f32, y: f32| (x - y).abs() < 1e-4;
+    // Alone, the one with other accents is what was meant: no folder holds it as typed.
+    assert!(meaning("house").iter().all(|f| about(f.1, 0.2)), "a horse is no house");
+    assert_eq!(words("schon"), ["ein schöner Abend war schön"]);
+    keep("Home", "the inspection of the house is on Monday");
+    keep("Home", "schon wieder Regen");
+    let found = meaning("house");
+    assert!(found[0].0.contains("house") && about(found[0].1, 0.6) && found[1..].iter().all(|f| about(f.1, 0.2)), "{found:?}");
+    let found = meaning("schon");
+    assert!(found[0].0.contains("schon") && about(found[0].1, 0.6) && about(found[1].1, 0.4), "{found:?}");
+    // By words alone nothing is hidden: as typed first, in whichever folder, and however old.
+    assert_eq!(words("schon"), ["schon wieder Regen", "ein schöner Abend war schön"]);
+    for i in 0..9 { keep("Farm", &format!("schöner Tag {i}")); }
+    assert_eq!((words("schon").len(), words("schon")[0].as_str()), (9, "schon wieder Regen"));
 }
