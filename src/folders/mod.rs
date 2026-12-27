@@ -580,8 +580,16 @@ impl Registry {
         env_db: Option<&str>,
         cwd: Option<&Path>,
     ) -> Result<Found, String> {
+        match self.chosen(flag, env_db, cwd)? {
+            Some(found) => Ok(found),
+            None => self.first_folder(),
+        }
+    }
+
+    /// The folder named, or set for this place, if one was.
+    fn chosen(&self, flag: Option<&str>, env_db: Option<&str>, cwd: Option<&Path>) -> Result<Option<Found>, String> {
         if let Some(q) = flag {
-            return self.find(q).map(Found::from);
+            return self.find(q).map(|f| Some(f.into()));
         }
         if let Some(path) = env_db.filter(|s| !s.is_empty()) {
             let path = PathBuf::from(path);
@@ -589,15 +597,15 @@ impl Registry {
             // directory of its own, with no link there: it means the first folder, not a
             // new, empty file there.
             if absent(&path) && self.is_root_path(&path) && self.first_noted().is_some() {
-                return self.first_folder();
+                return self.first_folder().map(Some);
             }
-            return Ok(Found { path, uuid: None });
+            return Ok(Some(Found { path, uuid: None }));
         }
         if let Some(dir) = cwd {
             // Someone meant one folder to be read here. Another in its stead, or every folder,
             // is no answer to a file that can't be used.
             match read_dotfile(dir) {
-                Some((file, Ok(q))) => return self.find_with(&q, None).map(Found::from).map_err(|miss| miss.named_in(&file)),
+                Some((file, Ok(q))) => return self.find_with(&q, None).map(|f| Some(f.into())).map_err(|miss| miss.named_in(&file)),
                 Some((file, Err(why))) => {
                     let file = on_one_line(&file.display().to_string());
                     return Err(format!("No folder was named, and {file} wasn't used because {why}. {ONLY_A_PLAIN_FILE}"));
@@ -605,7 +613,7 @@ impl Registry {
                 None => {}
             }
         }
-        self.first_folder()
+        Ok(None)
     }
 
     /// The first folder, for a read that names none, or why there is none to read.
@@ -1624,6 +1632,7 @@ fn write_atomic(path: &Path, body: &str) -> Result<(), String> {
 mod across;
 mod archive;
 mod check;
+mod choose;
 mod first;
 mod identity;
 pub(crate) use identity::open_read_only;
@@ -1633,6 +1642,7 @@ mod remembered;
 
 pub use across::*;
 pub use check::{check_file, guards, not_checked, Checked, MOST_PROBLEMS};
+pub use choose::{left_out, Choice, Choices, Reading, LISTED};
 pub use identity::identity_at;
 pub use first::{other_geniuz_programs, servers_running, AppServers, Servers, say_moved, AtRoot, FirstMove, FirstWait, InTheWay, MoveFirstReport, Running, refused_as_in_use, SERVER_MOVES_UP_TO, BACKUP_DIR, MOVE_FIRST, OTHERS_RUNNING};
 pub use import::Imported;

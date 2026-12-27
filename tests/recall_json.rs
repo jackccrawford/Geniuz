@@ -377,13 +377,13 @@ fn one_memory_opened_for_a_person_says_when_it_was_kept_its_id_and_its_parent() 
     let folder = folder_id(&home, &cwd);
     for args in [&["recall", &format!("{folder}:{}", &reply[..8])][..], &["recall", &reply[..8], "-f", "My memory"][..]] {
         let out = text(args);
-        let lines: Vec<&str> = out.lines().collect();
+        let lines: Vec<&str> = out.lines().filter(|l| !l.starts_with("read 1 folder of ")).collect();
         let n = lines.len();
         assert!(lines[n - 1].starts_with("searched: "), "{args:?}: {out}");
         assert_eq!(lines[n - 4..n - 1], [format!("kept: {at} UTC"), format!("id: {reply}"), format!("reply to: {root}")], "{args:?}: {out}");
     }
     let out = text(&["recall", &root[..8], "-f", "My memory"]);
-    let lines: Vec<&str> = out.lines().collect();
+    let lines: Vec<&str> = out.lines().filter(|l| !l.starts_with("read 1 folder of ")).collect();
     let n = lines.len();
     assert_eq!(lines[n - 4..n - 2], [format!("kept: {} UTC", kept_at(&root)), format!("id: {root}")], "{out}");
     assert!(lines[n - 2].starts_with(&format!("newest reply: {folder}:{} | ", &reply[..8])) && lines[n - 2].ends_with(" | apple reply"), "{out}");

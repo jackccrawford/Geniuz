@@ -29,7 +29,7 @@ import { openFolderDialog } from './components/folderDialog.js';
 import { isNoFolders } from './components/noFolders.js';
 import { pageDrawer } from './place.js';
 import { folderSwitcher } from './folderSwitch.js';
-import { notePlace, handOver, takeBackHandover, whereToStart } from './whereabouts.js';
+import { leftOn, noteLeft, notePlace, handOver, takeBackHandover, whereToStart } from './whereabouts.js';
 import { askWhen, lookAtStatus, lookNowAndThen, sayWhatNeeds } from './statusMark.js';
 import { followModel } from './modelNote.js';
 import { showClosingNote } from './closingNote.js';
@@ -61,8 +61,11 @@ const SURFACE_MOUNTS = {
 };
 
 async function bootstrap() {
-  // Back where it was, if it was loaded or opened again; a new window opens on Lately.
-  const start = whereToStart(localStorage, sessionStorage);
+  // Back where it was, if it was loaded or opened again. A new window opens where the last
+  // one was closed, or on Lately: where Settings says so, or that folder isn't there.
+  let start = whereToStart(localStorage, sessionStorage);
+  const left = !start.place && leftOn(localStorage);
+  if (left && await api.getSettings().then((s) => s.open_where_left !== false, () => false)) start = left;
   if (start.place) setState(start.place);
   // Bootstrap meta first so the sidebar knows the version + counts.
   let version = '—';
@@ -81,7 +84,8 @@ async function bootstrap() {
       console.error('[geniuz] bootstrap failed:', e);
     }
     try {
-      if (start.folder) await api.viewFolder(start.folder).catch(() => {}); // gone since: the first one
+      // Gone since: the first one, on Lately, not on another folder's page.
+      if (start.folder) await api.viewFolder(start.folder).catch(() => { if (start === left) setState({ currentSurface: 'lately' }); });
       folders = await api.bindCurrentFolder();
       stats = await api.getFolderStats();
     } catch (e) {
@@ -132,8 +136,9 @@ async function bootstrap() {
   // Re-render whenever the surface changes, then render it. Subscribe
   // first: a surface that changes state while it mounts would otherwise
   // change it before anyone listened, and draw nothing.
-  subscribe((s) => { notePlace(sessionStorage, s); renderSurface(mainHost); });
+  subscribe((s) => { notePlace(sessionStorage, s); noteLeft(localStorage, s); renderSurface(mainHost); });
   notePlace(sessionStorage, getState());
+  noteLeft(localStorage, getState());
   if (api.isTauri()) {
     watchStatus();
     // A memory kept or looked for is what brings the model here, the first time.

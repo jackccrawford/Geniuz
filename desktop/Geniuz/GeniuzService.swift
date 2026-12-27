@@ -237,8 +237,8 @@ class GeniuzService: ObservableObject {
         return "\(realHome)/.geniuz"
     }
 
-    /// The first folder, My memory, where a Geniuz before 5.3.1 made one: what a read
-    /// that names no folder reads. It stays here; a fresh install has none.
+    /// The first folder, My memory, where a Geniuz before 5.3.1 made one: what
+    /// `status` and other commands about one folder use when none is named. It stays here; a fresh install has none.
     var firstFolderPath: String {
         return "\(dataDir)/memory.db"
     }

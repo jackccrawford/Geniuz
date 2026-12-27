@@ -1,3 +1,9 @@
 # `cargo audit` reads this. An advisory is listed here only with a reason and a way out.
 [advisories]
-ignore = []
+ignore = [
+    # zbus 5.15.0, in the window on Linux only (through tauri-plugin-opener and
+    # tauri-plugin-single-instance): another program of the same person can cut the window
+    # off from the desktop's message bus. No memory is read or changed by it. Fixed in 6.9.0
+    # (26 Dec 2026), which neither plugin takes yet: out again as soon as they do.
+    "RUSTSEC-2026-0724",
+]

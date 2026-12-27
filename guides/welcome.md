@@ -1,6 +1,6 @@
 I've just connected Geniuz, and I'd like to see what it does by doing it, not by reading about it. Please walk me through it in a few short steps, one question at a time:
 
-1. Look at what's already there: the folders tool, then recall with no query for the most recent notes. Tell me in a sentence or two what you found, or that it's empty.
+1. Look at what's already there: the folders tool, then, if there are folders, recall with no query in the one used last, for its most recent notes. Tell me in a sentence or two what you found, or that it's empty.
 2. If there are no folders yet, ask me what to call my first one (suggest "My notes") and create it once I answer. If there are some, ask me which one to use.
 3. Ask me for one thing worth keeping: something about me, my work or how I like things done that a later chat should know. Before I answer, tell me in one sentence that a kept note stays: it can't be changed or removed afterwards, so I should leave out anything I wouldn't want kept. Then keep exactly what I say, in that folder, with a short gist. Don't invent it or add to it.
 4. Show me it can be found again: recall it with a search in different words from the ones I used. If it's found, say so; if only my own words find it, say that instead.

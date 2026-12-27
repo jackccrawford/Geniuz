@@ -56,7 +56,7 @@ Through MCP there are five tools:
 
 | Tool | What it does |
 |---|---|
-| `recall` | Finds notes by meaning and by their words. With no query it shows the newest, which is a quick way to see what is already known. `open` returns up to 50 notes in full, by address, in one call |
+| `recall` | Finds notes by meaning and by their words. With no query it shows a folder's newest, which is a quick way to see what is already known. `open` returns up to 50 notes in full, by address, in one call |
 | `keep` | Saves a note. It names its folder, its gist and its content every time |
 | `folders` | Lists the folders with their descriptions, and makes a new one |
 | `story` | Returns the method for telling the story of a topic from the notes: what happened, in order, what was decided and why, what is still open, each fact traced to its note |
@@ -80,9 +80,9 @@ geniuz recall
 ```
 
 - **A keep names its folder and its gist every time.** Without either it is refused, and the refusal says what to add. It answers with the new note's address, such as `Kept 13625F6B:F96D91B4`.
-- **A recall with no query shows the newest notes.** `--all` reads every folder, an address in place of the query opens that one note, and `--thread` with a note's address shows the whole thread it belongs to.
+- **A recall with no query shows a folder's newest notes.** `--all` reads every folder, an address in place of the query opens that one note, and `--thread` with a note's address shows the whole thread it belongs to.
 - **The first keep downloads the search model,** about 130 MB, once, after the memory is written. After that, search runs on the computer.
-- **Which folder a recall reads when none is named, in order:** the file `GENIUZ_DB` names, then the folder named in a `.geniuz-folder` file in this directory or a parent, then My memory on a computer where a Geniuz before 5.3.1 made one, and otherwise every folder. To give a project its own folder for reading, put the folder's name or ID in a `.geniuz-folder` file in the project.
+- **Which folder a recall reads when none is named, in order:** the file `GENIUZ_DB` names, then the folder named in a `.geniuz-folder` file in this directory or a parent, then the only folder, where there is one. With several, nothing is read: the answer lists them, and `--in` reads one or `--all` every one. To give a project its own folder for reading, put the folder's name or ID in a `.geniuz-folder` file in the project.
 - **For scripts,** `--json` gives every note with its full ID, its address and the time it was kept, and `--count` prints the number alone.
 
 ## Working with it
