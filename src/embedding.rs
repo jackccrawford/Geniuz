@@ -1320,6 +1320,8 @@ pub struct CachedEmbedding {
     pub gist: String,
     pub created_at: String,
     pub embedding: Vec<f32>,
+    /// The length of the text the vector was made from.
+    pub bytes: usize,
 }
 
 pub struct ScoredMemory {

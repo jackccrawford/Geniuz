@@ -48,7 +48,8 @@ pub struct Across {
     pub none_close: bool,
 }
 
-/// Search every visible folder and merge: best score first, then newest.
+/// Search every visible folder and merge: best score first, then those that hold a word as it
+/// was typed, then newest.
 pub fn search_across(reg: &Registry, search: &Search, window: &Window, limit: usize) -> Across {
     let scan = reg.scan();
     let mut out = Across { hits: Vec::new(), searched: 0, memories: 0, skipped: Vec::new(), not_searched: not_searched(&scan), by_words: false, none_close: false };
@@ -61,42 +62,60 @@ pub fn search_across(reg: &Registry, search: &Search, window: &Window, limit: us
         Search::Semantic(q, Some(backend)) => Some(crate::embedding::ForOneQuestion::new(*backend, q)),
         _ => None,
     };
+    // Each folder with its count: one that can't be read is skipped as a whole.
+    let mut searched: Vec<((Folder, usize), Searched)> = Vec::new();
     for folder in scan.folders {
         let found = crate::db::DatabaseManager::open_existing(&folder.db_path.to_string_lossy()).and_then(|db| {
-            let by_its_words = |q: &str| db.keyword_search_in(q, window, limit).map(|entries| Searched { entries, by_words: true, none_close: false });
-            let mut found = match search {
-                Search::Recent => Searched { entries: db.recent_in(window, limit)?, by_words: false, none_close: false },
-                Search::Keyword(q) => by_its_words(q)?,
+            let found = match search {
+                Search::Recent => Searched { entries: db.recent_in(window, limit)?, ..Searched::default() },
+                Search::Keyword(q) => db.keyword_search_knowing(q, window, limit, &Default::default())?,
                 // As in one folder: failing to search by meaning falls back to words.
                 Search::Semantic(q, _) => db
                     .search_filling(q, window, limit, question.as_ref().map(|q| q as &dyn EmbeddingBackend), crate::db::FILL_BUDGET.saturating_sub(started.elapsed()))
-                    .or_else(|_| by_its_words(q))?,
+                    .or_else(|_| db.keyword_search_knowing(q, window, limit, &Default::default()))?,
             };
-            db.mark_images(&mut found.entries);
-            db.mark_replies(&mut found.entries);
             Ok((found, db.count_in(window)?))
         });
         match found {
-            Ok((Searched { entries, by_words: words, none_close: far }, count)) => {
-                none_close |= far;
-                some_close |= !far && !entries.is_empty();
-                by_words |= words && count > 0;
-                by_meaning |= !words;
-                out.searched += 1;
-                out.memories += count;
-                out.hits.extend(entries.into_iter().map(|entry| Hit { folder: folder.clone(), entry }));
-            }
+            Ok((found, count)) => searched.push(((folder, count), found)),
             Err(_) => out.skipped.push(folder.name),
         }
     }
-    out.hits.sort_by(|a, b| {
+    crate::db::spelt_alike(&mut searched, |(folder, _), known| {
+        let db = crate::db::DatabaseManager::open_existing(&folder.db_path.to_string_lossy())?;
+        match search {
+            Search::Recent => Err("no words to spell".into()),
+            Search::Keyword(q) => db.keyword_search_knowing(q, window, limit, known),
+            Search::Semantic(q, _) => db
+                .search_knowing(q, window, limit, question.as_ref().map(|q| q as &dyn EmbeddingBackend), None, known)
+                .or_else(|_| db.keyword_search_knowing(q, window, limit, known)),
+        }
+    });
+    // Each with whether it holds the words only with other accents: those come after.
+    let mut hits: Vec<(bool, Hit)> = Vec::new();
+    for ((folder, count), mut found) in searched {
+        if let Ok(db) = crate::db::DatabaseManager::open_existing(&folder.db_path.to_string_lossy()) {
+            db.mark_images(&mut found.entries);
+            db.mark_replies(&mut found.entries);
+        }
+        none_close |= found.none_close;
+        some_close |= !found.none_close && !found.entries.is_empty();
+        by_words |= found.by_words && count > 0;
+        by_meaning |= !found.by_words;
+        out.searched += 1;
+        out.memories += count;
+        let after: Vec<bool> = (0..found.entries.len()).map(|i| found.only_other_accents(i)).collect();
+        hits.extend(after.into_iter().zip(found.entries).map(|(after, entry)| (after, Hit { folder: folder.clone(), entry })));
+    }
+    hits.sort_by(|(a_after, a), (b_after, b)| {
         b.entry
             .score
             .unwrap_or(f32::MIN)
             .total_cmp(&a.entry.score.unwrap_or(f32::MIN))
+            .then(a_after.cmp(b_after))
             .then_with(|| b.entry.created_at.cmp(&a.entry.created_at))
     });
-    out.hits.truncate(limit);
+    out.hits = hits.into_iter().map(|(_, hit)| hit).take(limit).collect();
     out.by_words = by_words && !by_meaning;
     out.none_close = none_close && !some_close;
     out

@@ -1,6 +1,6 @@
 [package]
 name = "geniuz"
-version = "5.4.2"
+version = "5.4.3"
 edition = "2021"
 description = "Your AI remembers now — persistent memory for AI agents"
 license = "MIT"
@@ -53,6 +53,9 @@ dirs = "5"
 # Embedding: built-in ONNX inference for semantic search
 # The engine itself (`ort`, ONNX Runtime) is declared per platform, below.
 tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+# Takes a letter apart from its accent, for word search (db::without_accents). Already part
+# of the program: the tokenizer uses the same one.
+unicode-normalization-alignments = "0.1.12"
 ureq = { version = "3", features = ["json"] }
 # At least 2.4.2: in 2.4.0 a read or write that Windows refuses to start (the helper has
 # already closed its end, say) ended the whole program (found in a reviewer's pass on Windows, 10 Dec 2026).

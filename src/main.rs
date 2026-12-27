@@ -1262,15 +1262,36 @@ fn threads_line(f: &db::Facts) -> String {
 
 /// What a command that names no folder is told where there is no first folder, in its
 /// own terms: `--all` only where the command takes it, and the way to make a folder
-/// where there is none.
+/// where there is none. A `.geniuz-folder` here that was passed over is said after it.
 fn no_folder_named(takes_all: bool) -> String {
     if geniuz::folders::Registry::from_env().scan().is_empty() {
         return NO_FOLDERS_YET.to_string();
     }
-    if takes_all {
-        return "No folder was named. Name one with -f <folder> (`geniuz folder list` lists them), or use every folder with --all.".to_string();
+    let said = if takes_all {
+        "No folder was named. Name one with -f <folder> (`geniuz folder list` lists them), or use every folder with --all."
+    } else {
+        geniuz::folders::NO_FOLDER_NAMED
+    };
+    let mut lines = vec![said.to_string()];
+    lines.extend(dotfiles_passed_over().iter().map(passed_over_line));
+    lines.join("\n")
+}
+
+/// The `.geniuz-folder` files here that a read naming no folder passes over, each with
+/// the reason. None where the folder is chosen some other way, and none is looked for.
+/// Asked while no folder is open (see `geniuz::folders::dotfiles_passed_over`).
+fn dotfiles_passed_over() -> Vec<(PathBuf, &'static str)> {
+    if IN_FOLDER.get().and_then(|f| f.as_deref()).is_some() || explicit_db_env().is_some_and(|s| !s.is_empty()) {
+        return Vec::new();
     }
-    geniuz::folders::NO_FOLDER_NAMED.to_string()
+    std::env::current_dir().map(|cwd| geniuz::folders::dotfiles_passed_over(&cwd)).unwrap_or_default()
+}
+
+fn passed_over_line((file, why): &(PathBuf, &'static str)) -> String {
+    on_screen(&format!(
+        "Note: {} was passed over because {}. {}",
+        file.display(), why, geniuz::folders::ONLY_A_PLAIN_FILE
+    ))
 }
 
 /// A read that named no folder went to the first folder, which holds no memories, while
@@ -1307,6 +1328,8 @@ fn run(cli: Cli) -> Result<String, String> {
     run_command(cli).map_err(|e| {
         if e == geniuz::folders::NO_FOLDER_NAMED {
             no_folder_named(takes_all)
+        } else if geniuz::folders::refused_over_a_place_file(&e) {
+            format!("{e} Name one with -f <folder>; `geniuz folder list` lists them.")
         } else if e == KEEP_NEEDS_FOLDER && geniuz::folders::Registry::from_env().scan().is_empty() {
             NO_FOLDERS_YET.to_string()
         } else {
@@ -2188,6 +2211,7 @@ fn run_command(cli: Cli) -> Result<String, String> {
         }
 
         Command::Status { json } => {
+            let passed_over = dotfiles_passed_over();
             let db = get_db()?;
             let path = resolve_db_path()?.to_string_lossy().to_string();
             // Two data directories can each hold a "My memory": this says which one is in use.
@@ -2198,8 +2222,13 @@ fn run_command(cli: Cli) -> Result<String, String> {
                 // Every vector in the file, asked for only where the facts couldn't count
                 // them; with no table to count in, none is searchable.
                 let vectors = if facts.by_meaning.is_none() { db.embedding_count().unwrap_or(0) } else { 0 };
-                let v = status_json(std::path::Path::new(&path), vectors, &home, &facts,
+                let mut v = status_json(std::path::Path::new(&path), vectors, &home, &facts,
                     geniuz::embedding::meaning_cannot_run());
+                // Present only while it is so.
+                if !passed_over.is_empty() {
+                    v["passed_over"] = passed_over.iter()
+                        .map(|(file, why)| serde_json::json!({ "path": file.display().to_string(), "reason": why })).collect();
+                }
                 return Ok(serde_json::to_string_pretty(&v).unwrap());
             }
             let memories = db.count()?;
@@ -2221,6 +2250,8 @@ fn run_command(cli: Cli) -> Result<String, String> {
                 let size = if bytes < 1_048_576 { format!("{} KB", (bytes + 512) / 1024) } else { format!("{:.1} MB", bytes as f64 / 1_048_576.0) };
                 lines.push(format!("Images: {}, {}", images.len(), size));
             }
+            // A file someone put here on purpose, and that isn't used: this is where they find out.
+            lines.extend(passed_over.iter().map(passed_over_line));
             // A directory the person chose is never closed for them; status is where they hear of it.
             if let geniuz::private::Found::OpenByChoice(note) | geniuz::private::Found::StillOpen(note) = geniuz::private::data_dir() {
                 lines.push(format!("Note: {}", note));
@@ -2352,19 +2383,25 @@ mod skill_tests {
         assert!(!s.contains("{{"), "a placeholder was left unstamped");
     }
 
-    /// A search through MCP brings the model too, and one on the command line doesn't.
+    /// A search through MCP brings the model too.
     #[test]
     fn the_skill_says_what_brings_the_model() {
         let s = super::skill_text();
-        assert!(s.contains("beside the first search by meaning") && s.contains("A search on the command line doesn't download it"));
+        assert!(s.contains("after the first memory is kept or beside the first search by meaning in a chat app"));
     }
 
     /// Someone reading an old memory finds its correction only through its replies.
     #[test]
     fn the_skill_says_how_a_reply_is_seen() {
         let s = super::skill_text();
-        for told in ["`replies` in `--json`", "`newest reply: ADDRESS`", "`newest_reply`"] {
-            assert!(s.contains(told), "the skill leaves out {told}");
+        assert!(s.contains("it names its newest reply") && s.contains("When something changes, someone replies"));
+    }
+
+    /// Nothing can be taken back, so whoever keeps has to have read what is better not kept.
+    #[test]
+    fn the_skill_and_the_keep_tool_say_what_is_better_off_elsewhere() {
+        for (told, text) in [("the skill", super::skill_text()), ("the keep tool", include_str!("mcp.rs").to_string())] {
+            assert!(text.contains("passwords, keys, card numbers and other people"), "{told}");
         }
     }
 

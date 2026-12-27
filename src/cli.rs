@@ -352,7 +352,7 @@ pub enum Command {
 
     /// Show stats for the folder in use
     #[command(
-        after_help = "With --json, as data: the folder (its ID, name, path and when it was made), its memories,\nthe search index (by_meaning, not_yet, gists), images (count, bytes, withdrawn), threads\n(started, replies, alone, parent_missing), and search_by_meaning: ready, partial, empty,\nor cannot_run with the reason.\n\n  geniuz status -f Work --json\n  geniuz folder check Work       Whether its file is sound"
+        after_help = "With --json, as data: the folder (its ID, name, path and when it was made), its memories,\nthe search index (by_meaning, not_yet, gists), images (count, bytes, withdrawn), threads\n(started, replies, alone, parent_missing), and search_by_meaning: ready, partial, empty,\nor cannot_run with the reason. Where a .geniuz-folder here isn't used, passed_over says\nwhich and why, as status does.\n\n  geniuz status -f Work --json\n  geniuz folder check Work       Whether its file is sound"
     )]
     Status {
         /// Output as JSON: the folder, its search index, images and threads

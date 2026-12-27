@@ -38,7 +38,9 @@ The same file serves many uses: a project, a standard, a knowledge base, persona
 
 Geniuz looks in two places: its data directory, and directories you added on purpose. It reads each one level down and never searches your disk. That decides what Geniuz shows. Your file permissions decide who can read, so a file it can't read isn't listed as a folder; `geniuz folder list` names it after the folders, with the reason. The rules are in [`src/folders/`](../src/folders/).
 
-On the command line and over MCP, a keep goes to the folder it names with `-f <folder>` (or `--in`, or MCP's folder), and only there: without one it's refused. In the dashboard, Keep writes to the folder its pulldown names, which starts on the folder on screen. Reading uses the first of these that applies: `-f`, the `GENIUZ_DB` file path, a `.geniuz-folder` file in this directory or a parent, then "My memory" where a Geniuz before 5.3.1 made one, at the root or wherever `folder move-first` put it. That file is followed only if it is a plain file and, on macOS and Linux, your own or the system's: one another account put in a parent everyone can write to, such as /tmp, is passed over. With none of these, `recall` and `recent` (and MCP's recall) read every folder, as `--all` does; a command that reads one folder, such as `status`, asks you to name it. A folder can be named or given by its short ID, and one that matches nothing is an error, so a typo can't send a memory somewhere else. In the dashboard, Keep has a pulldown for the folder, and an open window stays with the folder it shows.
+On the command line and over MCP, a keep goes to the folder it names with `-f <folder>` (or `--in`, or MCP's folder), and only there: without one it's refused. In the dashboard, Keep writes to the folder its pulldown names, which starts on the folder on screen. Reading uses the first of these that applies: `-f`, the `GENIUZ_DB` file path, a `.geniuz-folder` file in this directory or a parent, then "My memory" where a Geniuz before 5.3.1 made one, at the root or wherever `folder move-first` put it. That file is used only if it is a plain file, not a link, that holds one folder's name or ID and nothing else, and, on macOS and Linux, only if it is your own or the system's: one another account put in a parent everyone can write to, such as /tmp, is passed over. The nearest file decides. If it is a link, holds more than a name or can't be read, the read is refused and says why: another folder is never read in its place.
+
+With none of these, `recall` and `recent` (and MCP's recall) read every folder, as `--all` does; a command that reads one folder, such as `status`, asks you to name it. A folder can be named or given by its short ID, and one that matches nothing is an error, so a typo can't send a memory somewhere else. In the dashboard, Keep has a pulldown for the folder, and an open window stays with the folder it shows.
 
 ### One of each
 
@@ -86,6 +88,8 @@ A memory is dated the moment it's kept, and nobody chooses that time. Something 
 
 The two make one score, which is the number shown beside a result. A few details:
 
+- **Accents may be left out.** "Mulltonnen" and "Muelltonnen" find "Mülltonnen". Where one memory holds the word as it was typed and another with other accents, the first counts for more. A word that is only like another, as "house" is like "horse", is not taken for it, so a misspelt word is found by its meaning at best. Without the search model, those that hold the word as typed are shown first, and the others after them.
+- **Short notes step back.** A note of a word or two lies near many questions. When one word is asked for, it stands behind the memories that hold that word.
 - **Names come first.** Capitalized names in a query are matched exactly and put at the top, because searching by meaning alone tends to miss them. "I" is always capitalized, so it is not taken for a name.
 - **An answered memory says so.** A result carries its number of replies, and one memory opened names its newest reply, since a correction is kept as a reply.
 - **Memories not yet embedded still count.** They are found by keyword and given a share of the results.
@@ -99,7 +103,7 @@ Other kinds of recall are not searches:
 | `--random` | Something you may have forgotten |
 | `--thread 98672A90` | A whole thread, starting at its root |
 
-Where the memories a recall lists point onward, its answer ends with that: `names seen:`, the names that come up in them, and `pointers:`, the addresses they mention. From 5.3.3 a bare 8-character ID that names a memory in another folder is shown there as its full address, so it opens as it stands.
+Where the memories a recall lists point onward, its answer ends with that when it read one folder: `names seen:`, the names that come up in more than one of them, and `pointers:`, the addresses they mention. From 5.3.3 a bare 8-character ID that names a memory in another folder is shown there as its full address, so it opens as it stands.
 
 Two more forms reach across folders. `recall --all "topic"` searches every folder and shows each result with its address. `recall 13625F6B:3487B9B0` opens that memory in full, whichever folder it is in. In the dashboard, Find can search any selection of folders, and an address in a memory's text can be clicked.
 

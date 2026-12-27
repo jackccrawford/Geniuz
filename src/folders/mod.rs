@@ -513,7 +513,7 @@ impl Registry {
     /// characters of its UUID. A name or UUID that matches nothing is an error:
     /// a typo must never send a memory somewhere else.
     pub fn find(&self, query: &str) -> Result<Folder, String> {
-        self.find_with(query, None)
+        self.find_with(query, None).map_err(|miss| miss.asked_for(query))
     }
 
     /// The same, for a program that asks again and again (the desktop window looks its
@@ -521,26 +521,22 @@ impl Registry {
     /// changed since `seen` last read it, as in [`Registry::scan_remembering`]. What is
     /// found is still to be opened through [`open_found`], which reads the file's own ID.
     pub fn find_remembering(&self, query: &str, seen: &mut Remembered) -> Result<Folder, String> {
-        self.find_with(query, Some(seen))
+        self.find_with(query, Some(seen)).map_err(|miss| miss.asked_for(query))
     }
 
-    fn find_with(&self, query: &str, mut seen: Option<&mut Remembered>) -> Result<Folder, String> {
+    fn find_with(&self, query: &str, mut seen: Option<&mut Remembered>) -> Result<Folder, Miss> {
         let found = find_in(&self.scan_with(seen.as_deref_mut()), query);
         // Looked at in the instant it is moved, a folder is in neither place: told it
         // isn't here, an agent may make another of that name. So before that is said, a
         // change under way is waited for, and the folders are looked at again.
-        if !found.as_ref().is_err_and(|e| e.starts_with("No folder called")) {
+        if !matches!(found, Err(Miss::Nowhere)) {
             return found;
         }
-        if self.change_under_way(CHANGE_WAIT) {
-            return find_in(&self.scan_with(seen), query).map_err(|e| {
-                if !e.starts_with("No folder called") {
-                    return e;
-                }
-                format!("The folders are being changed just now, so \"{}\" couldn't be looked up. Try again in a moment.", query.trim())
-            });
-        }
-        find_in(&self.scan_with(seen), query)
+        let changing = self.change_under_way(CHANGE_WAIT);
+        find_in(&self.scan_with(seen), query).map_err(|miss| match miss {
+            Miss::Nowhere if changing => Miss::Changing,
+            other => other,
+        })
     }
 
     /// Wait, for `at_most`, until no other program is changing the folders, and say
@@ -560,7 +556,7 @@ impl Registry {
     /// [`Registry::find`], as the folders are at this moment: for a change that holds the
     /// folders' lock itself, and would wait for its own.
     fn find_now(&self, query: &str) -> Result<Folder, String> {
-        find_in(&self.scan(), query)
+        find_in(&self.scan(), query).map_err(|miss| miss.asked_for(query))
     }
 
     /// Which database a command reads. In order: the `--in` flag, the `GENIUZ_DB`
@@ -598,11 +594,15 @@ impl Registry {
             return Ok(Found { path, uuid: None });
         }
         if let Some(dir) = cwd {
-            if let Some((file, q)) = read_dotfile(dir) {
-                return self
-                    .find(&q)
-                    .map(Found::from)
-                    .map_err(|e| format!("{} (from {})", e, file.display()));
+            // Someone meant one folder to be read here. Another in its stead, or every folder,
+            // is no answer to a file that can't be used.
+            match read_dotfile(dir) {
+                Some((file, Ok(q))) => return self.find_with(&q, None).map(Found::from).map_err(|miss| miss.named_in(&file)),
+                Some((file, Err(why))) => {
+                    let file = on_one_line(&file.display().to_string());
+                    return Err(format!("No folder was named, and {file} wasn't used because {why}. {ONLY_A_PLAIN_FILE}"));
+                }
+                None => {}
             }
         }
         self.first_folder()
@@ -1046,22 +1046,96 @@ fn validate_description(description: &str) -> Result<String, String> {
     Ok(description.trim().to_string())
 }
 
+/// Why looking a folder up gave none. The words looked up are left out of it: whether
+/// they are said depends on whose they are.
+enum Miss {
+    /// No folder has that name or ID.
+    Nowhere,
+    /// More than one folder's ID begins with it.
+    SeveralIds,
+    /// More than one folder has that name.
+    SeveralNames,
+    /// The folder can't be used, and why: said in its own name, from its own file.
+    Blocked(String),
+    /// No folder has it, while another program is changing the folders.
+    Changing,
+}
+
+impl Miss {
+    /// Said to whoever asked for the folder: in their own words.
+    fn asked_for(self, query: &str) -> String {
+        match self {
+            Miss::Nowhere => format!("No folder called \"{}\". Run `geniuz folder list` to see them.", query),
+            Miss::SeveralIds => format!("\"{}\" matches more than one folder. Use its name.", query),
+            Miss::SeveralNames => format!(
+                "More than one folder is called \"{}\". Use an ID from `geniuz folder list`, and rename one of them.",
+                query
+            ),
+            Miss::Blocked(why) => why,
+            Miss::Changing => format!(
+                "The folders are being changed just now, so \"{}\" couldn't be looked up. Try again in a moment.",
+                query.trim()
+            ),
+        }
+    }
+
+    /// Said of the `.geniuz-folder` that chose the folder: by where it is, never by what it
+    /// says. Those aren't the words of whoever asked: the file comes with its directory,
+    /// whoever wrote it.
+    fn named_in(self, file: &Path) -> String {
+        let file = on_one_line(&file.display().to_string());
+        match self {
+            Miss::Nowhere => format!("No folder was named, and {file} {NAMES_NONE_HERE}"),
+            Miss::SeveralIds | Miss::SeveralNames => {
+                format!("{file} names more than one folder on this computer. A folder's whole ID names one alone.")
+            }
+            Miss::Blocked(why) => format!("{why} (from {file})"),
+            Miss::Changing => format!(
+                "The folders are being changed just now, so the one {file} names couldn't be looked up. Try again in a moment."
+            ),
+        }
+    }
+}
+
+/// How a read that a `.geniuz-folder` sends to no folder at all is refused: the last words
+/// of what it is told. Each surface recognises them and adds the way to name one, in its
+/// own terms, as with [`NO_FOLDER_NAMED`].
+const NAMES_NONE_HERE: &str = "names no folder on this computer.";
+
+/// The same for one that is a link, or holds more than a name.
+pub const ONLY_A_PLAIN_FILE: &str = "Only a plain file that holds a folder's name or ID, alone on one line, is used.";
+
+/// Whether a read was refused over what a `.geniuz-folder` is or says.
+pub fn refused_over_a_place_file(e: &str) -> bool {
+    e.ends_with(NAMES_NONE_HERE) || e.ends_with(ONLY_A_PLAIN_FILE)
+}
+
+/// Why a `.geniuz-folder` isn't used, where whoever put it there meant one folder: a read
+/// that names none is refused then. The other reasons are passed over, as they always were:
+/// another user's file in a directory above must not be able to stop a read.
+const MEANT: [&str; 4] = [A_LINK, MORE_THAN_A_NAME, NOT_UTF8, UNREAD];
+const A_LINK: &str = "it is a link";
+const UNREAD: &str = "it couldn't be read";
+/// As an older Windows PowerShell writes a name with `>`.
+const NOT_UTF8: &str = "it isn't UTF-8 text";
+const MORE_THAN_A_NAME: &str = "it holds something other than a folder's name or ID";
+
 /// The folder `query` means among what a scan found: by name (ignoring case), UUID, or
 /// the first eight characters of its UUID.
-fn find_in(scan: &Scan, query: &str) -> Result<Folder, String> {
+fn find_in(scan: &Scan, query: &str) -> Result<Folder, Miss> {
     let q = query.trim().to_lowercase();
     let id_hit = |uuid: &str| {
         let u = uuid.to_lowercase();
         u == q || (q.len() == SHORT_ID && u.starts_with(&q))
     };
     let blocked = |b: &Blocked| {
-        Err(format!(
+        Err(Miss::Blocked(format!(
             "\"{}\" {}: {} and {}. Move one of them out of Geniuz's reach first.",
             b.name,
             b.reason,
             b.db_path.display(),
             b.other.display()
-        ))
+        )))
     };
     // IDs first, the short form too: a persisted ID must always mean that folder,
     // whatever anything else is named. A name is read from its file, which anyone
@@ -1077,7 +1151,7 @@ fn find_in(scan: &Scan, query: &str) -> Result<Folder, String> {
         match hits.as_slice() {
             [one] => return Ok((*one).clone()),
             [] => {}
-            _ => return Err(format!("\"{}\" matches more than one folder. Use its name.", query)),
+            _ => return Err(Miss::SeveralIds),
         }
     }
     if let Some(b) = scan.blocked.iter().find(|b| name_key(&b.name) == name_key(query)) {
@@ -1085,17 +1159,10 @@ fn find_in(scan: &Scan, query: &str) -> Result<Folder, String> {
     }
     let named: Vec<_> = scan.folders.iter().filter(|f| name_key(&f.name) == name_key(query)).collect();
     match named.as_slice() {
-        [one] => return Ok((*one).clone()),
-        [] => {}
-        _ => return Err(format!(
-            "More than one folder is called \"{}\". Use an ID from `geniuz folder list`, and rename one of them.",
-            query
-        )),
+        [one] => Ok((*one).clone()),
+        [] => Err(Miss::Nowhere),
+        _ => Err(Miss::SeveralNames),
     }
-    Err(format!(
-        "No folder called \"{}\". Run `geniuz folder list` to see them.",
-        query
-    ))
 }
 
 /// A colour for a folder's face: one of [`TINTS`], in any case, or empty for none.
@@ -1309,12 +1376,18 @@ fn read_one(db: &Path, root: &Path) -> One {
         Ok(conn) => conn,
         Err(e) => return One::Unreadable(e),
     };
+    // Everything is asked in one look, and another program that has the file to itself is
+    // waited for by the first question. If it were done between two of them, a folder like any
+    // other would seem to have no identity. A file that can't be read at all may be a folder,
+    // and is named.
+    let look = conn.unchecked_transaction().and_then(|look| look.query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(())).map(|()| look));
+    let conn = match look {
+        Ok(look) => look,
+        Err(e) => return One::Unreadable(format!("Couldn't read {}: {}", db.display(), e)),
+    };
     let Some(folder) = identity_from(&conn, db) else {
-        // Another program's database is no folder and says nothing; a file that
-        // can't be read at all may be one, and is named.
-        if let Err(e) = conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)) {
-            return One::Unreadable(format!("Couldn't read {}: {}", db.display(), e));
-        } else if get_meta(&conn, "product").is_some_and(|p| crate::db::OWN_PRODUCTS.contains(&p.as_str())) {
+        // Another program's database is no folder and says nothing.
+        if get_meta(&conn, "product").is_some_and(|p| crate::db::OWN_PRODUCTS.contains(&p.as_str())) {
             // A store from before folders had identities, which only `add` gives,
             // and `add` doesn't look inside the data directory, nor take a directory
             // already on the list again.
@@ -1374,69 +1447,120 @@ pub const NO_FOLDER_NAMED: &str = "No folder was named. Name one with -f <folder
 pub const NO_DEFAULT_FOLDER: &str = "Geniuz 5.0.8 has no default folder: every keep names its folder, with \
      -f <folder>. `geniuz folder list` lists them.";
 
-/// The folder a `.geniuz-folder` names, walking up from `start`.
+/// The nearest `.geniuz-folder` from `start` upward that counts: what it says, or why it
+/// can't be used, which ends the walk too. Whoever put it there meant one folder, and one
+/// named further up is another. Those that count for nothing (see [`MEANT`]) are passed over.
 ///
 /// The file is opened here and closed again, and one of this user's own with a second
-/// name is followed like any other. That is safe only because of when this runs: a
+/// name is read like any other. That is safe only because of when this runs: a
 /// program chooses its folder before it opens one, so no folder is open in it yet, and
 /// closing a file gives up nothing (see `remembered` for what it would give up on Mac
 /// and Linux otherwise). A program that kept a folder open between two choices, or
 /// chose on one thread while another had a folder open, would need to ask
 /// [`is_a_folders_own_file`] of this file first.
-fn read_dotfile(start: &Path) -> Option<(PathBuf, String)> {
-    for dir in start.ancestors() {
-        let file = dir.join(DOTFILE);
-        if !followed(&file) {
-            continue;
-        }
-        // Whoever can write to the directory can put something else there after the
-        // check: on Unix it is opened without waiting for a pipe's writer, and what was
-        // opened is checked again before it is read.
-        let mut open = std::fs::OpenOptions::new();
-        open.read(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
-        let Ok(opened) = open.open(&file) else { continue };
-        if !opened.metadata().is_ok_and(|m| plain_and_ours(&m)) {
-            continue;
-        }
-        // It holds one name or ID; a few kilobytes is far more than that.
-        let mut body = String::new();
-        let read = std::io::Read::read_to_string(&mut std::io::Read::take(opened, 4096), &mut body);
-        if read.is_ok() {
-            let q = body.trim().to_string();
-            if !q.is_empty() {
-                return Some((file, q));
-            }
-        }
-    }
-    None
+fn read_dotfile(start: &Path) -> Option<(PathBuf, Result<String, &'static str>)> {
+    start.ancestors().map(|dir| dir.join(DOTFILE)).find_map(|file| match dotfile_says(&file) {
+        Ok(Some(q)) => Some((file, Ok(q))),
+        Err(why) if MEANT.contains(&why) => Some((file, Err(why))),
+        _ => None,
+    })
 }
 
-/// Whether a `.geniuz-folder` is one to follow: a plain file, and on Unix this user's
-/// (or the system's), the link to it too if it is one. A parent everyone can write to,
-/// such as /tmp, can hold one another account put there to choose which of this
-/// user's folders is read; a pipe would be waited on for ever, and a device read
-/// without end. Any other is passed over, as if it weren't there.
-fn followed(file: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(file) else { return false };
-    if !plain_and_ours(&meta) {
-        return false;
+/// The `.geniuz-folder` files that walk passes over before it comes to one that counts, each
+/// with the reason, so that `geniuz status` can name them. They are opened and closed too, so
+/// this is asked when no folder is open yet, like the choice itself.
+pub fn dotfiles_passed_over(start: &Path) -> Vec<(PathBuf, &'static str)> {
+    let mut passed = Vec::new();
+    for file in start.ancestors().map(|dir| dir.join(DOTFILE)) {
+        match dotfile_says(&file) {
+            Ok(Some(_)) => break,
+            Ok(None) => {}
+            Err(why) if MEANT.contains(&why) => break,
+            Err(why) => passed.push((file, why)),
+        }
     }
+    passed
+}
+
+/// What the `.geniuz-folder` at `file` says, where it could be a folder's name or ID;
+/// `None` where there is no file; or why the one there is passed over.
+fn dotfile_says(file: &Path) -> Result<Option<String>, &'static str> {
+    // One name or ID; a few kilobytes is far more than that.
+    const AT_MOST: u64 = 4096;
+    // The thing itself is looked at, never what a link leads to.
+    let Ok(there) = std::fs::symlink_metadata(file) else { return Ok(None) };
     #[cfg(unix)]
-    if !std::fs::symlink_metadata(file).is_ok_and(|m| ours(&m)) {
-        return false;
+    let shared = file.parent().and_then(|d| std::fs::metadata(d).ok()).is_some_and(|d| {
+        // Every account of a Mac is in the same group; on Linux each mostly has its own.
+        let others = if cfg!(target_os = "macos") { 0o022 } else { 0o002 };
+        !ours(&d) || std::os::unix::fs::MetadataExt::mode(&d) & others != 0
+    });
+    #[cfg(not(unix))]
+    let shared = false;
+    if let Some(why) = not_to_read(&there, shared) {
+        return Err(why);
     }
-    true
+    // Whoever can write to the directory can put something else there after the
+    // check: on Unix it is opened without following a link and without waiting for a
+    // pipe's writer, and what was opened is checked again before it is read. On Windows a
+    // link put there in between is followed, and gains nothing on a file put there: what
+    // is read is looked up, and never said.
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let opened = open.open(file).map_err(|_| UNREAD)?;
+    let meta = opened.metadata().map_err(|_| UNREAD)?;
+    if let Some(why) = not_to_read(&meta, shared) {
+        return Err(why);
+    }
+    if meta.len() > AT_MOST {
+        return Err(MORE_THAN_A_NAME);
+    }
+    let mut body = String::new();
+    std::io::Read::read_to_string(&mut std::io::Read::take(opened, AT_MOST), &mut body)
+        .map_err(|e| if e.kind() == std::io::ErrorKind::InvalidData { NOT_UTF8 } else { UNREAD })?;
+    match body.trim() {
+        "" => Err("it is empty"),
+        q if could_be_a_folder(q) => Ok(Some(q.to_string())),
+        _ => Err(MORE_THAN_A_NAME),
+    }
 }
 
-/// A plain file, and on Unix this user's or the system's.
-fn plain_and_ours(meta: &std::fs::Metadata) -> bool {
+/// Whether what a `.geniuz-folder` says has the shape of a folder's name or ID: one line,
+/// without control characters, and no longer than a name may be (an ID is shorter).
+fn could_be_a_folder(words: &str) -> bool {
+    words.chars().count() <= MAX_NAME && !words.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
+/// Why what is at a `.geniuz-folder`'s place isn't read, if it isn't: only a plain file
+/// is, and on Unix only this user's (or the system's). A link is not followed, wherever it
+/// leads: the file itself says which folder. A parent everyone can write to, such as
+/// /tmp, can hold one another account put there to choose which of this user's folders
+/// is read; a pipe would be waited on for ever, and a device read without end.
+///
+/// On Windows a link is what the standard library calls one: a symbolic link, a junction,
+/// or anything else that stands for another file by name. A file kept in the cloud until
+/// it is opened is none of these, and is read.
+fn not_to_read(meta: &std::fs::Metadata, in_a_shared_directory: bool) -> Option<&'static str> {
+    // Whose it is comes first: another user's link is no more than another user's file.
     #[cfg(unix)]
     if !ours(meta) {
-        return false;
+        return Some("it belongs to another user of this computer");
     }
-    meta.is_file()
+    // On a Mac anyone can give a file of yours or the system's a second name in a directory
+    // they can write to, which makes theirs look like yours.
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(meta) > 1 && in_a_shared_directory {
+        return Some("it has a second name, in a directory others can write to");
+    }
+    if meta.file_type().is_symlink() {
+        return Some(A_LINK);
+    }
+    if !meta.is_file() {
+        return Some("it isn't a plain file");
+    }
+    None
 }
 
 #[cfg(unix)]

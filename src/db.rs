@@ -18,6 +18,7 @@ pub struct DatabaseManager {
 }
 
 /// What a search found, and how the question was read.
+#[derive(Default)]
 pub struct Searched {
     pub entries: Vec<MemoryEntry>,
     /// True where only the question's words could be looked for: nothing here has a
@@ -26,6 +27,46 @@ pub struct Searched {
     pub by_words: bool,
     /// True where nothing found is close to what was asked: see [`CLOSE`].
     pub none_close: bool,
+    /// How many entries, from the first, hold a word as it was typed (by words alone).
+    pub typed: usize,
+    /// How the question's words are spelt here.
+    pub spelt: Spelt,
+}
+
+/// How a question's words are spelt in what was searched, each word as it was asked.
+#[derive(Default)]
+pub struct Spelt {
+    /// Held as it was typed.
+    typed: std::collections::HashSet<String>,
+    /// Held only with other accents.
+    other_accents: std::collections::HashSet<String>,
+}
+
+impl Spelt {
+    fn add(&mut self, other: &Spelt) {
+        self.typed.extend(other.typed.iter().cloned());
+        self.other_accents.extend(other.other_accents.iter().cloned());
+    }
+    /// Whether a word that `one` place took for another is held by some place after all.
+    fn answers(&self, one: &Spelt) -> bool {
+        one.other_accents.iter().any(|w| self.typed.contains(w))
+    }
+}
+
+/// Folders searched together are one search: a word that one of them holds as it was typed
+/// was meant so, whatever another one holds with other accents. Each was searched knowing
+/// only itself; those that took such a word for another are asked `again`, knowing of all.
+/// Not where only words were looked for: there both are shown, and those that hold it as
+/// typed come first ([`Searched::typed`]).
+pub fn spelt_alike<F>(found: &mut [(F, Searched)], again: impl Fn(&F, &Spelt) -> Result<Searched, String>) {
+    let mut all = Spelt::default();
+    for (_, one) in found.iter() { all.add(&one.spelt); }
+    for (folder, one) in found.iter_mut() {
+        if !one.by_words && all.answers(&one.spelt) {
+            // Never a search by meaning given up for one by words alone.
+            if let Some(better) = again(folder, &all).ok().filter(|b| !b.by_words) { *one = better; }
+        }
+    }
 }
 
 /// Below this score a search's best result is said not to be close to what was asked.
@@ -54,6 +95,10 @@ fn close_among(memories: usize) -> f32 {
 }
 
 impl Searched {
+    /// Whether the entry at `i` holds the question's words only with other accents, in a
+    /// search by words alone: where several folders' lists are merged, those come after.
+    pub fn only_other_accents(&self, i: usize) -> bool { self.by_words && i >= self.typed }
+
     /// The line that says so, for these results.
     pub fn none_close_line(entries: &[&MemoryEntry]) -> String {
         let nearest = entries.iter().filter_map(|e| e.score).fold(f32::MIN, f32::max);
@@ -89,6 +134,34 @@ fn content_sql(p: &str) -> String {
     format!("CASE WHEN json_valid({p}) THEN CAST(json_extract({p}, '$.content') AS TEXT) END")
 }
 
+/// What of the record in the column `p` is embedded as the memory's body: the content, else
+/// the gist, else the record itself. Older writers kept structured events with neither, and
+/// those must not be counted as unembedded forever while backfill passes them by.
+fn embedded_sql(p: &str) -> String {
+    format!(
+        "COALESCE(CASE WHEN json_valid({p}) THEN COALESCE(NULLIF(CAST(json_extract({p}, '$.content') AS TEXT), ''), \
+         NULLIF(CAST(json_extract({p}, '$.gist') AS TEXT), '')) END, {p})"
+    )
+}
+
+/// A column as text, whatever it holds: one record another program wrote badly must not
+/// end the search of a whole folder.
+fn text_at(row: &rusqlite::Row, i: usize) -> rusqlite::Result<String> {
+    use rusqlite::types::ValueRef;
+    Ok(match row.get_ref(i)? {
+        ValueRef::Text(b) | ValueRef::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+        ValueRef::Integer(n) => n.to_string(),
+        ValueRef::Real(n) => n.to_string(),
+        ValueRef::Null => String::new(),
+    })
+}
+
+/// The same, None where there is nothing.
+fn text_or_none(row: &rusqlite::Row, i: usize) -> rusqlite::Result<Option<String>> {
+    if row.get_ref(i)? == rusqlite::types::ValueRef::Null { return Ok(None); }
+    text_at(row, i).map(Some)
+}
+
 /// How many memories found by keyword, but not yet embedded, get a place on a
 /// page of results by meaning: every free slot, or half the page when fewer than
 /// half are free, never more than matched.
@@ -108,6 +181,12 @@ fn unembedded_share(limit: usize, semantic_hits: usize, unembedded_hits: usize) 
 /// places over seven queries, relevant memories took 8 by meaning alone, 20 with
 /// gist vectors, 35 with words at this share.
 const WORD_SHARE: f32 = 0.5;
+
+/// A memory shorter than this, in bytes, says too little for the model to place, and lies
+/// near every question of one word: notes of under 5 letters averaged 0.36 against
+/// unrelated ones, ordinary notes 0.15. Bytes, since a few characters of Japanese or
+/// Chinese already say a sentence.
+const SHORT_TEXT: usize = 12;
 
 /// The size of a stored vector the index can use. One of another size (Ollama's
 /// default model answers with 768 numbers, and was stored anyway before 5.2.0) is
@@ -174,9 +253,8 @@ const GIST_FILL_BUDGET: std::time::Duration = std::time::Duration::from_millis(1
 /// so that a word finds what holds it however either is capitalized.
 ///
 /// SQLite can't do this itself: its LIKE, upper() and lower() fold only A to Z, so
-/// "über" did not find "Über" and "москва" did not find "Москва". Every connection
-/// is given this as the SQL function `fold` (see `conn`), and both sides of a word
-/// search go through it.
+/// "über" did not find "Über" and "москва" did not find "Москва". Both sides of a word
+/// search go through this instead.
 ///
 /// Greek's final sigma is made the ordinary one, so that a word folds the same
 /// wherever it stands: "ΟΔΟΣ" alone ends in the final form, inside "ΟΔΟΣΟΥ" it doesn't.
@@ -221,17 +299,69 @@ pub(crate) fn fold(text: &str) -> String {
     out
 }
 
-/// The SQL that asks whether `text` holds any of `terms` words, bound as ?1 to ?terms.
-fn holds_any_sql(text: &str, terms: usize) -> String {
-    let words: Vec<String> = (1..=terms).map(|i| format!("?{i}")).collect();
-    format!("holds_any({text}, {})", words.join(", "))
+/// A folded text (see [`fold`]) as someone types it without its accents, in the two ways
+/// they do: the bare letter ("mull", "fahre") and, where a language writes it so, two
+/// letters ("muell", "faehre"). Both are the text itself when it has none.
+///
+/// Only the accents of Latin and Greek letters, and the two dots of the Russian ё, which
+/// is commonly written е. Elsewhere a mark makes another letter that nobody leaves out:
+/// й is not и, が is not か, and the marks of Arabic, Hebrew and Hindi stay too.
+fn without_accents(folded: &str) -> (String, String) {
+    use unicode_normalization_alignments::UnicodeNormalization;
+    if folded.is_ascii() {
+        return (folded.to_string(), folded.to_string());
+    }
+    let (mut bare, mut double) = (String::with_capacity(folded.len()), String::with_capacity(folded.len()));
+    let mut letter = [0u8; 4];
+    // A letter and an accent that follows it as a character of its own become one first.
+    for (c, _) in folded.nfc() {
+        let (one, two) = match c {
+            _ if c.is_ascii() => { let s: &str = c.encode_utf8(&mut letter); (s, s) }
+            'ä' => ("a", "ae"),
+            'ö' => ("o", "oe"),
+            'ü' => ("u", "ue"),
+            'å' => ("a", "aa"),
+            'ø' => ("o", "oe"),
+            'æ' => ("ae", "ae"),
+            'œ' => ("oe", "oe"),
+            'ł' => ("l", "l"),
+            'đ' | 'ð' => ("d", "d"),
+            'þ' => ("th", "th"),
+            'ı' => ("i", "i"),
+            'ё' => ("е", "е"),
+            _ => {
+                let mut parts = std::iter::once(c).nfd().map(|(part, _)| part);
+                let base = parts.next().unwrap_or(c);
+                let accents = parts.all(|p| ('\u{300}'..='\u{36f}').contains(&p));
+                let base = if accents && (base.is_ascii_alphabetic() || ('α'..='ω').contains(&base)) { base } else { c };
+                let s: &str = base.encode_utf8(&mut letter);
+                (s, s)
+            }
+        };
+        bare.push_str(one);
+        double.push_str(two);
+    }
+    (bare, double)
 }
+
+/// What a memory is given for holding a query's word with other accents, where others in
+/// the folder hold it as it was typed: schon is not schön. Where none does, it is most
+/// likely the word that was meant, and counts in full.
+const OTHER_ACCENTS: f32 = 0.5;
 
 /// The words of a text as word search compares them: folded (see [`fold`]), split at anything
 /// that isn't a letter or digit (so `belief_loop_attack` is three words), single
 /// characters dropped.
+///
+/// An accent that stands as a character of its own (as in names of files made on a Mac)
+/// is joined to its letter first: it would otherwise end the word.
 fn words_of(text: &str) -> Vec<String> {
-    fold(text)
+    use unicode_normalization_alignments::UnicodeNormalization;
+    let mut folded = fold(text);
+    if folded.contains(|c| ('\u{300}'..='\u{36f}').contains(&c)) {
+        folded = folded.nfc().map(|(c, _)| c).collect();
+    }
+    folded
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.chars().count() > 1)
         .map(String::from)
@@ -398,29 +528,6 @@ impl DatabaseManager {
             .map_err(|e| format!("Failed to open database: {}", e))?;
         conn.busy_timeout(patience)
             .map_err(|e| format!("Failed to set timeout: {}", e))?;
-        // `holds_any(text, word, …)` in SQL: whether the text holds any of the words, in
-        // any capitals in every alphabet, which SQLite's own LIKE does only for A to Z.
-        // The words arrive folded already (see `fold`); the text is folded here, once
-        // for a row however many words are asked for. (As `fold(text) LIKE ?` once per
-        // word, the text was folded again for every word a row didn't hold, and three
-        // words took two and a half times as long as one. Measured now on 100,000
-        // memories of about 1.4 KB: 198 ms for one word, 226 ms for three.)
-        // A text or a word that isn't there (NULL) holds nothing and is held by nothing.
-        conn.create_scalar_function(
-            "holds_any",
-            -1,
-            rusqlite::functions::FunctionFlags::SQLITE_UTF8 | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
-            |ctx| {
-                use rusqlite::types::ValueRef;
-                let text_of = |i: usize| match ctx.get_raw(i) {
-                    ValueRef::Text(bytes) => std::str::from_utf8(bytes).ok(),
-                    _ => None,
-                };
-                let Some(text) = (ctx.len() > 0).then(|| text_of(0)).flatten() else { return Ok(false) };
-                let folded = fold(text);
-                Ok((1..ctx.len()).any(|i| text_of(i).is_some_and(|word| folded.contains(word))))
-            },
-        ).map_err(|e| format!("Failed to prepare word search: {}", e))?;
         Ok(conn)
     }
 
@@ -759,7 +866,7 @@ impl DatabaseManager {
             let parent: Option<String> = row.get(3)?;
             let display_parent = parent.filter(|p| p != &uuid);
             Ok(MemoryEntry {
-                memory_uuid: uuid, gist: row.get(1)?, created_at: row.get(2)?,
+                memory_uuid: uuid, gist: text_at(row, 1)?, created_at: row.get(2)?,
                 parent_uuid: display_parent, content: None, score: None,
                 images: Vec::new(),
                 images_unavailable: 0, replies: 0,
@@ -787,7 +894,7 @@ impl DatabaseManager {
             let parent: Option<String> = row.get(3)?;
             let display_parent = parent.filter(|p| p != &uuid);
             Ok(MemoryEntry {
-                memory_uuid: uuid, gist: row.get(1)?, created_at: row.get(2)?,
+                memory_uuid: uuid, gist: text_at(row, 1)?, created_at: row.get(2)?,
                 parent_uuid: display_parent, content: None, score: None,
                 images: Vec::new(),
                 images_unavailable: 0, replies: 0,
@@ -813,8 +920,8 @@ impl DatabaseManager {
             let parent: Option<String> = row.get(3)?;
             let display_parent = parent.filter(|p| p != &uuid);
             Ok(MemoryEntry {
-                memory_uuid: uuid, gist: row.get(1)?, created_at: row.get(2)?,
-                parent_uuid: display_parent, content: row.get(4)?, score: None,
+                memory_uuid: uuid, gist: text_at(row, 1)?, created_at: row.get(2)?,
+                parent_uuid: display_parent, content: text_or_none(row, 4)?, score: None,
                 images: Vec::new(),
                 images_unavailable: 0, replies: 0,
             })
@@ -887,8 +994,8 @@ impl DatabaseManager {
             let created_at: String = row.get(2)?;
             let rowid: i64 = row.get(5)?;
             Ok(((created_at.clone(), rowid), MemoryEntry {
-                memory_uuid: uuid.clone(), gist: row.get(1)?, created_at,
-                parent_uuid: parent.filter(|p| p != &uuid), content: row.get(4)?, score: None,
+                memory_uuid: uuid.clone(), gist: text_at(row, 1)?, created_at,
+                parent_uuid: parent.filter(|p| p != &uuid), content: text_or_none(row, 4)?, score: None,
                 images: Vec::new(),
                 images_unavailable: 0, replies: 0,
             }))
@@ -922,10 +1029,10 @@ impl DatabaseManager {
             let display_parent = parent.filter(|p| p != &uuid);
             Ok(Some(MemoryEntry {
                 memory_uuid: uuid,
-                gist: row.get(1).map_err(|e| e.to_string())?,
+                gist: text_at(row, 1).map_err(|e| e.to_string())?,
                 created_at: row.get(2).map_err(|e| e.to_string())?,
                 parent_uuid: display_parent,
-                content: row.get(4).map_err(|e| e.to_string())?,
+                content: text_or_none(row, 4).map_err(|e| e.to_string())?,
                 score: None,
                 images: Vec::new(),
                 images_unavailable: 0, replies: 0,
@@ -987,54 +1094,108 @@ impl DatabaseManager {
         self.keyword_search_in(query, &Window::all(), limit)
     }
 
-    /// Keyword search inside `window`, newest first.
+    /// Keyword search inside `window`, newest first: those that hold a word as it was typed,
+    /// and after them those that hold one only with other accents.
     pub fn keyword_search_in(&self, query: &str, window: &Window, limit: usize) -> Result<Vec<MemoryEntry>, String> {
-        let terms: Vec<&str> = query.split_whitespace().collect();
-        if terms.is_empty() { return self.recent_in(window, limit); }
+        self.keyword_search_knowing(query, window, limit, &Spelt::default()).map(|found| found.entries)
+    }
 
-        // Build parameterized LIKE conditions: ?1, ?2, ... for terms, ?N+1 for
-        // limit, then the window's bounds. Each is matched against what was kept,
-        // the gist and the content, not the stored record: every record holds the
-        // keys "gist" and "content", so "is" or "on" would match them all, and it
-        // holds a quote or a backslash escaped, so a term with one never matched.
-        let text = "(COALESCE(json_extract(payload, '$.gist'), '') || char(10) ||
-                     COALESCE(json_extract(payload, '$.content'), ''))";
-        // Both sides folded (see `fold`): a term finds its word in any capitals.
-        let where_clause = holds_any_sql(text, terms.len());
-        let limit_param = terms.len() + 1;
-        let (wcond, wparams) = window.sql("created_at", limit_param + 1);
+    /// The same, told how the words are spelt in other folders searched with this one.
+    pub fn keyword_search_knowing(&self, query: &str, window: &Window, limit: usize, known: &Spelt) -> Result<Searched, String> {
+        if query.trim().is_empty() {
+            return Ok(Searched { entries: self.recent_in(window, limit)?, by_words: true, ..Searched::default() });
+        }
+        let (entries, spelt, typed) = self.holding_any(query, window, limit, known, false)?;
+        Ok(Searched { entries, by_words: true, none_close: false, spelt, typed })
+    }
 
-        let sql = format!(
-            "SELECT memory_uuid,
-                    {} as gist,
-                    created_at, parent_uuid
-             FROM memories WHERE json_valid(payload) AND ({}) AND {} ORDER BY created_at DESC, rowid DESC LIMIT ?{}",
-            gist_sql("payload", 200), where_clause, wcond, limit_param
-        );
-
+    /// The memories inside `window` that hold any of the query's words, those that hold one as
+    /// typed before those that hold one only with other accents, each newest first, and
+    /// how they are spelt there; with `waiting`, only of those that have no vector. A word
+    /// is looked for anywhere in what was kept, the gist and the content, in any capitals,
+    /// and nothing in it is a wildcard. (Not in the stored record: every record holds the
+    /// keys "gist" and "content", so "is" or "on" would match them all.)
+    fn holding_any(&self, query: &str, window: &Window, limit: usize, known: &Spelt, waiting: bool) -> Result<(Vec<MemoryEntry>, Spelt, usize), String> {
+        let mut terms: Vec<String> = query.split_whitespace().map(fold).collect();
+        terms.sort();
+        terms.dedup();
+        let (wcond, wparams) = window.sql("m.created_at", 1);
         let conn = self.conn()?;
-        let mut stmt = conn.prepare(&sql).map_err(|e| format!("Query failed: {}", e))?;
-
-        // The terms, folded, as they are: nothing in one is a wildcard. Then the limit.
-        let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = terms.iter()
-            .map(|t| Box::new(fold(t)) as Box<dyn rusqlite::types::ToSql>)
-            .collect();
-        params.push(Box::new(limit as i32));
-        params.extend(wparams.into_iter().map(|p| Box::new(p) as Box<dyn rusqlite::types::ToSql>));
-
-        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
-            let uuid: String = row.get(0)?;
-            let parent: Option<String> = row.get(3)?;
-            let display_parent = parent.filter(|p| p != &uuid);
-            Ok(MemoryEntry {
-                memory_uuid: uuid, gist: row.get(1)?, created_at: row.get(2)?,
-                parent_uuid: display_parent, content: None, score: None,
-                images: Vec::new(),
-                images_unavailable: 0, replies: 0,
-            })
-        }).map_err(|e| format!("Query failed: {}", e))?;
-
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        let mut stmt = conn.prepare(&format!(
+            "SELECT m.rowid, COALESCE(json_extract(m.payload, '$.gist'), '') || char(10) || COALESCE(json_extract(m.payload, '$.content'), '')
+             FROM memories m {} WHERE {} json_valid(m.payload) AND {wcond} ORDER BY m.created_at DESC, m.rowid DESC",
+            if waiting { "LEFT JOIN memory_embeddings e ON e.memory_uuid = m.memory_uuid" } else { "" },
+            if waiting { format!("NOT {} AND", usable_sql("e.embedding")) } else { String::new() },
+        )).map_err(|e| format!("Query failed: {}", e))?;
+        // Each word with the two ways it is typed without its accents. One that another folder
+        // holds as typed was meant so, and isn't looked for otherwise.
+        let mut as_typed: Vec<bool> = terms.iter().map(|t| known.typed.contains(t)).collect();
+        let forms: Vec<Option<[String; 2]>> = terms.iter().map(|t| (!known.typed.contains(t)).then(|| without_accents(t).into())).collect();
+        let any_accented = terms.iter().any(|t| !t.is_ascii());
+        // "à" without its accent is a letter that nearly every memory has, and "für" is in
+        // "further": a form of fewer than four letters is a word of its own, and one of a
+        // single letter is none.
+        let holds = |text: &str, form: &str| match form.chars().count() {
+            0 | 1 => false,
+            2 | 3 => text.split(|c: char| !c.is_alphanumeric()).any(|w| w == form),
+            _ => text.contains(form),
+        };
+        let mut spelt = Spelt::default();
+        // The two halves of the page, and which words the second holds.
+        let (mut typed, mut otherwise): (Vec<i64>, Vec<i64>) = Default::default();
+        let mut only_otherwise = vec![false; terms.len()];
+        let mut rows = stmt.query(rusqlite::params_from_iter(wparams.iter())).map_err(|e| format!("Query failed: {}", e))?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            // Nothing more to learn, and the page is full.
+            let full = typed.len() >= limit;
+            if full && as_typed.iter().all(|&t| t) { break; }
+            let folded = fold(&text_at(row, 1).map_err(|e| e.to_string())?);
+            let rowid = row.get(0).map_err(|e| e.to_string())?;
+            let mut held = false;
+            for (i, t) in terms.iter().enumerate() {
+                if folded.contains(t.as_str()) {
+                    (held, as_typed[i]) = (true, true);
+                    if !spelt.typed.contains(t) { spelt.typed.insert(t.clone()); }
+                }
+            }
+            if held {
+                if !full { typed.push(rowid); }
+                continue;
+            }
+            if !any_accented && folded.is_ascii() { continue; }
+            // Looked at while there is room for it, or while a word isn't seen as typed.
+            let room = !full && otherwise.len() < limit;
+            if !room && as_typed.iter().all(|&t| t) { continue; }
+            let (bare, double) = without_accents(&folded);
+            let mut any = false;
+            for (i, form) in forms.iter().enumerate() {
+                let Some(form) = form else { continue };
+                if form.iter().any(|f| holds(&bare, f) || holds(&double, f)) { (any, only_otherwise[i]) = (true, true); }
+            }
+            if any && room { otherwise.push(rowid); }
+        }
+        for (i, t) in terms.iter().enumerate() {
+            if only_otherwise[i] && !as_typed[i] { spelt.other_accents.insert(t.clone()); }
+        }
+        let mut read = conn.prepare(&format!("SELECT memory_uuid, {}, created_at, parent_uuid FROM memories WHERE rowid = ?1", gist_sql("payload", 200)))
+            .map_err(|e| format!("Query failed: {}", e))?;
+        let mut out = Vec::new();
+        let first = typed.len();
+        for rowid in typed.into_iter().chain(otherwise).take(limit) {
+            let entry = read.query_row([rowid], |row| {
+                let uuid: String = row.get(0)?;
+                let parent: Option<String> = row.get(3)?;
+                Ok(MemoryEntry {
+                    parent_uuid: parent.filter(|p| p != &uuid),
+                    memory_uuid: uuid, gist: text_at(row, 1)?, created_at: row.get(2)?,
+                    content: None, score: None,
+                    images: Vec::new(),
+                    images_unavailable: 0, replies: 0,
+                })
+            }).optional().map_err(|e| e.to_string())?;
+            out.extend(entry);
+        }
+        Ok((out, spelt, first))
     }
 
     pub fn semantic_search(&self, query: &str, limit: usize) -> Result<Vec<MemoryEntry>, String> {
@@ -1072,20 +1233,30 @@ impl DatabaseManager {
         &self, query: &str, window: &Window, limit: usize,
         backend: Option<&dyn crate::embedding::EmbeddingBackend>, fill: std::time::Duration,
     ) -> Result<Searched, String> {
+        self.search_knowing(query, window, limit, backend, Some(fill), &Spelt::default())
+    }
+
+    /// The same, told how the question's words are spelt in other folders searched with
+    /// this one (see [`spelt_alike`]). With no `fill`, no vector at all is made on the way:
+    /// the search that came first has made what it had time for.
+    pub fn search_knowing(
+        &self, query: &str, window: &Window, limit: usize,
+        backend: Option<&dyn crate::embedding::EmbeddingBackend>, fill: Option<std::time::Duration>, known: &Spelt,
+    ) -> Result<Searched, String> {
         // Memories kept before the model came, or while it couldn't load, get their
         // vectors here, so nobody has to run a backfill for them to be found by meaning.
         let made;
         let backend = match backend {
-            None if !fill.is_zero() && self.unembedded_count().unwrap_or(0) > 0 => {
+            None if fill.is_some_and(|f| !f.is_zero()) && self.unembedded_count().unwrap_or(0) > 0 => {
                 made = crate::embedding::create_backend().ok();
                 made.as_deref()
             }
             given => given,
         };
         if let Some(b) = backend {
-            self.fill_in(b, fill);
+            self.fill_in(b, fill.unwrap_or_default());
         }
-        let words_only = || self.keyword_search_in(query, window, limit).map(|entries| Searched { entries, by_words: true, none_close: false });
+        let words_only = || self.keyword_search_knowing(query, window, limit, known);
         let cached = self.get_cached_embeddings()?;
         if cached.is_empty() {
             if let Some(hint) = backfill_hint(self.count().unwrap_or(0), || crate::embedding::meaning_cannot_run().is_some() || crate::embedding::waiting_for_model()) {
@@ -1107,10 +1278,13 @@ impl DatabaseManager {
         // Every cached memory in the window is scored, not only the top `limit`:
         // a memory that names the query's proper name may sit far down, and
         // still needs its score to order the name hits.
-        let words = self.word_cover(query, window).unwrap_or_default();
+        let (words, spelt) = self.word_cover(query, window, known).unwrap_or_default();
         // The level was measured with the built-in model: a question or a memory that
         // another one read scores on a footing of its own.
         let mut measured = true;
+        // How near each is with nothing taken off for being short: that puts it lower in
+        // the list, and doesn't make it far. "gym at 7" answers "exercise".
+        let mut near: std::collections::HashMap<String, f32> = std::collections::HashMap::new();
         let mut ranked: Vec<crate::embedding::ScoredMemory> = if cached.is_empty() {
             Vec::new()
         } else {
@@ -1137,17 +1311,26 @@ impl DatabaseManager {
             };
             // Asked for once it has answered: until then it may not have been chosen.
             measured = be.name() != crate::embedding::SERVICE && !self.conn().is_ok_and(|c| holds_a_service_s(&c));
-            let gists = self.gist_vectors(be, window);
+            let gists = self.gist_vectors(be, window, if fill.is_some() { GIST_FILL_BUDGET } else { std::time::Duration::ZERO });
+            let one_word_held = !words.is_empty() && words_of(query).len() == 1;
+            let mut in_the_way = std::collections::HashSet::new();
             let mut scored: Vec<crate::embedding::ScoredMemory> = cached.into_iter().map(|c| {
                 let body = crate::embedding::cosine_similarity(&q, &c.embedding);
-                let meaning = match gists.get(&c.memory_uuid) {
-                    Some(g) => body.max(crate::embedding::cosine_similarity(&q, g)),
-                    None => body,
-                };
+                let gist = gists.get(&c.memory_uuid).map(|g| crate::embedding::cosine_similarity(&q, g));
                 let held = words.get(&c.memory_uuid).copied().unwrap_or(0.0);
-                let score = 1.0 - (1.0 - meaning) * (1.0 - WORD_SHARE * held);
+                let with_words = |meaning: f32| 1.0 - (1.0 - meaning) * (1.0 - WORD_SHARE * held);
+                near.insert(c.memory_uuid.clone(), with_words(gist.map_or(body, |g| body.max(g))));
+                // Short as a whole, since a title of a word stands over a note that says
+                // more; and not itself one that holds the word.
+                if one_word_held && held == 0.0 && c.bytes.max(c.gist.trim().len()) < SHORT_TEXT { in_the_way.insert(c.memory_uuid.clone()); }
+                let score = with_words(gist.map_or(body, |g| body.max(g)));
                 crate::embedding::ScoredMemory { memory_uuid: c.memory_uuid, gist: c.gist, created_at: c.created_at, score }
             }).collect();
+            // A short note goes behind the last one that holds the word, and no further.
+            if !in_the_way.is_empty() {
+                let last = scored.iter().filter(|m| words.contains_key(&m.memory_uuid)).map(|m| m.score).fold(f32::INFINITY, f32::min);
+                for m in scored.iter_mut().filter(|m| in_the_way.contains(&m.memory_uuid)) { m.score = m.score.min(last - 0.001); }
+            }
             scored.sort_by(|a, b| {
                 b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal)
                     .then(b.created_at.cmp(&a.created_at))
@@ -1201,7 +1384,10 @@ impl DatabaseManager {
         // capped by how many actually matched. Semantic still leads. At
         // limit 1 the share is zero and the single best cosine hit wins,
         // which is the right answer when the caller asked for exactly one.
-        if let Ok(unembedded) = self.keyword_search_unembedded(query, window, limit) {
+        let mut everywhere = Spelt::default();
+        everywhere.add(known);
+        everywhere.add(&spelt);
+        if let Ok(unembedded) = self.keyword_search_unembedded(query, window, limit, &everywhere) {
             let take = unembedded_share(limit, results.len(), unembedded.len());
             if take > 0 {
                 results.truncate(limit.saturating_sub(take));
@@ -1237,10 +1423,12 @@ impl DatabaseManager {
         }
 
         // Said only of results every one of which was scored: one that holds a name asked
-        // for, or was found by its words for want of a vector, may be the very one.
+        // for, or was found by its words for want of a vector, may be the very one. Nor
+        // while something near lies below this page, put there for being short.
         let none_close = measured && !holds_a_name && !results.is_empty()
-            && results.iter().all(|e| e.score.is_some_and(|s| s < close_among(scores.len())));
-        Ok(Searched { entries: results, by_words: false, none_close })
+            && results.iter().all(|e| near.contains_key(&e.memory_uuid))
+            && near.values().all(|&s| s < close_among(scores.len()));
+        Ok(Searched { entries: results, by_words: false, none_close, spelt, typed: 0 })
     }
 
     /// How much of the query's wording each memory inside `window` holds, from just
@@ -1248,13 +1436,14 @@ impl DatabaseManager {
     /// query word counts by how rare it is in this folder, so 1 means every telling
     /// word is there. A word in more than half the folder's memories tells nothing
     /// and is left out, which also drops "the" and its like in any language
-    /// without a list. Words are compared whole: "review" is not "reviewers".
-    fn word_cover(&self, query: &str, window: &Window) -> Result<std::collections::HashMap<String, f32>, String> {
+    /// without a list. Words are compared whole: "review" is not "reviewers". A word held
+    /// with other accents than it was typed with counts too (see [`OTHER_ACCENTS`]).
+    fn word_cover(&self, query: &str, window: &Window, known: &Spelt) -> Result<(std::collections::HashMap<String, f32>, Spelt), String> {
         let mut terms = words_of(query);
         terms.sort();
         terms.dedup();
-        let mut out = std::collections::HashMap::new();
-        if terms.is_empty() { return Ok(out); }
+        let (mut out, mut spelt) = (std::collections::HashMap::new(), Spelt::default());
+        if terms.is_empty() { return Ok((out, spelt)); }
         let (wcond, wparams) = window.sql("created_at", 1);
         let conn = self.conn()?;
         let mut stmt = conn.prepare(&format!(
@@ -1265,36 +1454,77 @@ impl DatabaseManager {
         )).map_err(|e| format!("Query failed: {}", e))?;
         let mut rows = stmt.query(rusqlite::params_from_iter(wparams.iter()))
             .map_err(|e| format!("Query failed: {}", e))?;
-        // Per memory that holds any query word: which ones.
-        let mut holding: Vec<(String, Vec<bool>)> = Vec::new();
-        let mut held_by = vec![0usize; terms.len()];
+        // The terms by how they are typed without accents. A plain word can only be one of
+        // these if some term has accents, so most folders are read as fast as before.
+        let mut unaccented: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+        for (i, t) in terms.iter().enumerate() {
+            let (bare, double) = without_accents(t);
+            if double != bare { unaccented.entry(double).or_default().push(i); }
+            unaccented.entry(bare).or_default().push(i);
+        }
+        let any_accented = terms.iter().any(|t| !t.is_ascii());
+        // Per memory that holds any query word: which ones, and whether as typed.
+        #[derive(Clone, Copy, PartialEq, PartialOrd)]
+        enum Held { Not, WithOtherAccents, AsTyped }
+        let mut holding: Vec<(String, Vec<Held>)> = Vec::new();
+        // How many hold each: as typed, else with other accents.
+        let (mut typed_by, mut other_by) = (vec![0usize; terms.len()], vec![0usize; terms.len()]);
         let mut n = 0usize;
         while let Some(row) = rows.next().map_err(|e| e.to_string())? {
             n += 1;
-            let text: String = row.get(1).map_err(|e| e.to_string())?;
-            let mut has = vec![false; terms.len()];
+            let text = text_at(row, 1).map_err(|e| e.to_string())?;
+            let mut has = vec![Held::Not; terms.len()];
             for w in words_of(&text) {
-                if let Ok(i) = terms.binary_search(&w) { has[i] = true; }
+                if let Ok(i) = terms.binary_search(&w) { has[i] = Held::AsTyped; }
+                if w.is_ascii() && !any_accented { continue; }
+                let (bare, double) = without_accents(&w);
+                for &i in [&bare, &double].into_iter().filter_map(|form| unaccented.get(form)).flatten() {
+                    if has[i] < Held::WithOtherAccents { has[i] = Held::WithOtherAccents; }
+                }
             }
-            if has.iter().any(|&h| h) {
-                for (i, &h) in has.iter().enumerate() { if h { held_by[i] += 1; } }
+            if has.iter().any(|&h| h != Held::Not) {
+                for (i, &h) in has.iter().enumerate() {
+                    match h {
+                        Held::Not => {}
+                        Held::WithOtherAccents => other_by[i] += 1,
+                        Held::AsTyped => typed_by[i] += 1,
+                    }
+                }
                 holding.push((row.get(0).map_err(|e| e.to_string())?, has));
             }
         }
-        let weight: Vec<f32> = held_by.iter().map(|&held| {
+        // By how many each word is held, and what holding it with other accents counts for.
+        // One held as typed is weighed by those that hold it so: its like must not make it
+        // common.
+        let counts: Vec<(usize, f32)> = terms.iter().enumerate().map(|(i, t)| {
+            if typed_by[i] > 0 {
+                spelt.typed.insert(t.clone());
+                (typed_by[i], OTHER_ACCENTS)
+            } else if other_by[i] > 0 {
+                spelt.other_accents.insert(t.clone());
+                (other_by[i], if known.typed.contains(t) { OTHER_ACCENTS } else { 1.0 })
+            } else {
+                (0, 0.0)
+            }
+        }).collect();
+        let weight: Vec<f32> = counts.iter().map(|&(held, ..)| {
             if held == 0 || (n >= 10 && held * 2 > n) { return 0.0; }
             ((n as f32 - held as f32 + 0.5) / (held as f32 + 0.5) + 1.0).ln()
         }).collect();
         // A query word no memory holds still counts in the whole: holding the rest
         // is not holding everything. It weighs as the rarest word could.
         let rarest = ((n as f32 + 0.5) / 0.5 + 1.0).ln();
-        let whole: f32 = held_by.iter().zip(&weight).map(|(&held, &w)| if held == 0 { rarest } else { w }).sum();
-        if whole <= 0.0 { return Ok(out); }
+        let whole: f32 = counts.iter().zip(&weight).map(|(&(held, ..), &w)| if held == 0 { rarest } else { w }).sum();
+        if whole <= 0.0 { return Ok((out, spelt)); }
         for (id, has) in holding {
-            let got: f32 = has.iter().zip(&weight).map(|(&h, &w)| if h { w } else { 0.0 }).sum();
+            let got: f32 = has.iter().zip(&weight).zip(&counts).map(|((&h, &w), &(_, other_accents))| w * match h {
+                Held::Not => 0.0,
+                Held::WithOtherAccents => other_accents,
+                Held::AsTyped => 1.0,
+            }).sum();
             if got > 0.0 { out.insert(id, got / whole); }
         }
-        Ok(out)
+        Ok((out, spelt))
     }
 
     /// Give memories without a vector theirs, newest first, for at most `budget`. Stops at
@@ -1332,11 +1562,10 @@ impl DatabaseManager {
     }
 
     /// Every gist's vector, by memory ID. Memories kept before 5.1.6 have none, so
-    /// some are made here on each search, newest first, for at most a second and a
-    /// half; a large old folder is complete after a few searches, or at once with
+    /// some are made here on each search, newest first, for at most `budget`; a large old folder is complete after a few searches, or at once with
     /// `geniuz backfill`. Nothing here can fail a search: a folder that can't be
     /// written to is searched with the vectors it has.
-    fn gist_vectors(&self, backend: &dyn crate::embedding::EmbeddingBackend, window: &Window) -> std::collections::HashMap<String, Vec<f32>> {
+    fn gist_vectors(&self, backend: &dyn crate::embedding::EmbeddingBackend, window: &Window, budget: std::time::Duration) -> std::collections::HashMap<String, Vec<f32>> {
         let mut out = std::collections::HashMap::new();
         let Ok(conn) = self.conn() else { return out };
         if let Ok(mut stmt) = conn.prepare("SELECT memory_uuid, embedding FROM memory_gist_embeddings") {
@@ -1350,11 +1579,11 @@ impl DatabaseManager {
         // spring must not spend its time on this week's memories.
         let mut missing = self.ungisted_in_order().unwrap_or_default();
         missing.sort_by_key(|(_, _, at)| !window.contains(at));
-        if missing.is_empty() { return out; }
+        if missing.is_empty() || budget.is_zero() { return out; }
         let Ok(writing) = self.conn_waiting(FILL_LOCK_PATIENCE) else { return out };
         let started = std::time::Instant::now();
         for (id, gist, _) in missing {
-            if started.elapsed() > GIST_FILL_BUDGET { break; }
+            if started.elapsed() > budget { break; }
             let Ok(v) = backend.embed(&crate::embedding::gist_text(&gist)) else { break };
             if store_vector(&writing, GISTS, &id, &v, backend.name()).is_err() { break; }
             out.insert(id, v);
@@ -1422,7 +1651,7 @@ impl DatabaseManager {
               ORDER BY s.rowid DESC",
             usable_sql("e.embedding"), usable_sql("g.embedding")
         )).map_err(|e| format!("Query failed: {}", e))?;
-        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, text_at(row, 1)?, row.get::<_, String>(2)?)))
             .map_err(|e| format!("Query failed: {}", e))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
@@ -1463,7 +1692,7 @@ impl DatabaseManager {
             .map_err(|e| format!("Query failed: {}", e))?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            let body: String = row.get(4).map_err(|e| e.to_string())?;
+            let body = text_at(row, 4).map_err(|e| e.to_string())?;
             let n = crate::dig::names_in(names, &body);
             if n == 0 { continue; }
             let uuid: String = row.get(0).map_err(|e| e.to_string())?;
@@ -1471,7 +1700,7 @@ impl DatabaseManager {
             let display_parent = parent.filter(|p| p != &uuid);
             out.push((MemoryEntry {
                 memory_uuid: uuid,
-                gist: row.get(1).map_err(|e| e.to_string())?,
+                gist: text_at(row, 1).map_err(|e| e.to_string())?,
                 created_at: row.get(2).map_err(|e| e.to_string())?,
                 parent_uuid: display_parent, content: None, score: None,
                 images: Vec::new(),
@@ -1487,50 +1716,8 @@ impl DatabaseManager {
     /// Keyword search restricted to memories with no cached embedding — used
     /// by `semantic_search` to surface memories a backend outage left
     /// unembedded, so they degrade to keyword-findable rather than vanishing.
-    fn keyword_search_unembedded(&self, query: &str, window: &Window, limit: usize) -> Result<Vec<MemoryEntry>, String> {
-        let terms: Vec<&str> = query.split_whitespace().collect();
-        if terms.is_empty() { return Ok(Vec::new()); }
-
-        // What was kept, not the stored record (see keyword_search_in).
-        let text = "(COALESCE(json_extract(m.payload, '$.gist'), '') || char(10) ||
-                     COALESCE(json_extract(m.payload, '$.content'), ''))";
-        let where_clause = holds_any_sql(text, terms.len());
-        let limit_param = terms.len() + 1;
-        let (wcond, wparams) = window.sql("m.created_at", limit_param + 1);
-
-        let sql = format!(
-            "SELECT m.memory_uuid,
-                    {} as gist,
-                    m.created_at, m.parent_uuid
-             FROM memories m
-             LEFT JOIN memory_embeddings e ON e.memory_uuid = m.memory_uuid
-             WHERE NOT {} AND json_valid(m.payload) AND ({}) AND {}
-             ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?{}",
-            gist_sql("m.payload", 200), usable_sql("e.embedding"), where_clause, wcond, limit_param
-        );
-
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare(&sql).map_err(|e| format!("Query failed: {}", e))?;
-
-        let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = terms.iter()
-            .map(|t| Box::new(fold(t)) as Box<dyn rusqlite::types::ToSql>)
-            .collect();
-        params.push(Box::new(limit as i32));
-        params.extend(wparams.into_iter().map(|p| Box::new(p) as Box<dyn rusqlite::types::ToSql>));
-
-        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
-            let uuid: String = row.get(0)?;
-            let parent: Option<String> = row.get(3)?;
-            let display_parent = parent.filter(|p| p != &uuid);
-            Ok(MemoryEntry {
-                memory_uuid: uuid, gist: row.get(1)?, created_at: row.get(2)?,
-                parent_uuid: display_parent, content: None, score: None,
-                images: Vec::new(),
-                images_unavailable: 0, replies: 0,
-            })
-        }).map_err(|e| format!("Query failed: {}", e))?;
-
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    fn keyword_search_unembedded(&self, query: &str, window: &Window, limit: usize, known: &Spelt) -> Result<Vec<MemoryEntry>, String> {
+        self.holding_any(query, window, limit, known, true).map(|(entries, ..)| entries)
     }
 
     pub fn random(&self) -> Result<Option<MemoryEntry>, String> {
@@ -1552,7 +1739,7 @@ impl DatabaseManager {
                 let parent: Option<String> = row.get(3)?;
                 let display_parent = parent.filter(|p| p != &uuid);
                 Ok(MemoryEntry {
-                    memory_uuid: uuid, gist: row.get(1)?, created_at: row.get(2)?,
+                    memory_uuid: uuid, gist: text_at(row, 1)?, created_at: row.get(2)?,
                     parent_uuid: display_parent, content: None, score: None,
                     images: Vec::new(),
                     images_unavailable: 0, replies: 0,
@@ -1586,10 +1773,10 @@ impl DatabaseManager {
         let rows = stmt.query_map(rusqlite::params![limit as i64, words.saturating_add(1) as i64, before, from], |row| {
             let uuid: String = row.get(0)?;
             let parent: Option<String> = row.get(3)?;
-            let text: Option<String> = row.get(4)?;
+            let text = text_or_none(row, 4)?;
             Ok(MemoryEntry {
                 parent_uuid: parent.filter(|p| p != &uuid),
-                memory_uuid: uuid, gist: row.get(1)?, created_at: row.get(2)?,
+                memory_uuid: uuid, gist: text_at(row, 1)?, created_at: row.get(2)?,
                 content: text.map(|t| if t.chars().count() > words { t.chars().take(words).collect::<String>() + "…" } else { t }),
                 score: None, images: Vec::new(), images_unavailable: 0, replies: 0,
             })
@@ -1601,7 +1788,7 @@ impl DatabaseManager {
         let conn = self.conn()?;
         conn.query_row(
             &format!("SELECT {} FROM memories WHERE memory_uuid = ?1", content_sql("payload")),
-            rusqlite::params![uuid], |row| row.get::<_, Option<String>>(0),
+            rusqlite::params![uuid], |row| text_or_none(row, 0),
         ).optional().map(Option::flatten).map_err(|e| format!("Query failed: {}", e))
     }
 
@@ -1614,7 +1801,7 @@ impl DatabaseManager {
         let mut stmt = conn.prepare(&format!("SELECT {} FROM memories WHERE memory_uuid = ?1", content_sql("payload")))
             .map_err(|e| format!("Query failed: {}", e))?;
         for e in entries {
-            e.content = stmt.query_row([&e.memory_uuid], |row| row.get::<_, Option<String>>(0)).ok().flatten();
+            e.content = stmt.query_row([&e.memory_uuid], |row| text_or_none(row, 0)).ok().flatten();
         }
         Ok(())
     }
@@ -1764,10 +1951,10 @@ impl DatabaseManager {
         let rows = stmt.query_map(rusqlite::params![resolved, limit], |row| {
             Ok(MemoryEntry {
                 memory_uuid: row.get(0)?,
-                gist: row.get(1)?,
+                gist: text_at(row, 1)?,
                 created_at: row.get(2)?,
                 parent_uuid: row.get(3)?,
-                content: row.get(4)?,
+                content: text_or_none(row, 4)?,
                 score: None,
                 images: Vec::new(),
                 images_unavailable: 0, replies: 0,
@@ -1820,7 +2007,7 @@ impl DatabaseManager {
             let parent: Option<String> = row.get(3)?;
             let display_parent = parent.filter(|p| p != &uuid);
             Ok(MemoryEntry {
-                memory_uuid: uuid, gist: row.get(1)?, created_at: row.get(2)?,
+                memory_uuid: uuid, gist: text_at(row, 1)?, created_at: row.get(2)?,
                 parent_uuid: display_parent, content: None, score: None,
                 images: Vec::new(),
                 images_unavailable: 0, replies: 0,
@@ -1867,8 +2054,8 @@ impl DatabaseManager {
         while let Some(row) = rows.next().map_err(|e| e.to_string())? {
             let uuid: String = row.get(0).map_err(|e| e.to_string())?;
             let created_at: String = row.get(1).map_err(|e| e.to_string())?;
-            let gist: Option<String> = row.get(2).map_err(|e| e.to_string())?;
-            let content: Option<String> = row.get(3).map_err(|e| e.to_string())?;
+            let gist = text_or_none(row, 2).map_err(|e| e.to_string())?;
+            let content = text_or_none(row, 3).map_err(|e| e.to_string())?;
             let body = match (gist, content) {
                 (Some(g), Some(c)) => format!("{g}\n{c}"),
                 (g, c) => g.or(c).unwrap_or_default(),
@@ -1958,15 +2145,16 @@ impl DatabaseManager {
 
     pub fn get_cached_embeddings(&self) -> Result<Vec<crate::embedding::CachedEmbedding>, String> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT e.memory_uuid,
                     COALESCE(CASE WHEN json_valid(s.payload) THEN CAST(COALESCE(json_extract(s.payload, '$.gist'),
                              substr(json_extract(s.payload, '$.content'), 1, 120)) AS TEXT) END,
                              substr(s.payload, 1, 120), ''),
-                    s.created_at, e.embedding
+                    s.created_at, e.embedding,
+                    length(CAST(trim({}, ' ' || char(9, 10, 13)) AS BLOB))
              FROM memory_embeddings e
-             JOIN memories s ON s.memory_uuid = e.memory_uuid"
-        ).map_err(|e| format!("Query failed: {}", e))?;
+             JOIN memories s ON s.memory_uuid = e.memory_uuid", embedded_sql("s.payload")
+        )).map_err(|e| format!("Query failed: {}", e))?;
 
         let rows = stmt.query_map([], |row| {
             // Read as whatever it is: a vector stored as text is passed over as one of
@@ -1978,8 +2166,9 @@ impl DatabaseManager {
             let uuid: String = row.get(0)?;
             match crate::embedding::blob_to_embedding(blob) {
                 Ok(embedding) => Ok(Some(crate::embedding::CachedEmbedding {
-                    memory_uuid: uuid, gist: row.get(1)?,
+                    memory_uuid: uuid, gist: text_at(row, 1)?,
                     created_at: row.get(2)?, embedding,
+                    bytes: row.get::<_, i64>(4)?.max(0) as usize,
                 })),
                 Err(e) => {
                     eprintln!("[geniuz] Skipping corrupted embedding for {}: {}", uuid.chars().take(8).collect::<String>(), e);
@@ -1996,21 +2185,14 @@ impl DatabaseManager {
     pub fn unembedded_memories(&self) -> Result<Vec<(String, String)>, String> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(&format!(
-            // What to embed: the content, else the gist, else the stored record itself.
-            // Older writers kept structured events with neither, and those must not be
-            // counted as unembedded forever while backfill passes them by.
-            "SELECT s.memory_uuid,
-                    COALESCE(CASE WHEN json_valid(s.payload) THEN COALESCE(
-                                 NULLIF(CAST(json_extract(s.payload, '$.content') AS TEXT), ''),
-                                 NULLIF(CAST(json_extract(s.payload, '$.gist') AS TEXT), '')) END,
-                             s.payload)
+            "SELECT s.memory_uuid, {}
              FROM memories s
              LEFT JOIN memory_embeddings e ON e.memory_uuid = s.memory_uuid
-             WHERE NOT {} ORDER BY s.rowid DESC", usable_sql("e.embedding")
+             WHERE NOT {} ORDER BY s.rowid DESC", embedded_sql("s.payload"), usable_sql("e.embedding")
         )).map_err(|e| format!("Query failed: {}", e))?;
 
         let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((row.get::<_, String>(0)?, text_at(row, 1)?))
         }).map_err(|e| format!("Query failed: {}", e))?;
 
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
@@ -2375,7 +2557,7 @@ impl DatabaseManager {
                        WHERE parent_uuid = ?1 AND memory_uuid <> ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1"),
             [memory_uuid],
             |row| Ok(MemoryEntry {
-                memory_uuid: row.get(0)?, gist: row.get(1)?, created_at: row.get(2)?,
+                memory_uuid: row.get(0)?, gist: text_at(row, 1)?, created_at: row.get(2)?,
                 parent_uuid: Some(memory_uuid.to_string()), content: None, score: None,
                 images: Vec::new(), images_unavailable: 0, replies: 0,
             }),
@@ -3111,7 +3293,7 @@ mod tests {
             .unwrap();
         db.keep_with_backend("authentication flow unembedded", "authentication flow unembedded", None, Some(&FailingBackend))
             .unwrap();
-        let hits = db.keyword_search_unembedded("authentication", &Window::all(), 10).unwrap();
+        let hits = db.keyword_search_unembedded("authentication", &Window::all(), 10, &Spelt::default()).unwrap();
         assert_eq!(hits.len(), 1, "only the unembedded memory should surface here");
         assert!(hits[0].gist.contains("unembedded"));
     }
@@ -3283,7 +3465,7 @@ mod tests {
         db.keep_with_backend("Über den Wolken", "Über den Wolken", None, Some(&FailingBackend)).unwrap();
         db.keep_with_backend("Москва слезам не верит", "Москва", None, Some(&FailingBackend)).unwrap();
         db.keep_with_backend("Élan vital", "Élan vital", None, Some(&MockBackend)).unwrap();
-        let found = |q: &str| db.keyword_search_unembedded(q, &Window::all(), 10).unwrap().len();
+        let found = |q: &str| db.keyword_search_unembedded(q, &Window::all(), 10, &Spelt::default()).unwrap().len();
         assert_eq!(found("über"), 1);
         assert_eq!(found("МОСКВА über"), 2);
         assert_eq!(found("élan"), 0, "that one has its vector, and is found by meaning");
@@ -3401,28 +3583,6 @@ mod tests {
         db.fill_words(&mut page).unwrap();
         assert_eq!(page[0].content, None);
         assert!(page[1].content.is_some());
-    }
-
-    /// The function the queries call: any of the words, each as it is.
-    #[test]
-    fn holds_any_takes_each_word_as_it_is() {
-        let (db, _dir) = fresh_db();
-        let conn = db.conn().unwrap();
-        let ask = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, bool>(0)).unwrap();
-        assert!(ask("SELECT holds_any('Über den Wolken', 'über')"));
-        assert!(ask("SELECT holds_any('Über den Wolken', 'nothing', 'wolken')"));
-        assert!(!ask("SELECT holds_any('Über den Wolken', 'nothing', 'either')"));
-        // The words come folded; one that isn't is simply not found.
-        assert!(!ask("SELECT holds_any('Über den Wolken', 'ÜBER')"));
-        // No wildcards: a percent sign or an underscore is itself.
-        assert!(!ask("SELECT holds_any('fifty off', '%')"));
-        assert!(!ask("SELECT holds_any('fifty off', 'f_fty')"));
-        assert!(ask("SELECT holds_any('50% off', '50%')"));
-        // Nothing there holds nothing, and is held by nothing.
-        assert!(!ask("SELECT holds_any(NULL, 'x')"));
-        assert!(!ask("SELECT holds_any('x', NULL)"));
-        assert!(!ask("SELECT holds_any('x')"));
-        assert!(!ask("SELECT holds_any()"));
     }
 
     #[test]
@@ -4471,7 +4631,7 @@ mod tests {
         db.fill_in(&Long, std::time::Duration::MAX);
         db.search("harbor", &Window::all(), 5, Some(&MockBackend)).unwrap();
         db.conn().unwrap().execute("DELETE FROM memory_gist_embeddings", []).unwrap();
-        db.gist_vectors(&Long, &Window::all());
+        db.gist_vectors(&Long, &Window::all(), GIST_FILL_BUDGET);
         let wrong: i64 = db.conn().unwrap().query_row("SELECT (SELECT count(*) FROM memory_embeddings WHERE length(embedding) <> 1536)
             + (SELECT count(*) FROM memory_gist_embeddings WHERE length(embedding) <> 1536)", [], |r| r.get(0)).unwrap();
         assert_eq!(wrong, 0);
@@ -4525,6 +4685,330 @@ mod tests {
             assert_eq!(db.unembedded_count().unwrap(), 0);
             assert!(db.ungisted_memories().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn a_word_without_its_accents_is_typed_in_two_ways() {
+        let both = |t: &str| without_accents(&fold(t));
+        for (text, bare, double) in [
+            ("Mülltonnen", "mulltonnen", "muelltonnen"), ("Größe", "grosse", "groesse"), ("Rødgrød", "rodgrod", "roedgroed"),
+            ("Skärgårdsbåten", "skargardsbaten", "skaergaardsbaaten"), ("Færgen", "faergen", "faergen"), ("cœur", "coeur", "coeur"),
+            ("Łóżko źle", "lozko zle", "lozko zle"), ("piñón", "pinon", "pinon"), ("Đà Nẵng", "da nang", "da nang"),
+            ("e\u{301}lan", "elan", "elan"), ("Οδός", "οδοσ", "οδοσ"), ("Ёлка", "елка", "елка"), ("plain text", "plain text", "plain text"),
+        ] {
+            assert_eq!(both(text), (bare.to_string(), double.to_string()), "{text}");
+        }
+        // Another letter, not the same one with something left out.
+        for text in ["йод", "が", "한국", "हिंदी", "עִבְרִית", "東京"] {
+            assert_eq!(both(text).0, fold(text), "{text}");
+        }
+    }
+
+    /// With every text equally far in meaning, the words alone decide.
+    #[test]
+    fn a_word_is_found_with_or_without_its_accents_and_as_typed_first() {
+        let (db, _dir) = fresh_db();
+        for (gist, text) in [("bins", "Mülltonnen am Dienstag"), ("key", "Schluessel beim Nachbarn"), ("nice", "ein schöner Abend, schön war es"),
+                             ("already", "schon wieder Regen"), ("mac", "le the\u{301}a\u{302}tre municipal"), ("rest", "Lampe gekauft")] {
+            db.keep_with_backend(text, gist, None, Some(&MockBackend)).unwrap();
+        }
+        let first = |q: &str| db.semantic_search_with(q, &Window::all(), 6, Some(&MockBackend)).unwrap()[0].gist.clone();
+        for (q, gist) in [("Mülltonnen", "bins"), ("Muelltonnen", "bins"), ("mulltonnen", "bins"), ("Schlüssel", "key"),
+                          ("theatre", "mac"), ("théâtre", "mac"), ("schön", "nice"), ("schon", "already")] {
+            assert_eq!(first(q), gist, "{q}");
+        }
+        // The one with other accents still comes before what has nothing of it.
+        let both = db.semantic_search_with("schon", &Window::all(), 6, Some(&MockBackend)).unwrap();
+        assert_eq!(both[1].gist, "nice");
+        assert!(both[0].score > both[1].score && both[1].score > both[2].score);
+        // By words alone, too: as typed where there is one, and otherwise without accents.
+        let words = |q: &str| db.keyword_search(q, 6).unwrap().into_iter().map(|e| e.gist).collect::<Vec<_>>();
+        assert_eq!(words("muelltonnen"), ["bins"]);
+        assert_eq!(words("Mulltonnen"), ["bins"]);
+        assert_eq!(words("schon"), ["already", "nice"]);
+        assert!(words("nirgends").is_empty());
+        // --grep promises the word as it was typed.
+        let grep = |t: &str| db.grep_in(&crate::dig::Terms::parse(&[t]).unwrap(), &Window::all(), None, 9).unwrap().lines;
+        assert_eq!((grep("Mülltonnen"), grep("Mulltonnen")), (1, 0));
+    }
+
+    /// Words a letter apart are two words. Guessing that one was a slip for the other brought
+    /// up the house for the horse, and on 1,474 recorded questions gained nothing (27 Dec 2026).
+    #[test]
+    fn a_word_is_not_taken_for_one_that_is_like_it() {
+        let (db, _dir) = fresh_db();
+        for (gist, text) in [("teeth", "the dentist moved to Tuesday"), ("bins", "die Mülltonnen stehen draußen"), ("farm", "the horse needs new shoes"), ("lamp", "a lamp for the hallway")] {
+            db.keep_with_backend(text, gist, None, Some(&MockBackend)).unwrap();
+        }
+        let held = |q: &str| db.word_cover(q, &Window::all(), &Spelt::default()).unwrap().0.len();
+        for q in ["dentist", "mulltonnen", "muelltonnen", "horse"] { assert_eq!(held(q), 1, "{q}"); }
+        for q in ["house", "dentsit", "Mulltonen", "horses"] { assert_eq!(held(q), 0, "{q}"); }
+    }
+
+    /// Every text the same distance from every question, so only the words tell.
+    struct Even;
+    impl crate::embedding::EmbeddingBackend for Even {
+        fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
+            let mut v = vec![0.0; MOCK_DIM];
+            if text.starts_with("? ") { v[0] = 1.0 } else { (v[0], v[1]) = (0.2, 0.96f32.sqrt()) }
+            Ok(v)
+        }
+        fn name(&self) -> &str { "even" }
+    }
+
+    #[test]
+    fn a_short_note_that_answers_is_not_said_to_be_far() {
+        /// "gym at 7" for "exercise", as the built-in model has them.
+        struct Gym;
+        impl crate::embedding::EmbeddingBackend for Gym {
+            fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
+                let cos = if text == "gym at 7" { 0.52f32 } else if text == "exercise" { 1.0 } else { 0.1 };
+                let mut v = vec![0.0; MOCK_DIM];
+                (v[0], v[1]) = (cos, (1.0 - cos * cos).sqrt());
+                Ok(v)
+            }
+            fn name(&self) -> &str { "gym" }
+        }
+        let (db, _dir) = fresh_db();
+        for t in ["gym at 7", "rent is due on Friday", "call the bank tomorrow", "the car needs new tyres", "books to take back"] {
+            db.keep_with_backend(t, t, None, Some(&Gym)).unwrap();
+        }
+        let found = db.search("exercise", &Window::all(), 5, Some(&Gym)).unwrap();
+        assert_eq!(found.entries[0].gist, "gym at 7");
+        assert!((found.entries[0].score.unwrap() - 0.52).abs() < 1e-4 && !found.none_close, "nothing is taken off where nothing holds the word");
+        // By its gist alone, too, and when others stand before it on a short page.
+        let (db, _dir) = fresh_db();
+        for i in 0..5 { let t = format!("something else entirely {i}"); db.keep_with_backend(&t, &t, None, Some(&Gym)).unwrap(); }
+        db.keep_with_backend("a long body about something else", "gym at 7", None, Some(&Gym)).unwrap();
+        assert!(!db.search("exercise", &Window::all(), 5, Some(&Gym)).unwrap().none_close);
+    }
+
+    /// Lower in the list is not far: what a short note loses for standing in the way of
+    /// another doesn't count when it is asked whether anything is close, on the page or
+    /// below it.
+    #[test]
+    fn a_short_note_put_lower_still_counts_as_near() {
+        struct Page;
+        impl crate::embedding::EmbeddingBackend for Page {
+            fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
+                let cos = if text == "oil change" { 0.4f32 } else if text == "schon" { 1.0 } else { 0.0 };
+                let mut v = vec![0.0; MOCK_DIM];
+                (v[0], v[1]) = (cos, (1.0 - cos * cos).sqrt());
+                Ok(v)
+            }
+            fn name(&self) -> &str { "page" }
+        }
+        let (db, _dir) = fresh_db();
+        for t in ["ein schöner Abend war schön", "a longer note", "another longer note", "one more longer note"] { db.keep_with_backend(t, t, None, Some(&Page)).unwrap(); }
+        // Held as typed in another folder, so what is held here counts for half.
+        let known = Spelt { typed: ["schon".to_string()].into(), ..Spelt::default() };
+        let search = |limit| db.search_knowing("schon", &Window::all(), limit, Some(&Page), None, &known).unwrap();
+        assert!(search(5).none_close, "0.25 is far");
+        db.keep_with_backend("oil change", "oil change", None, Some(&Page)).unwrap();
+        let found = search(5);
+        assert_eq!(found.entries[1].gist, "oil change");
+        assert!((found.entries[1].score.unwrap() - 0.249).abs() < 1e-4 && !found.none_close);
+        assert!(search(1).entries[0].gist.starts_with("ein") && !search(1).none_close, "below the page");
+    }
+
+    #[test]
+    fn a_word_as_typed_is_not_made_common_by_its_like() {
+        let (db, _dir) = fresh_db();
+        for i in 0..3 { for w in ["fordern", "fördern"] { let t = format!("wir {w} es {i}"); db.keep_with_backend(&t, &t, None, Some(&Even)).unwrap(); } }
+        for i in 0..4 { let t = format!("Lampe Nummer {i}"); db.keep_with_backend(&t, &t, None, Some(&Even)).unwrap(); }
+        for w in ["fordern", "fördern"] {
+            let found = db.search(&format!("? {w}"), &Window::all(), 10, Some(&Even)).unwrap();
+            assert!(found.entries[..3].iter().all(|e| e.gist.contains(w) && (e.score.unwrap() - 0.6).abs() < 1e-4), "{w}");
+            assert!((found.entries[3].score.unwrap() - 0.4).abs() < 1e-4 && !found.entries[3].gist.contains("Lampe"), "{w}: its like comes next");
+        }
+        // Held in one memory both ways, it is held as typed.
+        db.keep_with_backend("schön und schon", "both", None, Some(&Even)).unwrap();
+        let (cover, spelt) = db.word_cover("schon", &Window::all(), &Spelt::default()).unwrap();
+        assert_eq!(cover.into_values().collect::<Vec<_>>(), [1.0]);
+        assert!(spelt.typed.contains("schon") && spelt.other_accents.is_empty());
+    }
+
+    #[test]
+    fn words_alone_find_each_word_with_other_accents_where_nothing_holds_it_as_typed() {
+        let (db, _dir) = fresh_db();
+        for (t, g) in [("wann kommt der Zug", "train"), ("die Mülltonnen stehen draußen", "bins"), ("schon spät", "late"), ("schöner Tag", "day")] {
+            db.keep_with_backend(t, g, None, Some(&MockBackend)).unwrap();
+        }
+        let found = |q: &str| { let mut g: Vec<String> = db.keyword_search(q, 9).unwrap().into_iter().map(|e| e.gist).collect(); g.sort(); g };
+        assert_eq!(found("wann Mulltonnen"), ["bins", "train"]);
+        assert_eq!(found("\u{301}"), Vec::<String>::new(), "a lone accent is held by nothing");
+        assert_eq!(db.keyword_search("schon", 9).unwrap().into_iter().map(|e| e.gist).collect::<Vec<_>>(), ["late", "day"], "as typed first, whichever is newer");
+        // One that waits for its vector is found so too, in a folder that has some.
+        db.keep_with_backend("der Schlüssel liegt im Büro", "key", None, Some(&FailingBackend)).unwrap();
+        for q in ["Schlüssel", "schluessel", "schlussel"] {
+            let hits = db.search_filling(q, &Window::all(), 9, Some(&MockBackend), std::time::Duration::ZERO).unwrap().entries;
+            assert!(hits.iter().any(|e| e.gist == "key" && e.score.is_none()), "{q}");
+        }
+    }
+
+    /// "à" without its accent is a letter nearly every memory has, and "für" is in "further":
+    /// newer notes with those pushed the one that was asked for off the page.
+    #[test]
+    fn a_short_word_without_its_accents_finds_only_itself() {
+        let (db, _dir) = fresh_db();
+        db.keep_words("Hotel in Paris booked for May.", "Paris trip", None, &[]).unwrap();
+        db.keep_words("ein Kuchen fur Anna", "cake", None, &[]).unwrap();
+        for i in 0..30 { db.keep_words(&format!("Standup {i}, no further news, calm"), "standup", None, &[]).unwrap(); }
+        let found = |q: &str| db.keyword_search(q, 5).unwrap().into_iter().map(|e| e.gist).collect::<Vec<_>>();
+        assert_eq!(found("voyage à Paris"), ["Paris trip"]);
+        assert_eq!(found("für"), ["cake"]);
+        assert!(found("è").is_empty());
+    }
+
+    #[test]
+    fn a_page_found_by_words_is_the_newest_that_hold_them_and_no_longer_than_asked() {
+        let (db, _dir) = fresh_db();
+        for (t, g) in [("schon spät", "typed 1"), ("Mülltonnen raus", "other 1"), ("schon wieder", "typed 2"), ("Mülltonnen rein", "other 2"), ("schon gut", "typed 3")] {
+            db.keep_with_backend(t, g, None, Some(&MockBackend)).unwrap();
+        }
+        let found = |q: &str, n: usize| db.keyword_search(q, n).unwrap().into_iter().map(|e| e.gist).collect::<Vec<_>>();
+        assert_eq!(found("schon", 2), ["typed 3", "typed 2"]);
+        assert_eq!(found("schon nirgends", 2), ["typed 3", "typed 2"], "a word nothing holds makes the page no longer");
+        // What is found with other accents doesn't fill the page before a later memory shows
+        // that the word is held as typed after all.
+        db.keep_with_backend("Mülltonnen, noch mehr", "other 3", None, Some(&MockBackend)).unwrap();
+        assert_eq!(found("mulltonnen", 2), ["other 3", "other 2"]);
+        db.conn().unwrap().execute("INSERT INTO memories (memory_uuid, payload, created_at) VALUES (?1, ?2, '2001-01-01 00:00:00')",
+            ["a".repeat(36), r#"{"gist":"as typed","content":"Mulltonnen so geschrieben"}"#.to_string()]).unwrap();
+        db.conn().unwrap().execute("INSERT INTO memories (memory_uuid, payload, created_at) VALUES (?1, ?2, '2000-01-01 00:00:00')",
+            ["b".repeat(36), r#"{"gist":"typed before","content":"Mulltonnen"}"#.to_string()]).unwrap();
+        assert_eq!(found("mulltonnen", 2), ["as typed", "typed before"]);
+        assert_eq!(found("mulltonnen schon", 1), ["typed 3"]);
+        let known = Spelt { typed: ["mulltonnen".to_string()].into(), ..Spelt::default() };
+        let (fresh, _dir) = fresh_db();
+        fresh.keep_with_backend("Mülltonnen raus", "bins", None, Some(&MockBackend)).unwrap();
+        assert!(fresh.keyword_search_knowing("mulltonnen", &Window::all(), 5, &known).unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn a_waiting_memory_is_not_guessed_at_when_the_word_is_held_as_typed() {
+        let (db, _dir) = fresh_db();
+        db.keep_with_backend("schöne Grüße", "waits", None, Some(&FailingBackend)).unwrap();
+        db.keep_with_backend("eine Lampe", "lamp", None, Some(&MockBackend)).unwrap();
+        let waits = |known: &Spelt| db.search_knowing("schone", &Window::all(), 5, Some(&MockBackend), None, known).unwrap()
+            .entries.iter().any(|e| e.gist == "waits");
+        assert!(waits(&Spelt::default()));
+        assert!(!waits(&Spelt { typed: ["schone".to_string()].into(), ..Spelt::default() }), "another folder holds it");
+        db.keep_with_backend("ich schone mich", "rest", None, Some(&MockBackend)).unwrap();
+        assert!(!waits(&Spelt::default()), "this folder holds it");
+    }
+
+    /// A search of many folders comes to the last of them with no time left for bodies.
+    /// Their gists are still made, or the same folders would go without for good; asked
+    /// again for the spelling, a folder makes nothing more.
+    #[test]
+    fn a_folder_reached_late_still_gets_its_gists_and_one_asked_again_does_not() {
+        for (fill, left) in [(Some(std::time::Duration::ZERO), 0), (None, 1)] {
+            let (db, _dir) = fresh_db();
+            db.keep_with_backend("the bins go out on Tuesday", "bins", None, Some(&MockBackend)).unwrap();
+            db.conn().unwrap().execute("DELETE FROM memory_gist_embeddings", []).unwrap();
+            assert_eq!(db.ungisted_memories().unwrap().len(), 1);
+            db.search_knowing("bins", &Window::all(), 5, Some(&MockBackend), fill, &Spelt::default()).unwrap();
+            assert_eq!(db.ungisted_memories().unwrap().len(), left);
+        }
+    }
+
+    #[test]
+    fn folders_that_took_a_word_for_another_are_asked_again_and_never_for_less() {
+        let spelt = |typed: &[&str], other: &[&str]| {
+            let set = |w: &[&str]| w.iter().map(|w| w.to_string()).collect();
+            Spelt { typed: set(typed), other_accents: set(other) }
+        };
+        let run = |spelt: Vec<Spelt>, by_words: bool| {
+            let mut found: Vec<(usize, Searched)> = spelt.into_iter().enumerate().map(|(i, spelt)| (i, Searched { spelt, ..Searched::default() })).collect();
+            let asked = std::cell::RefCell::new(Vec::new());
+            spelt_alike(&mut found, |&i, _| { asked.borrow_mut().push(i); Ok(Searched { none_close: true, by_words, ..Searched::default() }) });
+            (asked.into_inner(), found.iter().map(|(_, s)| s.none_close).collect::<Vec<_>>())
+        };
+        assert_eq!(run(vec![spelt(&["schon"], &[]), spelt(&[], &["schon"]), spelt(&[], &[])], false), (vec![1], vec![false, true, false]));
+        assert_eq!(run(vec![spelt(&[], &["schon"]), spelt(&["schon"], &[])], false).0, [0]);
+        assert!(run(vec![spelt(&[], &["a"]), spelt(&[], &["a"])], false).0.is_empty(), "nobody holds it as typed");
+        assert_eq!(run(vec![spelt(&["schon"], &[]), spelt(&[], &["schon"])], true).1, [false, false], "one by meaning is not given up for words");
+    }
+
+    #[test]
+    fn a_whole_page_is_a_question_too() {
+        let (db, _dir) = fresh_db();
+        db.keep_with_backend("the bins go out", "bins", None, Some(&MockBackend)).unwrap();
+        let page: String = (0..40_000).map(|i| format!("wörd{i} ")).collect();
+        assert!(db.keyword_search(&page, 9).unwrap().is_empty());
+        assert_eq!(db.keyword_search(&(page + "bins"), 9).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_short_text_is_measured_as_it_was_embedded_and_no_record_ends_the_search() {
+        let (db, _dir) = fresh_db();
+        let conn = db.conn().unwrap();
+        for (id, payload) in [("a", r#"{"gist":"","event":"deployed the new site to production"}"#), ("b", "not a record at all"), ("c", r#"{"gist":"milk","content":""}"#),
+                              ("d", "{}"), ("e", r#"{"gist":"lone \ud800 half","content":"dentist on Tuesday \ud83d"}"#), ("f", r#"{"content":"\n  oké \t"}"#), ("g", "[1]"), ("h", "null")] {
+            let id = &format!("{id}{}", "0".repeat(35));
+            conn.execute("INSERT INTO memories (memory_uuid, payload, created_at) VALUES (?1, ?2, '2026-12-01T00:00:00Z')", [id.as_str(), payload]).unwrap();
+            store_vector(&conn, WORDS, id, &crate::embedding::EmbeddingBackend::embed(&Even, id).unwrap(), "even").unwrap();
+        }
+        let bytes: std::collections::HashMap<String, usize> = db.get_cached_embeddings().unwrap().into_iter().map(|c| (c.memory_uuid[..1].to_string(), c.bytes)).collect();
+        assert_eq!((bytes["a"], bytes["b"], bytes["c"], bytes["d"], bytes["f"]), (57, 19, 4, 2, 4));
+        assert_eq!(db.search("? dentist", &Window::all(), 20, Some(&Even)).unwrap().entries[0].memory_uuid[..1], *"e");
+        assert_eq!(db.keyword_search("dentist", 9).unwrap().len(), 1);
+        for q in ["? call Tuesday", "? \"dentist\"", "? call Müller"] { db.search(q, &Window::all(), 20, Some(&Even)).unwrap(); }
+        assert_eq!(db.recent_in(&Window::all(), 20).unwrap().len(), 8);
+        assert_eq!(db.newest_with_words(20, None, None, 99).unwrap().len(), 8);
+        let grep = |t: &str| db.grep_in(&crate::dig::Terms::parse(&[t]).unwrap(), &Window::all(), None, 9).unwrap().lines;
+        assert_eq!((grep("Tuesday"), grep("lone"), grep("None")), (1, 1, 0));
+        assert!(db.ungisted_memories().is_ok() && db.newest_with_words(20, None, None, 9).unwrap().iter().any(|e| e.content.is_none()));
+    }
+
+    /// A note of a word lies near every question of a word. It must not come before the one
+    /// that holds the word, and steps back for nothing else.
+    #[test]
+    fn a_note_of_a_word_steps_back_only_for_one_that_holds_the_word_asked() {
+        /// The short texts are far nearer to any question than the others are.
+        struct Hub;
+        impl crate::embedding::EmbeddingBackend for Hub {
+            fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
+                let cos = match text.trim() { "ok" | "買う牛乳" | "11 letters." | "exactly 11." | "exactly 12.." => 0.9f32, "far" => -0.5, t if t.contains("dentist on") => 0.5, t if t.contains("body") => 0.1, _ => 1.0 };
+                let mut v = vec![0.0; MOCK_DIM];
+                (v[0], v[1]) = (cos, (1.0 - cos * cos).sqrt());
+                Ok(v)
+            }
+            fn name(&self) -> &str { "hub" }
+        }
+        let (db, _dir) = fresh_db();
+        let keep = |text: &str, gist: &str| { db.keep_with_backend(text, gist, None, Some(&Hub)).unwrap(); };
+        let found = |q: &str| db.search(q, &Window::all(), 20, Some(&Hub)).unwrap().entries;
+        let score = |q: &str, gist: &str| found(q).into_iter().find(|e| e.gist == gist).unwrap().score.unwrap();
+        let about = |x: f32, y: f32| assert!((x - y).abs() < 1e-4, "{x} is not {y}");
+        keep("  ok\n", "ok");
+        keep("far", "far");
+        keep("the dentist on Tuesday", "the dentist on Tuesday");
+        for q in ["dentist", "Dentist?"] {
+            assert_eq!(found(q)[0].gist, "the dentist on Tuesday", "{q}");
+            about(score(q, "ok"), 0.749);
+        }
+        about(score("dentist", "far"), -0.5);
+        // Behind the one that holds the word, and still before those that don't.
+        keep("a body with nothing of it", "body");
+        assert_eq!(found("dentist").iter().map(|e| e.gist.as_str()).collect::<Vec<_>>()[..3], ["the dentist on Tuesday", "ok", "body"]);
+        // The one that holds the word itself stays where it is, before a nearer one that doesn't.
+        assert_eq!(found("ok")[0].gist, "ok");
+        about(score("ok?", "ok"), 0.95);
+        // One word is one as they are compared, not as they are spaced.
+        about(score("the_dentist", "ok"), 0.9);
+        // Where nothing holds the word, or more is asked, the short one may be the answer.
+        for q in ["teeth", "when is the dentist appointment"] { about(score(q, "ok"), 0.9); }
+        // Short is the whole memory, not its title, nor a line under a longer title.
+        keep("a body that says a good deal more", "11 letters.");
+        about(score("dentist", "11 letters."), 0.9);
+        keep("ok", "a title that says more than its body");
+        about(score("dentist", "a title that says more than its body"), 0.9);
+        keep("exactly 11.", "exactly 11.");
+        about(score("dentist", "exactly 11."), 0.749);
+        // Twelve bytes are enough, however few characters.
+        for t in ["買う牛乳", "exactly 12.."] { keep(t, t); about(score("dentist", t), 0.9); }
     }
 
     /// A vector another program stored as text, even of the right length, is one search
@@ -4612,16 +5096,16 @@ mod tests {
         let rare = db.keep_with_backend("the tailscale login expired", "ops", None, Some(&MockBackend)).unwrap().uuid;
         // "the" and "report" are in more than half the folder and say nothing;
         // "about" is in no memory, so holding "tailscale" is not holding everything.
-        let hits = db.word_cover("the report about tailscale", &Window::all()).unwrap();
+        let hits = db.word_cover("the report about tailscale", &Window::all(), &Spelt::default()).unwrap().0;
         assert_eq!(hits.len(), 1);
         let (id, held) = hits.iter().next().unwrap();
         assert!(id.starts_with(&rare));
         assert!(*held > 0.0 && *held < 1.0, "{held}");
-        assert_eq!(db.word_cover("tailscale", &Window::all()).unwrap().values().next().copied(), Some(1.0));
-        assert!(db.word_cover("zebra", &Window::all()).unwrap().is_empty());
+        assert_eq!(db.word_cover("tailscale", &Window::all(), &Spelt::default()).unwrap().0.values().next().copied(), Some(1.0));
+        assert!(db.word_cover("zebra", &Window::all(), &Spelt::default()).unwrap().0.is_empty());
         // In whichever capitals, as word search has it.
         db.keep_with_backend("the road is closed", "Hauptstraße", None, Some(&MockBackend)).unwrap();
-        assert_eq!(db.word_cover("HAUPTSTRASSE", &Window::all()).unwrap().len(), 1);
+        assert_eq!(db.word_cover("HAUPTSTRASSE", &Window::all(), &Spelt::default()).unwrap().0.len(), 1);
     }
 
     #[test]
