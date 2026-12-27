@@ -1636,7 +1636,7 @@ dependencies = [
 
 [[package]]
 name = "geniuz"
-version = "5.4.3"
+version = "5.5.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1663,7 +1663,7 @@ dependencies = [
 
 [[package]]
 name = "geniuz-dashboard"
-version = "5.4.3"
+version = "5.5.0"
 dependencies = [
  "chrono",
  "geniuz",

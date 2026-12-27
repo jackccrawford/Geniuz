@@ -56,6 +56,11 @@ pub struct Settings {
     #[serde(default)]
     pub autocorrect: bool,
 
+    /// Whether the window opens on the page and the folder it was closed on. Off, it opens
+    /// on Lately.
+    #[serde(default = "default_open_where_left")]
+    pub open_where_left: bool,
+
     /// Fields this version doesn't know (written by another app or a newer
     /// version), kept as they were so saving never drops them.
     #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
@@ -104,9 +109,14 @@ impl Default for Settings {
             update_check_frequency: UpdateFrequency::default(),
             recent_memories_count: default_recent_memories_count(),
             autocorrect: false,
+            open_where_left: default_open_where_left(),
             extra: serde_json::Map::new(),
         }
     }
+}
+
+fn default_open_where_left() -> bool {
+    true
 }
 
 fn default_version() -> u32 {
@@ -236,6 +246,11 @@ impl Settings {
                 self.autocorrect = v;
                 Ok(v.to_string())
             }
+            "open_where_left" => {
+                let v = parse_bool(value)?;
+                self.open_where_left = v;
+                Ok(v.to_string())
+            }
             _ => Err(format!("unknown setting '{}'", key)),
         }
     }
@@ -248,6 +263,7 @@ impl Settings {
             "update_check_frequency" => Ok(self.update_check_frequency.as_str().to_string()),
             "recent_memories_count" => Ok(self.recent_memories_count.to_string()),
             "autocorrect" => Ok(self.autocorrect.to_string()),
+            "open_where_left" => Ok(self.open_where_left.to_string()),
             _ => Err(format!("unknown setting '{}'", key)),
         }
     }
@@ -256,12 +272,13 @@ impl Settings {
     /// helpful for debugging.
     pub fn list(&self) -> String {
         format!(
-            "launch_at_login = {}\nautoupdate_enabled = {}\nupdate_check_frequency = {}\nrecent_memories_count = {}\nautocorrect = {}",
+            "launch_at_login = {}\nautoupdate_enabled = {}\nupdate_check_frequency = {}\nrecent_memories_count = {}\nautocorrect = {}\nopen_where_left = {}",
             self.launch_at_login,
             self.autoupdate_enabled,
             self.update_check_frequency.as_str(),
             self.recent_memories_count,
             self.autocorrect,
+            self.open_where_left,
         )
     }
 }
@@ -403,7 +420,7 @@ mod tests {
     #[test]
     fn list_shows_every_setting() {
         let out = Settings::default().list();
-        for key in ["launch_at_login", "autoupdate_enabled", "update_check_frequency", "recent_memories_count", "autocorrect"] {
+        for key in ["launch_at_login", "autoupdate_enabled", "update_check_frequency", "recent_memories_count", "autocorrect", "open_where_left"] {
             assert!(out.contains(key), "{key} missing from:\n{out}");
         }
     }

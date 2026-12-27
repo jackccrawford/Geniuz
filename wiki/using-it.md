@@ -44,7 +44,7 @@ Over MCP there are five tools. The server also explains to a connecting AI when 
 
 | Tool | What it does |
 |---|---|
-| `recall` | Finds memories by meaning and by their words. With no query it shows the newest. An address in the query opens that memory, and `open` takes up to 50 addresses and returns each memory in full, whichever folders they are in, in one call |
+| `recall` | Finds memories by meaning and by their words. With no query it shows a folder's newest. An address in the query opens that memory, and `open` takes up to 50 addresses and returns each memory in full, whichever folders they are in, in one call |
 | `keep` | Saves a memory. It names its folder, its gist and its content every time, and can name a thread and up to five images |
 | `folders` | Lists the folders with their descriptions. `name` reads one in full, and `create` makes a new one |
 | `story` | Returns the method for telling the story of a topic from the memories: what happened, in order, what was decided and why, what changed along the way, and what is still open, each fact traced to its memory. The AI then does the reading |
@@ -82,9 +82,9 @@ geniuz image -f Work 1B2C3D4E -o shot.webp
 
 geniuz dashboard
 geniuz capture -f Docs ./docs/
-geniuz backfill
-geniuz status
-geniuz watch
+geniuz backfill --all
+geniuz status -f Docs
+geniuz watch -f Docs
 geniuz watch --since 13625F6B:9D778206 --exec 'echo "{uuid}" "{gist}"'
 geniuz watch --once --since 13625F6B:9D778206
 geniuz mcp install
@@ -153,7 +153,7 @@ To give a project its own folder for reading, put the folder's name or ID in a `
 
 Wherever the writer says. Every keep names its folder: `-f Work` on the command line, the folder in the dashboard's Keep pulldown, or the folder your AI chooses with its folders tool. On the command line and from your AI, a keep that names no folder is refused; nothing is kept by guess. The easiest way to keep something is to ask your AI to save it: it knows your folders and picks the right one.
 
-Reading is more forgiving. `recall` with no folder reads the database `GENIUZ_DB` names, else the project's `.geniuz-folder`, else My memory where an older Geniuz made one, wherever it is now; with none of these it reads every folder, as `recall --all` does. A command that reads one folder, such as `status` or `folder show`, asks you to name it instead. `recall --all` always reads every folder.
+Reading is more forgiving. `recall` with no folder (and `recent`, `watch` and `image`) reads the database `GENIUZ_DB` names, else the project's `.geniuz-folder`, else the only folder there is. With several and none of these, it reads nothing and lists them, so that what you keep apart isn't shown by accident; the command line then ends with exit code 3. A command that reads one folder, such as `status` or `folder show`, uses My memory where an older Geniuz made one, and otherwise asks you to name it. `recall --all` always reads every folder.
 
 ### Reading a folder
 
@@ -244,6 +244,7 @@ Your choices are in one place: the dashboard's Settings page. On a Mac, the gear
 | Setting | What it does |
 |---|---|
 | Launch Geniuz at login | Starts the menubar app when you sign in |
+| Open where I left off | The window opens on the page and the folder it was closed on. Off, or if that folder isn't there, it opens on Lately |
 | Recent memories in the menu bar | How many the menubar shows; 0 hides them |
 | Autocorrect as you type | Off unless you turn it on. What you keep is read by an AI, which understands a typo; autocorrect can change a word you meant |
 | Check for updates automatically, and how often | Daily, weekly, or only when you ask |

@@ -104,6 +104,11 @@ export async function mount(container) {
         help: document.documentElement.classList.contains('os-mac') ? 'Start the menu bar app when you sign in.' : 'Start Geniuz when you sign in.',
         control: switchFor('launch_at_login'),
       }),
+      row({
+        title: 'Open where I left off',
+        help: 'The window opens on the page and the folder it was closed on. Off, it opens on Lately.',
+        control: switchFor('open_where_left'),
+      }),
     ]));
 
     // Display

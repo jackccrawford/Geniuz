@@ -15,7 +15,7 @@ Sessions that get the most from it look before they begin (`geniuz recall`) and 
 ## Looking
 
 ```bash
-geniuz recall                              # the newest, of every folder unless one is set for this directory
+geniuz recall                              # the newest of the folder set here, or the only one; with several, lists them
 geniuz recall --in Work "what broke in production"   # by meaning and by words, together
 geniuz recall --all "pricing"              # in every folder
 geniuz recall --grep Cubic --since 7d      # the lines that hold a word, newest first (50, or -l)

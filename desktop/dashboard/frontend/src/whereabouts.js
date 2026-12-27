@@ -3,17 +3,22 @@
 //
 // Loaded again (a folder made or pinned), the window keeps its page: that is this
 // session's storage. Opened again, it is another program: the page, the folder and the
-// words of a draft are handed over once, in storage that outlives it. No page in here,
-// and the storages are given, so it can be tested alone (desktop/dashboard/tests-js).
+// words of a draft are handed over once, in storage that outlives it. Opened again another
+// day, it goes back to the page and the folder it was closed on, unless Settings says
+// otherwise: only those, and no words that were looked for or half written. No page in
+// here, and the storages are given, so it can be tested alone (desktop/dashboard/tests-js).
 
 import { LOOK_KEY } from './whatsNew.js';
 
 const PLACE = 'geniuz.place';
 const HANDOVER = 'geniuz.reopen';
 const DRAFT = 'geniuz.keepDraft';
+const LEFT = 'geniuz.leftOn';
 /** A handover is for the window that opens next, not for one opened another day. */
 const GOOD_FOR = 2 * 60 * 1000;
 const PAGES = ['lately', 'recent', 'remember', 'find', 'archived', 'status', 'settings', 'data'];
+/** Pages with nothing on them without the words that were typed there: not come back to. */
+const OF_WORDS = ['find', 'remember'];
 const KEPT = ['currentSurface', 'searchQuery', 'searchFolders', 'searchSince', 'sortDirection'];
 
 const read = (storage, key) => {
@@ -27,6 +32,26 @@ const sound = (place) => (place && PAGES.includes(place.currentSurface) ? pick(p
 
 export function notePlace(session, state) {
   write(session, PLACE, pick(state));
+}
+
+/** The page and the folder the window shows, for the next time it is opened. */
+export function noteLeft(local, state) {
+  if (!state.folders) return; // not read, or none yet: that says nothing of where it was
+  const folder = (state.folders?.folders || []).find((f) => f.current)?.uuid || null;
+  const before = read(local, LEFT);
+  const page = OF_WORDS.includes(state.currentSurface) ? before?.page : state.currentSurface;
+  if (!PAGES.includes(page) || (before?.page === page && before?.folder === folder)) return;
+  write(local, LEFT, { page, folder });
+}
+
+/** The page and the folder the window was closed on, or null. */
+export function leftOn(local) {
+  const left = read(local, LEFT);
+  if (!left || !PAGES.includes(left.page) || OF_WORDS.includes(left.page)) return null;
+  const folder = typeof left.folder === 'string' ? left.folder : null;
+  // A folder's page without its folder would be some other folder's.
+  if (left.page === 'recent' && !folder) return null;
+  return { place: { currentSurface: left.page }, folder };
 }
 
 /** Go to this page the next time the window loads. */

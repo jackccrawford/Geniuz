@@ -118,12 +118,12 @@ fn a_data_directory_from_5_3_0_keeps_its_first_folder_where_it_is() {
     assert!(out.status.success(), "{err}");
     assert!(list.contains(&format!("{id_short} | My memory | 1 memory")), "{list}");
 
-    // A read that names no folder reads it, and only it.
-    let out = geniuz(&home, &["recall"]);
+    // Named, it is read, and only it. Named by nobody, it is one folder among the others.
+    let out = geniuz(&home, &["recall", "-f", "My memory"]);
     let (recall, err) = text(&out);
     assert!(out.status.success(), "{err}");
-    assert!(recall.contains("plan: harbor survey"), "{recall}");
-    assert!(!recall.contains("folders"), "one folder, not every one: {recall}");
+    assert!(recall.contains("plan: harbor survey") && recall.contains("read 1 folder of 2: My memory"), "{recall}");
+    assert_eq!(geniuz(&home, &["recall"]).status.code(), Some(3));
     let out = geniuz(&home, &["status", "--json"]);
     let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(std::fs::canonicalize(status["folder"]["path"].as_str().unwrap_or_default()).ok(), std::fs::canonicalize(&root).ok(), "{status}");
@@ -193,8 +193,8 @@ fn folder_move_first_moves_my_memory_when_a_person_asks() {
     assert!(listed.get("at_root").is_none(), "{listed}");
 
     // As before the move: a read that names no folder, an address, a keep by name.
-    let (recall, _) = text(&geniuz(&home, &["recall"]));
-    assert!(recall.contains("plan: harbor survey") && !recall.contains("folders"), "{recall}");
+    let (recall, _) = text(&geniuz(&home, &["recall", "-f", "My memory"]));
+    assert!(recall.contains("plan: harbor survey") && recall.contains("read 1 folder of 2: My memory"), "{recall}");
     let (opened, _) = text(&geniuz(&home, &["recall", &address]));
     assert!(opened.contains("The harbor survey is due in March."), "{opened}");
     let out = geniuz(&home, &["keep", "-f", "My memory", "-c", "Survey moved to April.", "-g", "plan: survey date"]);
@@ -395,8 +395,8 @@ fn a_renamed_first_folder_at_the_root_is_named_as_it_is() {
     assert!(said.contains("Journal, your first folder, is still at the root") && !said.contains("My memory"), "{said}");
 }
 
-/// A fresh data directory has no first folder. `recall` and `recent` read every folder,
-/// as --all does, and say so; every other command that reads one folder is refused in
+/// A fresh data directory has no first folder. `recall` and `recent` say there are none
+/// yet, and read the only one there is; every other command that reads one folder is refused in
 /// its own terms: --all is offered only where the command takes it, and where there are
 /// no folders at all, the way to make one.
 #[test]
@@ -429,7 +429,7 @@ fn on_a_fresh_data_directory_a_read_that_names_no_folder_is_answered_in_its_own_
 
     // With a folder, the refusal names the way to name one, and --all only where it is taken.
     assert!(geniuz(&home, &["folder", "create", "Work"]).status.success());
-    for args in [&["status"][..], &["image"], &["folder", "show"], &["recall", "--random"], &["watch", "--once", "--since", "13625F6B"]] {
+    for args in [&["status"][..], &["folder", "show"]] {
         let err = refused(args);
         assert!(err.contains("No folder was named") && err.contains("-f <folder>"), "{args:?}: {err}");
         assert!(!err.contains("--all"), "{args:?}: {err}");
@@ -439,11 +439,12 @@ fn on_a_fresh_data_directory_a_read_that_names_no_folder_is_answered_in_its_own_
         assert!(err.contains("No folder was named") && err.contains("--all"), "{args:?}: {err}");
     }
     let out = geniuz(&home, &["recall"]);
-    assert!(out.status.success() && text(&out).0.contains("searched: 1 folder"), "{:?}", text(&out));
+    assert!(out.status.success() && text(&out).0.contains("read 1 folder of 1: Work"), "{:?}", text(&out));
+    for args in [&["recall", "--random"][..], &["image"]] { assert!(geniuz(&home, args).status.success(), "the only folder, for this too: {args:?}"); }
 }
 
 /// The MCP server on a fresh data directory: `recall {}`, the call that starts a
-/// conversation, reads every folder; the folders tool says there are none rather than
+/// conversation, finds none; the folders tool says there are none rather than
 /// answering with nothing; a call that needs one folder is refused in the server's own
 /// terms, never in command-line flags.
 #[test]
@@ -519,16 +520,16 @@ fn serve(home: &Path, lines: &[String]) -> Vec<serde_json::Value> {
     String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
 }
 
-/// `recent --json` names itself `recent` whether it read one folder or, with no first
-/// folder, every folder: a script sees one name.
+/// `recent --json` names itself `recent` whether it read a folder or listed them: a script
+/// sees one name.
 #[test]
 fn recent_json_is_recent_with_or_without_a_first_folder() {
     let (_t, home) = fresh();
     assert!(geniuz(&home, &["folder", "create", "Work"]).status.success());
     let action = |home: &Path, args: &[&str]| -> String {
         let out = geniuz(home, args);
-        assert!(out.status.success(), "{:?}", text(&out));
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.success(), v["ok"] == true, "{:?}", text(&out));
         v["action"].as_str().unwrap_or_default().to_string()
     };
     assert_eq!(action(&home, &["recent", "--json"]), "recent");
@@ -538,43 +539,149 @@ fn recent_json_is_recent_with_or_without_a_first_folder() {
     assert_eq!(action(&upgraded, &["recent", "--json"]), "recent");
 }
 
-/// A first folder that is empty, read because no folder was named, while other folders
-/// hold memories: the answer says which folder was read and that there are others, on
-/// the command line and over MCP. With memories in it, nothing more is said.
+/// Nobody chose a folder and there are several: nothing is read, whatever was asked for, and
+/// they are listed, "My memory" among them. (Up to 5.4.3 every folder was read, or My memory.)
 #[test]
-fn an_empty_first_folder_read_by_default_says_other_folders_exist() {
-    let (_t, home) = fresh();
-    for args in [
-        &["folder", "create", "My memory"][..],
-        &["folder", "create", "Work"],
-        &["keep", "-f", "Work", "-c", "Invoices go out weekly.", "-g", "decision: weekly invoices"],
-    ] {
-        assert!(geniuz(&home, args).status.success(), "{args:?}");
-    }
-    put_my_memory_at_root(&home);
-    let said = "My memory is the folder read when none is named, and it is empty. 1 other folder exists: -f <folder> reads one, and --all reads every folder.";
-    for args in [&["recall"][..], &["recent"], &["recall", "invoices"]] {
-        let out = geniuz(&home, args);
-        let (text, err) = text(&out);
-        assert!(out.status.success(), "{args:?}: {err}");
-        assert!(text.contains(said), "{args:?}: {text}");
-    }
-    // Named, it is just an empty folder.
-    let (named, _) = text(&geniuz(&home, &["recall", "-f", "My memory"]));
-    assert!(!named.contains("folder read when none is named"), "{named}");
-    let answers = mcp(&home, &[("recall", serde_json::json!({})), ("recall", serde_json::json!({ "folder": "My memory" }))]);
-    let (unnamed, is_err) = &answers[0];
-    assert!(!is_err, "{unnamed}");
-    assert!(unnamed.contains("My memory is the folder read when none is named, and it is empty. Other folders hold memories: Work (1).")
-        && unnamed.contains("The folder argument reads one of them, and all reads every folder."), "{unnamed}");
-    assert!(!answers[1].0.contains("read when none is named"), "{}", answers[1].0);
+fn with_several_folders_and_none_chosen_nothing_is_read_and_they_are_listed() {
+    for with_a_first_folder in [false, true] {
+        let (_t, home) = fresh();
+        for args in [
+            &["folder", "create", "My memory"][..],
+            &["keep", "-f", "My memory", "-c", "Survey in March.", "-g", "plan: survey"],
+            &["folder", "create", "Work", "-d", "Decisions on the \"shop\""],
+            &["keep", "-f", "Work", "-c", "Invoices go out weekly.", "-g", "decision: weekly invoices"],
+        ] {
+            assert!(geniuz(&home, args).status.success(), "{args:?}");
+        }
+        if with_a_first_folder { put_my_memory_at_root(&home); }
+        for args in [
+            &["recall"][..], &["recent"], &["recall", "invoices"], &["recall", "--grep", "invoices"], &["recall", "--count"],
+            &["recall", "--grep", "Invoices", "--count"], &["recall", "--random"], &["recall", "--thread", "13625F6B"], &["recall", "--full", "-l", "5"],
+            &["watch", "--once", "--since", "13625F6B"], &["image"], &["image", "6BCDC189"],
+        ] {
+            let out = geniuz(&home, args);
+            let (said, err) = text(&out);
+            assert_eq!((out.status.code(), said.as_str()), (Some(3), ""), "{args:?}: {err}");
+            assert!(err.starts_with("You have 2 folders. Which one would you like to read?\n"), "{args:?}: {err}");
+            assert!(err.contains("My memory    1 memory, last ") && err.contains("Decisions on the \"shop\""), "{args:?}: {err}");
+            for kept in ["weekly", "survey", "Survey"] { assert!(!err.contains(kept), "{args:?}: {err}"); }
+            // The command as it was typed, with the folder in it, runs.
+            let line = err.lines().find(|l| l.trim_start().starts_with(&format!("geniuz {} --in ", args[0]))).unwrap_or_else(|| panic!("{err}"));
+            assert!(line.ends_with(&args[1..].join(" ")), "{args:?}: {line}");
+            let all = err.contains("geniuz recall --all");
+            assert_eq!(all, args[0] == "recall" && !args.contains(&"--random") && !args.contains(&"--thread"), "{args:?}: {err}");
+        }
+        // An image's address names its folder.
+        let list: serde_json::Value = serde_json::from_slice(&geniuz(&home, &["folder", "list", "--json"]).stdout).unwrap();
+        let work = list["folders"].as_array().unwrap().iter().find(|f| f["name"] == "Work").unwrap()["id"].as_str().unwrap().to_string();
+        let out = geniuz(&home, &["image", &format!("{work}:6BCDC189")]);
+        assert!(out.status.code() == Some(1) && text(&out).1.contains("No image") && !text(&out).1.contains("Which one"), "{:?}", text(&out));
+        // Words with a space are quoted; what no one quoting makes safe is left out.
+        let (_, err) = text(&geniuz(&home, &["recall", "weekly invoices"]));
+        assert!(err.contains(" \"weekly invoices\"\n"), "{err}");
+        // What a shell would act on stands in quotes it leaves alone, or is said to be missing.
+        for odd in ["it costs $5", "wow!", "=foo", "a $(b) `c`", "it's $5", "two\nlines"] {
+            let (_, err) = text(&geniuz(&home, &["recall", odd]));
+            let said = if odd == "=foo" { "\"=foo\"".to_string() } else if cfg!(unix) && !odd.contains(['\'', '\n']) { format!("'{odd}'") } else { "\"<the words you typed>\"".to_string() };
+            assert_eq!(err.matches(&said).count(), 2, "{odd}: {err}");
+        }
 
-    // With a memory in it, the usual answer and nothing more.
-    assert!(geniuz(&home, &["keep", "-f", "My memory", "-c", "Survey in March.", "-g", "plan: survey"]).status.success());
-    let (text, _) = text(&geniuz(&home, &["recall"]));
-    assert!(text.contains("plan: survey") && !text.contains("read when none is named"), "{text}");
-    let (recall, _) = &mcp(&home, &[("recall", serde_json::json!({}))])[0];
-    assert!(recall.contains("plan: survey") && !recall.contains("read when none is named"), "{recall}");
+        // For a script: a state of its own, and no folder where a memory would be.
+        for args in [&["image", "--json"][..], &["watch", "--once", "--since", "13625F6B", "--json"]] {
+            let v: serde_json::Value = serde_json::from_slice(&geniuz(&home, args).stdout).unwrap();
+            assert_eq!((v["state"].as_str(), v["action"].as_str()), (Some("no_folder_named"), Some(args[0])), "{v}");
+            assert!(args[0] != "watch" || text(&geniuz(&home, args)).0.lines().count() == 1, "one line each, as its memories");
+            // Named, what a script reads is only what it was.
+            let named = geniuz(&home, &[args, &["-f", "Work"]].concat());
+            assert!(named.status.success() == (args[0] == "image") && !text(&named).0.contains("read 1 folder"), "{:?}", text(&named));
+        }
+        let out = geniuz(&home, &["recall", "invoices", "--json"]);
+        assert_eq!(out.status.code(), Some(3));
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!((&v["ok"], &v["state"], &v["folder_count"]), (&false.into(), &"no_folder_named".into(), &2.into()), "{v}");
+        assert!(v.get("memories").is_none() && v.get("count").is_none(), "{v}");
+        assert_eq!(v["choose_from"].as_array().unwrap().len(), 2);
+
+        let answers = mcp(&home, &[
+            ("recall", serde_json::json!({})), ("recall", serde_json::json!({ "query": "invoices" })), ("recall", serde_json::json!({ "grep": "invoices" })),
+            ("recall", serde_json::json!({ "query": "", "folder": " " })), ("recall", serde_json::json!({ "thread": "13625F6B" })), ("recall_recent", serde_json::json!({})),
+        ]);
+        for (n, (said, is_err)) in answers.iter().enumerate() {
+            let (done, does) = if [1, 2].contains(&n) { ("searched", "searches") } else { ("read", "reads") };
+            assert!(is_err, "{n}: {said}");
+            assert!(said.starts_with(&format!("Error: no folder was named, so nothing was {done} yet.\nThe same recall with folder set to one of the names below {does} that one.")), "{n}: {said}");
+            assert!(said.contains("\n- Work | 1 memory, last ") && said.contains(" | \"Decisions on the 'shop'\""), "{n}: {said}");
+            for no in ["weekly", "urvey", "-f ", "--all", "geniuz "] { assert!(!said.contains(no), "{n}: {no}: {said}"); }
+        }
+        // One and all together: more could be read than was meant.
+        let both = mcp(&home, &[("recall", serde_json::json!({ "folder": "Work", "all": true })), ("recall", serde_json::json!({ "image": "6BCDC189" }))]);
+        assert!(both[0].1 && both[0].0.contains("so nothing was read") && !both[0].0.contains("weekly"), "{}", both[0].0);
+        assert!(both[1].1 && both[1].0.starts_with("Error: no folder was named") && !both[1].0.contains("all: true"), "an image too: {}", both[1].0);
+        assert!(mcp(&home, &[("recall", serde_json::json!({ "folder": ["Work"], "all": true }))])[0].1);
+        let count = geniuz(&home, &["recall", "-f", "Work", "--count"]);
+        assert!(text(&count).0 == "1\n" && text(&count).1.contains("read 1 folder of 2: Work\nsearched: "), "{:?}", text(&count));
+        // Named, or all asked for, they are read as ever, and the answer says which.
+        let answers = mcp(&home, &[("recall", serde_json::json!({ "folder": "Work" })), ("recall", serde_json::json!({ "all": true }))]);
+        assert!(!answers[0].1 && answers[0].0.contains("weekly invoices") && answers[0].0.contains("\nread 1 folder of 2: Work\nsearched: "), "{}", answers[0].0);
+        assert!(answers[1].0.contains("weekly invoices") && answers[1].0.contains("plan: survey"), "{}", answers[1].0);
+        assert!(text(&geniuz(&home, &["recall", "--all"])).0.contains("searched: 2 folders"));
+        let v: serde_json::Value = serde_json::from_slice(&geniuz(&home, &["recall", "-f", "Work", "--json"]).stdout).unwrap();
+        assert_eq!((&v["searched"]["folder"]["name"], &v["searched"]["of_folders"]), (&"Work".into(), &2.into()), "{v}");
+    }
+}
+
+/// A folder that is out of reach still counts: with a drive unplugged, the folder that is
+/// left is not shown to somebody who chose none. What is missing is named.
+#[test]
+fn what_is_shown_does_not_depend_on_whether_a_drive_is_plugged_in() {
+    let (t, home) = fresh();
+    let away = t.path().join("away");
+    std::fs::create_dir_all(&away).unwrap();
+    for args in [&["folder", "create", "Work"][..], &["keep", "-f", "Work", "-c", "x", "-g", "kept here"], &["folder", "create", "Far", "--at", away.to_str().unwrap()]] {
+        let out = geniuz(&home, args);
+        assert!(out.status.success(), "{args:?}: {:?}", text(&out));
+    }
+    assert_eq!(geniuz(&home, &["recall"]).status.code(), Some(3));
+    std::fs::rename(&away, t.path().join("unplugged")).unwrap();
+    let out = geniuz(&home, &["recall"]);
+    let (said, err) = text(&out);
+    assert!(out.status.code() == Some(3) && said.is_empty() && !err.contains("kept here"), "{said}{err}");
+    assert!(err.contains("You have one folder that can be read now.") && err.contains("Can't be read now: ") && err.contains("away"), "{err}");
+    let v: serde_json::Value = serde_json::from_slice(&geniuz(&home, &["recall", "--json"]).stdout).unwrap();
+    assert_eq!((v["state"].as_str(), v["folders_not_searched"].as_array().map(Vec::len)), (Some("no_folder_named"), Some(1)), "{v}");
+    let (said, is_err) = &mcp(&home, &[("recall", serde_json::json!({ "query": "kept" }))])[0];
+    assert!(*is_err && !said.contains("kept here") && said.contains("\n- Work | ") && said.contains("\nCan't be read now: "), "{said}");
+}
+
+/// Two folders of one name, in any capitals or accents, are told apart by their IDs.
+#[test]
+fn folders_of_one_name_are_listed_by_their_ids() {
+    let (_t, home) = fresh();
+    for name in ["Bar", "Café"] { assert!(geniuz(&home, &["folder", "create", name, "-d", "one\ntwo"]).status.success()); }
+    let ids: Vec<String> = std::fs::read_dir(&home).unwrap().flatten().filter(|e| e.path().join("memory.db").exists()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    for id in &ids {
+        let conn = rusqlite::Connection::open(home.join(id).join("memory.db")).unwrap();
+        conn.execute("UPDATE _meta SET value = 'CAFÉ' WHERE value = 'Bar'", []).unwrap();
+    }
+    let (_, err) = text(&geniuz(&home, &["recall"]));
+    let (said, _) = &mcp(&home, &[("recall", serde_json::json!({}))])[0];
+    for id in &ids { assert!(err.contains(&id[..8]) && said.contains(&id[..8]), "{err}\n{said}"); }
+    assert!(err.contains("one two") && said.contains("\"one two\""), "{err}\n{said}");
+}
+
+/// Ten are listed, the last used first, and the rest are counted. One of two folders with
+/// the same name is told by its ID.
+#[test]
+fn a_long_list_is_cut_and_says_how_many_more() {
+    let (_t, home) = fresh();
+    for n in 0..13 { assert!(geniuz(&home, &["folder", "create", &format!("Folder {n}")]).status.success()); }
+    assert!(geniuz(&home, &["keep", "-f", "Folder 7", "-c", "x", "-g", "x"]).status.success());
+    let (_, err) = text(&geniuz(&home, &["recall"]));
+    assert!(err.contains("You have 13 folders.") && err.contains("\n  and 3 more: geniuz folder list\n"), "{err}");
+    assert!(err.lines().nth(2).unwrap().starts_with("  Folder 7 ") && err.contains("geniuz recall --in \"Folder 7\"\n"), "{err}");
+    let (said, _) = &mcp(&home, &[("recall", serde_json::json!({}))])[0];
+    assert_eq!(said.matches("\n- ").count(), 10, "{said}");
+    assert!(said.contains("\n...and 3 more, used less recently: the folders tool finds one"), "{said}");
 }
 
 /// A root memory.db that is a link whose file is gone (a drive not plugged in) is the
@@ -601,7 +708,9 @@ fn a_root_link_whose_file_is_gone_is_said_as_5_3_0_said_it() {
     for args in [&["recall"][..], &["recent"], &["status"], &["folder", "show"]] {
         let out = geniuz(&home, args);
         assert!(!out.status.success(), "{args:?}: {:?}", text(&out));
-        assert_eq!(text(&out).1.trim(), cant, "{args:?}");
+        // A recall also lists the folders there are.
+        let then = if args[0].starts_with("rec") { "\nNothing was read.\nYou have one folder that can be read now." } else { "" };
+        assert!(text(&out).1.trim().starts_with(&format!("{cant}{then}")) && (!then.is_empty() || text(&out).1.trim() == cant), "{args:?}: {:?}", text(&out));
     }
     let (list, _) = text(&geniuz(&home, &["folder", "list"]));
     assert!(list.contains(&format!("? {cant}")) && list.contains("| Work |") && !list.contains("No folders yet"), "{list}");

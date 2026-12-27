@@ -9,7 +9,7 @@ use std::path::PathBuf;
     version,
     about = "Your AI remembers now",
     long_about = "GENIUZ: Your AI remembers now.\n\nYour AI starts every conversation from zero. Geniuz keeps what matters,\nthe calls you made and the reasons behind them, on your own computer,\nwhere any AI you use can find it: Claude Desktop through MCP, or any\nagent that can run a command. A memory is never edited, so the record holds.",
-    before_help = "Start here: 'geniuz recall' shows your newest memories, and 'geniuz folder create <name>' makes a folder to keep them in.",
+    before_help = "Start here: 'geniuz recall' shows a folder's newest memories, or your folders where there are several, and 'geniuz folder create <name>' makes a folder to keep them in.",
     after_help = "Examples:\n  geniuz keep -f Work -c \"Chose the smaller vendor: faster support\" -g \"decision: vendor\"\n  geniuz recall \"vendor\"                 Search, by meaning and by words\n  geniuz recall --grep Acme              Literal text: every line that has it\n  geniuz recall 13625F6B:3487B9B0        Open one memory by its address\n  geniuz recall --all \"pricing\"          Every folder at once\n  geniuz capture -f Docs ./policies/     Keep a folder of documents\n\nFolders: 'geniuz folder list' shows them; -f <name> uses one for a command.\n  A project, a team, an agent: each can have its own, or share one.\n\nData: everything stays in .geniuz in your home directory.\n  GENIUZ_HOME moves it; GENIUZ_DB names one memory file.\n\nUse \"geniuz <command> --help\" for more."
 )]
 pub struct Cli {
@@ -320,7 +320,7 @@ pub enum Command {
         #[arg(short, long)]
         exec: Option<String>,
 
-        /// Check once and exit (exit code 0 = new memories, 1 = none); needs --since
+        /// Check once and exit (exit code 0 = new memories, 1 = none, 3 = no folder was named and there are several); needs --since
         #[arg(long)]
         once: bool,
 
@@ -385,7 +385,7 @@ pub enum Command {
 
 #[derive(Subcommand)]
 pub enum FolderCommand {
-    /// List your folders. * marks the one read when no -f is given
+    /// List your folders. * marks the one set for this directory, or My memory: used when no -f is given, though recall, recent, watch and image read My memory only by name
     List {
         /// List archived folders instead
         #[arg(long)]
@@ -576,7 +576,7 @@ pub enum SettingsCommand {
     },
 
     /// Set a single setting and save
-    #[command(after_help = "Examples:\n  geniuz settings set recent_memories_count 10\n\nValid keys:\n  launch_at_login          true | false\n  autoupdate_enabled       true | false\n  update_check_frequency   daily | weekly | manual\n  recent_memories_count    non-negative integer\n  autocorrect              true | false   (in the window: correct words as you type; off keeps a memory as typed)")]
+    #[command(after_help = "Examples:\n  geniuz settings set recent_memories_count 10\n\nValid keys:\n  launch_at_login          true | false\n  autoupdate_enabled       true | false\n  update_check_frequency   daily | weekly | manual\n  recent_memories_count    non-negative integer\n  autocorrect              true | false   (in the window: correct words as you type; off keeps a memory as typed)\n  open_where_left          true | false   (the window opens on the page and folder it was closed on)")]
     Set {
         /// Setting key
         key: String,

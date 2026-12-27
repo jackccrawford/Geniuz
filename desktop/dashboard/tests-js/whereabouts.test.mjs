@@ -1,7 +1,7 @@
 // Run from the repository root:  node --test desktop/dashboard/tests-js/*.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { notePlace, landOn, handOver, takeBackHandover, whereToStart } from '../frontend/src/whereabouts.js';
+import { leftOn, noteLeft, notePlace, landOn, handOver, takeBackHandover, whereToStart } from '../frontend/src/whereabouts.js';
 
 const storage = () => {
   const m = new Map();
@@ -62,4 +62,43 @@ test('a window that was not opened again after all keeps its own newer draft', (
   handOver(local, session, state, 'G', 1000);
   session.setItem('geniuz.keepDraft', '{"gist":"newer"}');
   assert.deepEqual([whereToStart(local, session, 2000).place.currentSurface, session.getItem('geniuz.keepDraft')], ['remember', '{"gist":"newer"}']);
+});
+
+const on = (currentSurface, folder, more = {}) => ({ currentSurface, folders: { folders: [{ uuid: 'A' }, { uuid: folder, current: true }] }, ...more });
+
+test('opened another day, the page and the folder it was closed on, and no words', () => {
+  const local = storage();
+  assert.equal(leftOn(local), null);
+  noteLeft(local, on('recent', 'G', { searchQuery: 'beds' }));
+  assert.deepEqual(leftOn(local), { place: { currentSurface: 'recent' }, folder: 'G' });
+  noteLeft(local, on('lately', 'G'));
+  assert.equal(leftOn(local).place.currentSurface, 'lately');
+  assert.ok(!local.getItem('geniuz.leftOn').includes('beds'));
+});
+
+test('a page of words that were typed is not come back to, its folder is', () => {
+  const local = storage();
+  for (const page of ['find', 'remember']) {
+    noteLeft(local, on(page, 'G'));
+    assert.equal(leftOn(local), null, `${page}, and nowhere before it`);
+  }
+  noteLeft(local, on('recent', 'G'));
+  for (const page of ['find', 'remember']) {
+    noteLeft(local, on(page, 'H', { searchQuery: 'beds' }));
+    assert.deepEqual(leftOn(local), { place: { currentSurface: 'recent' }, folder: 'H' }, page);
+  }
+});
+
+test('with no folder, with nonsense stored, or nowhere to store it', () => {
+  const local = storage();
+  noteLeft(local, on('recent', 'G'));
+  noteLeft(local, { currentSurface: 'recent', folders: null });
+  assert.equal(leftOn(local).folder, 'G', 'folders that were not read are no reason to forget one');
+  for (const odd of ['{"page":"recent","folder":null}', 'not json', '{"page":"<script>"}', '{"page":"find","folder":"G"}', '7']) {
+    local.setItem('geniuz.leftOn', odd);
+    assert.equal(leftOn(local), null, odd);
+  }
+  const broken = { getItem() { throw new Error('no'); }, setItem() { throw new Error('no'); } };
+  noteLeft(broken, on('recent', 'G'));
+  assert.equal(leftOn(broken), null);
 });

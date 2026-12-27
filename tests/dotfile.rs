@@ -148,6 +148,26 @@ fn link(to: &Path, at: &Path) -> bool {
     true
 }
 
+/// Run it where no folder is chosen and there are several: nothing is read, and they are
+/// listed, with an exit code of its own. What it printed, for a script and for a person.
+fn asked_which(home: &Path, cwd: &Path, args: &[&str]) -> (String, String) {
+    let out = geniuz(home, cwd, args);
+    assert_eq!(out.status.code(), Some(3), "{args:?}: {:?}", text(&out));
+    let (said, err) = text(&out);
+    for gist in ["garden", "vendor"] { assert!(!said.contains(gist) && !err.contains(gist), "{args:?}: {said}{err}"); }
+    (said, err)
+}
+
+/// The same for a script where the folder set for the directory can't be used: an error,
+/// and the folders there are.
+fn unusable_json(home: &Path, cwd: &Path, args: &[&str]) -> Value {
+    let out = geniuz(home, cwd, args);
+    assert_eq!(out.status.code(), Some(1), "{args:?}: {:?}", text(&out));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((&v["ok"], &v["state"], &v["folder_count"]), (&json!(false), &json!("folder_not_usable"), &json!(2)), "{v}");
+    v
+}
+
 /// What a read that names no folder is told where the file there can't be used.
 fn not_used(file: &Path, why: &str) -> String {
     format!("No folder was named, and {} wasn't used because {why}. Only a plain file that holds a folder's name or ID, alone on one line, is used.", file.display())
@@ -170,9 +190,10 @@ fn a_link_is_refused_and_nothing_of_the_file_it_leads_to_is_said() {
             }
         }
         let why = not_used(&project.join(".geniuz-folder"), "it is a link");
-        assert_eq!(refused(&home, &cwd, &["recall"]).trim_end(), format!("{why} Name one with -f <folder>; `geniuz folder list` lists them."));
+        let said = refused(&home, &cwd, &["recall"]);
+        assert!(said.starts_with(&format!("{why}\nNothing was read.\nYou have 2 folders.")) && !said.contains("garden"), "{said}");
         let (answers, _) = mcp(&home, &cwd, &[("recall", json!({}))]);
-        assert_eq!(answers[0], (format!("Error: {why} The folders tool lists them; folder names one."), true));
+        assert!(answers[0].1 && answers[0].0.starts_with(&format!("Error: {why}\nNothing was read. The same recall with folder set to one")), "{}", answers[0].0);
         assert!(worked(&home, &cwd, &["recall", "--all"]).contains("garden"), "asked for, every folder is read");
     }
 }
@@ -193,7 +214,7 @@ fn a_link_to_a_file_that_names_a_folder_is_refused_too() {
 #[test]
 fn what_could_be_no_folders_name_is_refused_and_not_repeated() {
     let (_t, home, project) = scratch();
-    let plain = worked(&home, &project, &["recall", "--json"]);
+    let plain = asked_which(&home, &project, &["recall", "--json"]).0;
     let long = "Marigold ".repeat(500);
     for (what, body) in [
         ("several lines", "Marigold\nHyacinth\n".to_string()),
@@ -213,10 +234,12 @@ fn what_could_be_no_folders_name_is_refused_and_not_repeated() {
             }
         }
         if what == "nothing" {
-            assert_eq!(worked(&home, &project, &["recall", "--json"]), plain);
+            assert_eq!(asked_which(&home, &project, &["recall", "--json"]).0, plain);
         } else {
             let why = not_used(&project.join(".geniuz-folder"), "it holds something other than a folder's name or ID");
-            assert!(refused(&home, &project, &["recall", "--json"]).starts_with(&why), "{what}");
+            assert!(refused(&home, &project, &["recall"]).starts_with(&why), "{what}");
+            let v = unusable_json(&home, &project, &["recall", "--json"]);
+            assert_eq!(v["error"], why, "{what}");
         }
     }
 }
@@ -233,14 +256,17 @@ fn a_name_no_folder_has_is_refused_by_where_it_stands_and_not_by_what_it_says() 
         assert!(!said.contains("Marigold"), "{asked}: {said}");
     }
     let why = format!("No folder was named, and {} names no folder on this computer.", file.display());
-    for args in [&["recall"][..], &["recall", "--json"], &["recent"], &["status"], &["status", "--json"], &["folder", "show"]] {
+    assert_eq!(unusable_json(&home, &project, &["recall", "--json"])["error"], why);
+    for args in [&["recall"][..], &["recent"], &["status"], &["status", "--json"], &["folder", "show"]] {
         let said = refused(&home, &project, args);
-        assert_eq!(said.trim_end(), format!("{why} Name one with -f <folder>; `geniuz folder list` lists them."), "{args:?}");
+        // A recall also lists the folders there are.
+        let then = if args[0].starts_with("rec") { "\nNothing was read.\nYou have 2 folders." } else { " Name one with -f <folder>; `geniuz folder list` lists them." };
+        assert!(said.starts_with(&format!("{why}{then}")), "{args:?}: {said}");
     }
     let (answers, _) = mcp(&home, &project, &[("recall", json!({})), ("recall", json!({ "query": "invoice" }))]);
     for (said, is_error) in answers {
         assert!(is_error, "{said}");
-        assert_eq!(said, format!("Error: {why} The folders tool lists them; folder names one."));
+        assert!(said.starts_with(&format!("Error: {why}\nNothing was read. ")) && said.contains("\n- Home | ") && !said.contains("garden"), "{said}");
     }
     // Written by an older Windows PowerShell, in UTF-16: one folder was meant there too.
     std::fs::write(&file, b"\xff\xfeW\0o\0r\0k\0\r\0\n\0").unwrap();
@@ -335,12 +361,12 @@ fn status_says_which_file_was_passed_over_and_why() {
 fn a_second_name_in_a_shared_directory_is_passed_over() {
     use std::os::unix::fs::PermissionsExt;
     let (_t, home, project) = scratch();
-    let plain = worked(&home, &project, &["recall", "--json"]);
+    let plain = asked_which(&home, &project, &["recall", "--json"]).0;
     let elsewhere = project.parent().unwrap().join("two-lines");
     std::fs::write(&elsewhere, "one\ntwo\n").unwrap();
     std::fs::hard_link(&elsewhere, project.join(".geniuz-folder")).unwrap();
     std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o777)).unwrap();
-    assert_eq!(worked(&home, &project, &["recall", "--json"]), plain);
+    assert_eq!(asked_which(&home, &project, &["recall", "--json"]).0, plain);
     std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o755)).unwrap();
     refused(&home, &project, &["recall"]);
     std::fs::write(&elsewhere, "Work\n").unwrap();
