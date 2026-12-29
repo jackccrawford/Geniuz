@@ -245,3 +245,51 @@ fn a_config_of_another_shape_is_said_and_left_as_it_is() {
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
     assert!(v["mcpServers"]["Geniuz"]["command"].is_string() && v["theme"] == "dark", "{v}");
 }
+
+/// `mcp uninstall` takes out the entry that starts this program, or one whose program is
+/// gone, and nothing else: another Geniuz that is there stays, and so does the rest.
+#[test]
+fn uninstall_takes_out_its_own_entry_and_leaves_the_rest() {
+    let s = scratch();
+    let shell = data_dir(&s, "shell");
+    let config = config_inside(&s, Some(&shell));
+    let said = out(&geniuz(&s, Some(&shell), &["mcp", "uninstall"]));
+    assert!(said.contains("isn't in Claude Desktop's config") && !config.exists(), "nothing there, and nothing made: {said}");
+
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, r#"{"theme":"dark","mcpServers":{"files":{"command":"/usr/bin/true"},"geniuz":{"command":"/gone/geniuz","args":["mcp","serve"]}}}"#).unwrap();
+    assert!(geniuz(&s, Some(&shell), &["mcp", "install"]).status.success());
+    let read = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    assert!(read()["mcpServers"]["Geniuz"].is_object());
+    let said = out(&geniuz(&s, Some(&shell), &["mcp", "uninstall"]));
+    assert!(said.contains("Taken out of") && said.contains("Your memories are as they were"), "{said}");
+    assert_eq!(read(), serde_json::json!({ "theme": "dark", "mcpServers": { "files": { "command": "/usr/bin/true" } } }));
+
+    // A program that is gone is taken out; another Geniuz that is there is left, and named.
+    std::fs::write(&config, r#"{"mcpServers":{"GENIUZ":{"command":"/gone/geniuz"}}}"#).unwrap();
+    assert!(out(&geniuz(&s, Some(&shell), &["mcp", "uninstall"])).contains("Taken out of"));
+    let other = r#"{"mcpServers":{"Geniuz":{"command":"/usr/bin/true"}}}"#;
+    std::fs::write(&config, other).unwrap();
+    let said = out(&geniuz(&s, Some(&shell), &["mcp", "uninstall"]));
+    assert!(said.contains("doesn't start this Geniuz: /usr/bin/true") && std::fs::read_to_string(&config).unwrap() == other, "{said}");
+
+    // A way to a Geniuz that isn't this one stays too: over ssh, in a container, by address, by
+    // a path from the home, or on a drive that is out. The bare name is this one.
+    for entry in [
+        r#"{"command":"ssh","args":["box","geniuz","mcp","serve"]}"#, r#"{"command":"docker","args":["run","-i","geniuz"]}"#, r#"{"command":"wsl"}"#,
+        r#"{"url":"https://example.org/mcp"}"#, r#"{"command":"~/bin/geniuz"}"#, r#"{"command":"/Volumes/Not Here/geniuz"}"#,
+    ] {
+        let was = format!(r#"{{"mcpServers":{{"geniuz":{entry}}}}}"#);
+        std::fs::write(&config, &was).unwrap();
+        let said = out(&geniuz(&s, Some(&shell), &["mcp", "uninstall"]));
+        assert!(said.contains("Left in") && std::fs::read_to_string(&config).unwrap() == was, "{entry}: {said}");
+    }
+    // With the mark some Windows editors put first, it is read all the same.
+    std::fs::write(&config, "\u{feff}{\"mcpServers\":{\"Geniuz\":{\"command\":\"geniuz\"}},\"theme\":\"dark\"}").unwrap();
+    assert!(out(&geniuz(&s, Some(&shell), &["mcp", "uninstall"])).contains("Taken out of") && read()["theme"] == "dark");
+
+    // A file that isn't settings is refused and stays as it was.
+    std::fs::write(&config, "{ not settings").unwrap();
+    let run = geniuz(&s, Some(&shell), &["mcp", "uninstall"]);
+    assert!(!run.status.success() && out(&run).contains("nothing in it was changed") && std::fs::read_to_string(&config).unwrap() == "{ not settings");
+}

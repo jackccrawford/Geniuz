@@ -11,7 +11,7 @@ const folders = (n) => (n === 1 ? 'One folder is' : `${n} folders are`);
 export const ofFolders = (list) => [
   list?.blocked > 0 && { state: 'warn', says: `${folders(list.blocked)} not shown: ${list.blocked === 1 ? 'a copy of one that is here' : 'copies of ones that are here'}.` },
   list?.unavailable > 0 && { state: 'warn', says: `${folders(list.unavailable)} out of reach just now.` },
-  list?.unusable > 0 && { state: 'bad', says: `${folders(list.unusable)} here and can\u2019t be opened. \u201cgeniuz folder list\u201d in a terminal says why.` },
+  list?.unusable > 0 && { state: 'bad', says: `${folders(list.unusable)} here and can\u2019t be opened. \u201cgeniuz folders\u201d in a terminal says why.` },
 ];
 
 /**

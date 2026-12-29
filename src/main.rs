@@ -202,7 +202,7 @@ fn main() {
     // In the throwaway copy that checks the search engine, this runs the check and exits.
     geniuz::engine::answer_check_if_asked();
 
-    let cli = Cli::from_arg_matches(&Cli::build().get_matches())
+    let cli = Cli::from_arg_matches(&Cli::build().try_get_matches().unwrap_or_else(|e| no_such_command(e)))
         .expect("Failed to parse arguments");
 
     // Before the data directory is looked at: a GENIUZ_HOME that is not a full path
@@ -216,7 +216,7 @@ fn main() {
     // arguments are read, so `--version` and `--help`, which answer and exit above, change
     // nothing on disk.
     match geniuz::private::data_dir() {
-        geniuz::private::Found::Tightened(n) => eprintln!("[geniuz] Your notes were readable by other users of this computer. They are now private to you ({} files and directories changed).", n),
+        geniuz::private::Found::Tightened(n) => eprintln!("[geniuz] Your memories were readable by other users of this computer. They are now private to you ({} files and directories changed).", n),
         geniuz::private::Found::StillOpen(note) => eprintln!("[geniuz] {}", note),
         _ => {}
     }
@@ -236,6 +236,24 @@ fn main() {
 
 
 
+
+/// A command line that couldn't be read. A word that is no command is answered with where
+/// what it asks for is found, if that is known; everything else as the parser says it.
+fn no_such_command(e: clap::Error) -> ! {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    if e.kind() == ErrorKind::InvalidSubcommand {
+        if let Some(ContextValue::String(word)) = e.get(ContextKind::InvalidSubcommand) {
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            let of_folder = args.iter().position(|a| a == word).and_then(|at| args[..at].last()).is_some_and(|a| a == "folder" || a == "folders");
+            if let Some(said) = cli::Cli::instead_of(&word.to_lowercase(), of_folder) {
+                eprintln!("{}", on_screen(&format!("There is no `geniuz {}{word}`.", if of_folder { "folder " } else { "" })));
+                eprintln!("{said}");
+                std::process::exit(2);
+            }
+        }
+    }
+    e.exit()
+}
 
 /// Locate and launch the Geniuz Dashboard binary.
 ///
@@ -313,6 +331,11 @@ fn launch_dashboard() -> Result<(), String> {
 /// The `--in` flag, set once when the command line is parsed.
 static IN_FOLDER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
+/// The folder named with `--folder`, if one was.
+pub fn folder_flag() -> Option<&'static str> {
+    IN_FOLDER.get().and_then(|f| f.as_deref())
+}
+
 /// Which database this command uses. One resolver for everything in this binary.
 /// One specific memory file. `GENIUZ_STATION` is its older name, still honored
 /// because older scripts may set it.
@@ -329,7 +352,7 @@ pub fn resolve_found() -> Result<geniuz::folders::Found, String> {
     let flag = IN_FOLDER.get().and_then(|f| f.as_deref());
     let env_db = explicit_db_env();
     let cwd = std::env::current_dir().ok();
-    geniuz::folders::Registry::from_env().resolve_found(flag, env_db.as_deref(), cwd.as_deref())
+    geniuz::folders::Registry::from_env().one(flag, env_db.as_deref(), cwd.as_deref())
 }
 
 /// An image's bytes, from a file or (for `-`) the pipe. The file is only read, and
@@ -339,7 +362,7 @@ fn read_image(source: &str) -> Result<Vec<u8>, String> {
     if source == "-" {
         use std::io::IsTerminal;
         if std::io::stdin().is_terminal() {
-            return Err("No image on the pipe.\n  Use one of:\n    --image path/to/shot.png\n    cat shot.png | geniuz keep -f <folder> -c \"...\" -g \"...\" --image -".to_string());
+            return Err("No image on the pipe.\n  Use one of:\n    --image path/to/shot.png\n    cat shot.png | geniuz keep --folder NAME -c \"...\" -g \"...\" --image -".to_string());
         }
         return geniuz::pictures::read_capped(std::io::stdin().lock()).map_err(|e| format!("The image on the pipe: {}", e));
     }
@@ -357,20 +380,25 @@ fn read_image(source: &str) -> Result<Vec<u8>, String> {
 }
 
 pub fn get_db() -> Result<db::DatabaseManager, String> {
-    // An explicit file path may name a store to be created, as it always could.
+    // A keep never goes where GENIUZ_DB says, so nothing here has a file to make: a path that
+    // isn't there is a slip in it, and up to 5.5.0 left an empty memory file at that place.
     if explicit_db_env().is_some_and(|s| !s.is_empty()) && IN_FOLDER.get().and_then(|f| f.as_deref()).is_none() {
-        return db::DatabaseManager::new(&resolve_db_path()?.to_string_lossy());
+        let path = resolve_db_path()?;
+        if !path.exists() {
+            return Err(on_screen(&format!("GENIUZ_DB names {}, and there is no file there. Nothing was read.", path.display())));
+        }
+        return db::DatabaseManager::new(&path.to_string_lossy());
     }
     open_resolved(resolve_found)
 }
 
-/// What `keep` and `capture` say without `-f`. A memory is written only where the
+/// What `keep` and `capture` say without `--folder`. A memory is written only where the
 /// writer says (Jack, 8 Nov, as relay always did: "station was ALWAYS required for
 /// signal. no default station existed"). Reading may fall back; writing never does.
-pub const KEEP_NEEDS_FOLDER: &str = "Name the folder to keep this in, with -f <folder>: \
-    `geniuz keep -f <folder> -c \"...\" -g \"...\"`. `geniuz folder list` lists them.";
+pub const KEEP_NEEDS_FOLDER: &str = "Name the folder to keep this in, with --folder NAME: \
+    `geniuz keep --folder NAME -c \"...\" -g \"...\"`. `geniuz folders` lists them.";
 
-/// The database a memory is written to: exactly the folder named with -f. No
+/// The database a memory is written to: exactly the folder named with --folder. No
 /// fallback to My memory, a .geniuz-folder file or GENIUZ_DB.
 pub fn get_db_to_keep() -> Result<db::DatabaseManager, String> {
     let named = IN_FOLDER.get().and_then(|f| f.as_deref()).ok_or_else(|| KEEP_NEEDS_FOLDER.to_string())?;
@@ -555,6 +583,15 @@ fn newest_reply_line(db: &db::DatabaseManager, r: &db::MemoryEntry) -> String {
     format!("newest reply: {} | {} | {}{}", address, shorten_ts(&r.created_at), geniuz::gist::one_line(&r.gist), r.reply_mark())
 }
 
+/// What stands under that where the thread went on below it: the direct reply isn't the last
+/// word then, and what was asked for may have been done two replies further on.
+fn further_on_line(db: &db::DatabaseManager, memory_uuid: &str) -> Option<String> {
+    let (n, last) = db.further_on(memory_uuid).ok().flatten()?;
+    let id = short8(&last.memory_uuid).to_uppercase();
+    let address = folder_id(db).map_or(id.clone(), |f| format!("{}:{}", f, id));
+    Some(format!("further on in this thread: {} more, the last {} | {} | {}", n, address, shorten_ts(&last.created_at), geniuz::gist::one_line(&last.gist)))
+}
+
 /// The 8-character ID of the folder `db` is, which starts each of its addresses. None
 /// for a file that has no folder ID.
 fn folder_id(db: &db::DatabaseManager) -> Option<String> {
@@ -637,7 +674,7 @@ fn recall_all(
                 "folders": found.searched, "memories": found.memories, "mode": mode, "since": window.since_label, "until": window.until_label,
                 "from_utc": window.applied_utc().0, "before_utc": window.applied_utc().1,
             },
-            "skipped": found.skipped,
+            "skipped": found.skipped, "folders_archived": found.archived,
             "folders_not_searched": found.not_searched.iter().map(|(folder, reason)| serde_json::json!({ "folder": folder, "reason": reason })).collect::<Vec<_>>(),
         });
         if found.none_close && !found.hits.is_empty() { out["none_close"] = serde_json::json!(true); }
@@ -675,6 +712,7 @@ fn recall_all(
     if !window.is_all() {
         scope.push_str(&format!(" · {}", window.describe()));
     }
+    scope.push_str(&geniuz::folders::archived_left_out(found.archived));
     lines.push(scope);
     // Nothing to read at all: the way to make somewhere, as every other command says.
     if found.searched == 0 && reg.scan().is_empty() {
@@ -736,7 +774,8 @@ fn recall_count(
 /// that couldn't be counted is named, and fails the count.
 fn recall_count_all(grep: &[String], window: &geniuz::window::Window, json: bool) -> Result<Counted, String> {
     let terms = if grep.is_empty() { None } else { Some(geniuz::dig::Terms::parse(grep)?) };
-    let scan = geniuz::folders::Registry::from_env().scan();
+    let reg = geniuz::folders::Registry::from_env();
+    let (scan, archived) = (reg.scan(), reg.archived().len());
     let not_searched = geniuz::folders::not_searched(&scan);
     let (mut total, mut pool, mut folders, mut skipped) = (0, 0, Vec::new(), Vec::new());
     for f in scan.folders {
@@ -778,7 +817,7 @@ fn recall_count_all(grep: &[String], window: &geniuz::window::Window, json: bool
                 "from_utc": from_utc, "before_utc": before_utc,
             },
             "folders": folders,
-            "skipped": skipped,
+            "skipped": skipped, "folders_archived": archived,
             "folders_not_searched": not_searched.iter().map(|(folder, reason)| serde_json::json!({ "folder": folder, "reason": reason })).collect::<Vec<_>>(),
         });
         return Ok(Counted { out: serde_json::to_string_pretty(&out).unwrap(), scope: None, missing });
@@ -787,6 +826,7 @@ fn recall_count_all(grep: &[String], window: &geniuz::window::Window, json: bool
     if !window.is_all() {
         scope.push_str(&format!(" · {}", window.describe()));
     }
+    scope.push_str(&geniuz::folders::archived_left_out(archived));
     Ok(Counted { out: total.to_string(), scope: Some(scope), missing })
 }
 
@@ -820,7 +860,7 @@ pub fn shorten_ts(ts: &str) -> String {
     ts.chars().take(16).collect()
 }
 
-/// The `-f` a printed command needs to reach the same folder again. None when no
+/// The `--folder` a printed command needs to reach the same folder again. None when no
 /// folder was named, since the same lookup finds it again; the name as typed when
 /// every shell reads it as one plain word; otherwise the folder's 8-character ID.
 fn folder_flag_for(named: Option<&str>, short_id: impl FnOnce() -> Option<String>) -> String {
@@ -828,15 +868,15 @@ fn folder_flag_for(named: Option<&str>, short_id: impl FnOnce() -> Option<String
     let plain = name.starts_with(|c: char| c.is_ascii_alphanumeric())
         && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
     if plain {
-        return format!("-f {name} ");
+        return format!("--folder {name} ");
     }
-    format!("-f {} ", short_id().unwrap_or_else(|| "<folder>".to_string()))
+    format!("--folder {} ", short_id().unwrap_or_else(|| "NAME".to_string()))
 }
 
 /// A file's path as a printed command needs it: as typed when every shell reads it as
 /// one plain word; in double quotes when it holds nothing that a POSIX shell, cmd.exe or
 /// PowerShell reads differently there (a space or an apostrophe is fine); otherwise
-/// `<file>`, to be put in by hand.
+/// `FILE`, to be put in by hand.
 fn file_word_for(path: &str) -> String {
     let plain = path.starts_with(|c: char| c.is_ascii_alphanumeric() || "._/".contains(c))
         && path.chars().all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c));
@@ -848,7 +888,7 @@ fn file_word_for(path: &str) -> String {
         && !path.contains("\\\\")
         && !path.contains(['"', '$', '`', '%', '!'])
         && on_screen(path) == path;
-    if quotable { format!("\"{path}\"") } else { "<file>".to_string() }
+    if quotable { format!("\"{path}\"") } else { "FILE".to_string() }
 }
 
 /// The skill, carrying the version of the binary that prints it, so an agent can tell
@@ -1245,6 +1285,68 @@ fn status_json(
     v
 }
 
+/// `status` with several folders and none chosen: what they hold together. In the JSON
+/// `folder` is null, so a script that wants one folder's numbers can't take these for them.
+fn status_of_all(json: bool, passed_over: &[(PathBuf, &'static str)]) -> Result<String, String> {
+    let scan = geniuz::folders::Registry::from_env().scan();
+    let mut left = geniuz::folders::not_searched(&scan);
+    let (mut memories, mut by_meaning, mut read) = (0usize, 0usize, 0usize);
+    for f in &scan.folders {
+        match f.searchable() {
+            Ok((n, found)) => { memories += n; by_meaning += found; read += 1; }
+            Err(why) => left.push((f.name.clone(), why)),
+        }
+    }
+    let home = geniuz::data_dir();
+    let home = std::path::absolute(&home).unwrap_or(home);
+    let cannot_run = geniuz::embedding::meaning_cannot_run();
+    if json {
+        let mut v = serde_json::json!({
+            "folder": null,
+            "folders": read,
+            "folders_not_counted": left.iter().map(|(folder, reason)| serde_json::json!({ "folder": folder, "reason": reason })).collect::<Vec<_>>(),
+            // Under a name of their own: `memories` and `index` are one folder's, and a script
+            // that reads them must not be given the sum of all of them (up to 5.5.0 this
+            // answered for the first folder, or not at all).
+            "all_folders": {
+                "memories": memories, "searchable_by_meaning": by_meaning,
+                "index": { "by_meaning": by_meaning, "not_yet": memories - by_meaning },
+            },
+            "data_dir": home,
+            "search_by_meaning": meaning_state(memories, Some(memories - by_meaning), cannot_run.is_some()),
+        });
+        if let Some(why) = cannot_run {
+            v["reason"] = serde_json::json!(why);
+        }
+        if !passed_over.is_empty() {
+            v["passed_over"] = passed_over.iter()
+                .map(|(file, why)| serde_json::json!({ "path": file.display().to_string(), "reason": why })).collect();
+        }
+        return Ok(serde_json::to_string_pretty(&v).unwrap());
+    }
+    let mut lines = vec![
+        format!("Folders: {read}"),
+        format!("Memories: {memories}, in all the folders together"),
+        format!("Searchable by meaning: {by_meaning} of {memories}"),
+    ];
+    lines.extend(geniuz::folders::left_out(&left).iter().map(|l| on_screen(l)));
+    lines.extend(passed_over.iter().map(passed_over_line));
+    if let geniuz::private::Found::OpenByChoice(note) | geniuz::private::Found::StillOpen(note) = geniuz::private::data_dir() {
+        lines.push(format!("Note: {}", note));
+    }
+    if let Some(why) = cannot_run {
+        lines.push(why);
+        lines.push("Keeping, recent memories and word search work as before.".to_string());
+    } else if by_meaning < memories {
+        lines.push("Run 'geniuz backfill --all' to make the rest searchable by meaning.".to_string());
+    } else if memories > 0 {
+        lines.push("Search by meaning: ready".to_string());
+    }
+    lines.push(format!("Data directory: {}", home.display()));
+    lines.push("One folder: geniuz status --folder NAME".to_string());
+    Ok(lines.join("\n"))
+}
+
 /// The line `status` ends with: how the folder's memories fall into threads.
 fn threads_line(f: &db::Facts) -> String {
     let mut line = format!(
@@ -1269,7 +1371,7 @@ fn no_folder_named(takes_all: bool) -> String {
         return NO_FOLDERS_YET.to_string();
     }
     let said = if takes_all {
-        "No folder was named. Name one with -f <folder> (`geniuz folder list` lists them), or use every folder with --all."
+        "No folder was named. Name one with --folder NAME (`geniuz folders` lists them), or use every folder with --all."
     } else {
         geniuz::folders::NO_FOLDER_NAMED
     };
@@ -1309,7 +1411,11 @@ fn folder_to_read(json: bool, action: &str) -> Result<Option<db::DatabaseManager
         return get_db().map(note);
     }
     let reg = Registry::from_env();
-    let read = || reg.reading(named, None, std::env::current_dir().ok().as_deref());
+    // One that is archived can be read by its name; there is nothing new in it to watch for.
+    let read = || reg.reading(named, None, std::env::current_dir().ok().as_deref()).or_else(|why| match named {
+        Some(q) if action != "watch" => reg.find_to_read(q).map(|f| Reading::One(f.into())).map_err(|_| why),
+        _ => Err(why),
+    });
     let list = |from: &geniuz::folders::Choices, why: Option<&str>| {
         if json {
             let said = choices_json(from, action, why);
@@ -1317,13 +1423,13 @@ fn folder_to_read(json: bool, action: &str) -> Result<Option<db::DatabaseManager
             println!("{}", if action == "watch" { said.to_string() } else { serde_json::to_string_pretty(&said).unwrap() });
         } else {
             // Not on standard output, where a script would take it for memories.
-            if let Some(why) = why { eprintln!("{}", why.split('\n').map(on_screen).collect::<Vec<_>>().join("\n")); eprintln!("Nothing was read."); }
+            if let Some(why) = why { eprintln!("{}", why.split('\n').map(on_screen).collect::<Vec<_>>().join("\n")); }
             eprintln!("{}", choices_text(from, &std::env::args().skip(1).collect::<Vec<_>>()));
         }
     };
     match read() {
         // One that was set for this place and can't be used, or a first folder that can't
-        // be opened: why, and the folders there are. One named with -f says it all itself.
+        // be opened: why, and the folders there are. One named with --folder says it all itself.
         Err(why) if named.is_none() && !reg.scan().is_empty() => {
             list(&reg.choices(), Some(&why));
             std::process::exit(1);
@@ -1348,17 +1454,22 @@ const CHOOSE: i32 = 3;
 /// The folder a recall read, for the line that says so.
 static READ: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-/// The folder in `path` and how many there are.
-fn read_of(path: &std::path::Path) -> Option<(geniuz::folders::Folder, usize)> {
+/// The folder in `path`, how many there are in use, and whether it is an archived one.
+fn read_of(path: &std::path::Path) -> Option<(geniuz::folders::Folder, usize, bool)> {
     let here = std::fs::canonicalize(path).ok()?;
-    let folders = geniuz::folders::Registry::from_env().scan().folders;
+    let reg = geniuz::folders::Registry::from_env();
+    let folders = reg.scan().folders;
     let of = folders.len();
-    folders.into_iter().find(|f| std::fs::canonicalize(&f.db_path).ok().as_ref() == Some(&here)).map(|f| (f, of))
+    let is_here = |f: &geniuz::folders::Folder| std::fs::canonicalize(&f.db_path).ok().as_ref() == Some(&here);
+    folders.into_iter().find(is_here).map(|f| (f, of, false)).or_else(|| reg.archived().into_iter().find(is_here).map(|f| (f, of, true)))
 }
 
-/// "read 1 folder of 3: Garden". None for a file GENIUZ_DB names that is no folder here.
-pub fn read_line(path: &std::path::Path) -> Option<String> {
-    read_of(path).map(|(f, of)| format!("read 1 folder of {of}: {}", f.name))
+/// "read 1 folder of 3: Garden", with how many archived ones weren't: with two folders and one
+/// of them archived, the other is read without a question. Not where the folder was `named`:
+/// then nothing was left out that was asked for. None for a file GENIUZ_DB names that is no folder here.
+pub fn read_line(path: &std::path::Path, named: bool) -> Option<String> {
+    read_of(path).map(|(f, of, away)| if away { format!("read an archived folder: {}", f.name) } else { format!("read 1 folder of {of}: {}{}", f.name,
+        geniuz::folders::archived_left_out(if named { 0 } else { geniuz::folders::Registry::from_env().archived().len() })) })
 }
 
 /// `line` before the closing line, which scripts read as the last.
@@ -1374,13 +1485,15 @@ pub fn before_the_scope(text: &str, line: &str) -> String {
 fn say_what_was_read(text: String, json: bool) -> String {
     let Some(path) = READ.get().filter(|_| !text.is_empty()) else { return text };
     if json {
-        let (Ok(mut v), Some((f, of))) = (serde_json::from_str::<serde_json::Value>(&text), read_of(path)) else { return text };
+        let (Ok(mut v), Some((f, of, away))) = (serde_json::from_str::<serde_json::Value>(&text), read_of(path)) else { return text };
         let Some(searched) = v.get_mut("searched").and_then(|s| s.as_object_mut()) else { return text };
         searched.insert("folder".into(), serde_json::json!({ "id": f.short_id(), "name": f.name }));
+        if away { searched["folder"]["archived"] = serde_json::json!(true); }
         searched.insert("of_folders".into(), serde_json::json!(of));
+        searched.insert("folders_archived".into(), serde_json::json!(geniuz::folders::Registry::from_env().archived().len()));
         return serde_json::to_string_pretty(&v).unwrap_or(text);
     }
-    match read_line(path) {
+    match read_line(path, IN_FOLDER.get().is_some_and(|f| f.is_some())) {
         Some(line) => before_the_scope(&text, &on_screen(&line)),
         None => text,
     }
@@ -1401,13 +1514,22 @@ fn typed(word: &str) -> Option<String> {
 /// Stands for a word that can't.
 const NOT_WRITTEN: &str = "\"<the words you typed>\"";
 
+/// Whether what was typed is a recall that looks for something, and not one for the newest.
+fn looked_for_words(args: &[String]) -> bool {
+    use clap::Parser;
+    matches!(Cli::try_parse_from(std::iter::once("geniuz").chain(args.iter().map(String::as_str))),
+        Ok(Cli { command: Command::Recall { query, grep, .. }, .. }) if !query.is_empty() || !grep.is_empty())
+}
+
 /// The folders to choose from, for a person: each with what it holds and what it is for,
 /// and the command they typed as it would read one. `args` are that command's words.
 fn choices_text(from: &geniuz::folders::Choices, args: &[String]) -> String {
+    // The first line is the one that gets passed on, so it says that this is no result.
+    let (done, how) = if looked_for_words(args) { ("searched", "search") } else { ("read", "read") };
     let mut lines = vec![match from.total {
-        0 => "None of your folders can be read now.".to_string(),
-        1 => "You have one folder that can be read now. Would you like to read it?".to_string(),
-        n => format!("You have {n} folders. Which one would you like to read?"),
+        0 => format!("Nothing was {done}: none of your folders can be read now."),
+        1 => format!("Nothing was {done} yet. You have one folder that can be read now: would you like to {how} it?"),
+        n => format!("Nothing was {done} yet. You have {n} folders: which one would you like to {how}?"),
     }, String::new()];
     let named = |c: &geniuz::folders::Choice| if c.name_is_shared { format!("{} ({})", c.name, c.id) } else { c.name.clone() };
     let wide = |f: &dyn Fn(&geniuz::folders::Choice) -> String| from.folders.iter().map(|c| f(c).chars().count()).max().unwrap_or(0).min(32);
@@ -1416,7 +1538,9 @@ fn choices_text(from: &geniuz::folders::Choices, args: &[String]) -> String {
         lines.push(on_screen(format!("  {:w$}    {:h$}    {}", named(c), c.holds(), c.description).trim_end()));
     }
     if from.total > from.folders.len() {
-        lines.push(format!("  and {} more: geniuz folder list", from.total - from.folders.len()));
+        lines.push(format!("  and {} more", from.total - from.folders.len()));
+        lines.push("To see them all: geniuz folders".to_string());
+        lines.push("To find one: geniuz folders WORD".to_string());
     }
     lines.extend(geniuz::folders::left_out(&from.not_usable).iter().map(|l| on_screen(&format!("  {l}"))));
     // The command as it was typed, with the folder in it. A word that can't be written
@@ -1432,7 +1556,16 @@ fn choices_text(from: &geniuz::folders::Choices, args: &[String]) -> String {
             lines.push("  Some of your words can't be written here for certain; they go where the < > are:".to_string());
         }
         let handle = typed(c.handle()).unwrap_or_else(|| c.id.clone());
-        lines.push(on_screen(&format!("  geniuz {command} --in {handle}{rest}")));
+        // A `folder` command takes the folder as its word, and one of them takes them all.
+        if command.starts_with("folder ") {
+            lines.push(on_screen(&format!("  geniuz {command} {handle}")));
+            if command == "folder check" {
+                lines.push("  or, to check every folder:".to_string());
+                lines.push("  geniuz folder check --all".to_string());
+            }
+        } else {
+            lines.push(on_screen(&format!("  geniuz {command} --folder {handle}{rest}")));
+        }
         // One thread or one memory at random is in one folder, and `recent` reads one.
         if from.total > 1 && command == "recall" && !args.iter().any(|a| a == "--random" || a == "--thread" || a.starts_with("--thread=")) {
             lines.push("  or, to read every folder:".to_string());
@@ -1443,6 +1576,18 @@ fn choices_text(from: &geniuz::folders::Choices, args: &[String]) -> String {
     lines.join("\n")
 }
 
+/// What `folder show` and `folder check` come to when no folder is named and there are
+/// several: the list a recall gives, with their own command. The program ends with [`CHOOSE`].
+pub fn list_to_choose(command: &str, json: bool) -> ! {
+    let from = geniuz::folders::Registry::from_env().choices();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&choices_json(&from, command, None)).unwrap());
+    } else {
+        eprintln!("{}", choices_text(&from, &[command.to_string()]));
+    }
+    std::process::exit(CHOOSE);
+}
+
 /// The same for a script: a state of its own, and no folder where a memory would be.
 fn choices_json(from: &geniuz::folders::Choices, action: &str, why: Option<&str>) -> serde_json::Value {
     serde_json::json!({
@@ -1450,25 +1595,114 @@ fn choices_json(from: &geniuz::folders::Choices, action: &str, why: Option<&str>
         "error": why.unwrap_or("No folder was named, so nothing was read."),
         "folder_count": from.total,
         "choose_from": from.folders.iter().map(|c| serde_json::json!({
-            "id": c.id, "name": c.name, "memories": c.memories, "last_kept": c.last_kept, "description": c.description,
+            "id": c.id, "name": c.name, "memories": c.memories, "last_kept": c.last_kept,
+            "last_kept_utc": c.last_kept.as_deref().and_then(geniuz::folders::stored_as_utc), "description": c.description,
         })).collect::<Vec<_>>(),
         "folders_not_searched": from.not_usable.iter().map(|(folder, reason)| serde_json::json!({ "folder": folder, "reason": reason })).collect::<Vec<_>>(),
     })
 }
 
 /// Said where a command needs a folder and there are none.
-const NO_FOLDERS_YET: &str = "There are no folders yet. Make one with `geniuz folder create <name>`, then name it with -f <name>.";
+const NO_FOLDERS_YET: &str = "There are no folders yet. Make one with `geniuz folders --create NAME`, then name it with --folder NAME.";
+
+/// Said before the folder's file is written anew: with another program in it, that waits.
+fn says_it_may_wait() {
+    eprintln!("[geniuz] Writing the folder's file anew. While another program is using the folder this can take a minute.");
+}
+
+/// The address of the memory an ID alone names, in whichever folder it is. None where
+/// it is in none; an error where more than one folder holds one that begins so.
+fn address_of(id: &str) -> Result<Option<String>, String> {
+    let found = geniuz::folders::Registry::from_env().addresses_of(id);
+    match found.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(one.clone())),
+        several => Err(format!("{} folders hold a memory {}. Each opens by its address:\n  geniuz recall {}", several.len(), id.trim().to_uppercase(), several.join("\n  geniuz recall "))),
+    }
+}
+
+/// `recall` with several addresses: each opened as it would be alone, in the order given. One
+/// that can't be is said in its place, and it is an error only when none could be.
+fn open_several(asked: Vec<String>, json: bool) -> Result<String, String> {
+    let (mut texts, mut rows, mut missed) = (Vec::new(), Vec::new(), Vec::new());
+    let count = asked.len();
+    // Each is looked up first. One that is nowhere would be asked for in "the" folder, and
+    // where there are several of those the program ends with a list of them.
+    let look_up = folder_flag().is_none() && explicit_db_env().is_none_or(|s| s.is_empty());
+    let mut miss = |texts: &mut Vec<String>, one: &str, why: String| {
+        texts.push(why.lines().map(|l| on_screen(l)).collect::<Vec<_>>().join("\n"));
+        missed.push(serde_json::json!({ "asked": one, "reason": why }));
+    };
+    for one in asked {
+        let (address, by_id) = match geniuz::folders::parse_address(&one) {
+            Some(_) => (one.clone(), false),
+            None if !look_up => (one.clone(), false),
+            None => match address_of(&one) {
+                Ok(Some(address)) => (address, true),
+                Ok(None) => { miss(&mut texts, &one, format!("{one}: no folder holds a memory with this ID")); continue; }
+                Err(why) => { miss(&mut texts, &one, why); continue; }
+            },
+        };
+        let alone = Command::Recall {
+            query: vec![address.clone()], all: false, thread: None, grep: Vec::new(), random: false, keyword: false,
+            full: true, since: None, until: None, limit: None, count: false, json,
+        };
+        match run_command(Cli { in_folder: None, command: alone }) {
+            Ok(said) if json => {
+                let v: serde_json::Value = serde_json::from_str(&said).unwrap_or_default();
+                match v["memories"].as_array() {
+                    Some(found) if !found.is_empty() => rows.extend(found.iter().cloned()),
+                    _ => miss(&mut texts, &one, format!("{one}: no memory has this ID there")),
+                }
+            }
+            Ok(said) if said.starts_with("No memories found") => miss(&mut texts, &one, format!("{one}: no memory has this ID there")),
+            // Asked for by its ID alone, it says which folder it came from.
+            Ok(said) if by_id => texts.push(format!("{said}\naddress: {address}")),
+            Ok(said) => texts.push(said),
+            Err(why) => miss(&mut texts, &one, format!("{one}: {why}")),
+        }
+    }
+    if missed.len() == count {
+        return Err(texts.join("\n"));
+    }
+    if json {
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "ok": missed.is_empty(), "action": "recall", "count": rows.len(), "memories": rows, "not_opened": missed,
+        })).unwrap());
+    }
+    Ok(texts.join("\n\n"))
+}
+
+/// Whether a command does nothing with `--folder`: it uses no folder, or takes it as its own word.
+fn passes_over_the_flag(command: &Command) -> bool {
+    use cli::FolderCommand::*;
+    match command {
+        Command::Guide | Command::Gist { .. } | Command::Dashboard | Command::Tui | Command::Mcp(_) | Command::Settings { .. } => true,
+        Command::Story { .. } | Command::Welcome => true,
+        Command::Folder(c) | Command::Folders(cli::FoldersArgs { old: Some(c), .. }) => match c {
+            Show { name, .. } | Check { name, .. } => name.is_some(),
+            Export { .. } => false,
+            _ => true,
+        },
+        Command::Folders(args) => args.create.is_some(),
+        _ => false,
+    }
+}
 
 fn run(cli: Cli) -> Result<String, String> {
     let _ = IN_FOLDER.set(cli.in_folder.clone());
-    let takes_all = matches!(&cli.command, Command::Backfill { .. } | Command::Folder(cli::FolderCommand::Check { .. }));
+    // A note and not a refusal: up to 5.5.0 nothing was said, and scripts may pass it.
+    if let Some(named) = folder_flag().filter(|_| passes_over_the_flag(&cli.command)) {
+        eprintln!("{}", on_screen(&format!("Note: --folder {named} does nothing here.")));
+    }
+    let takes_all = matches!(&cli.command, Command::Backfill { .. } | Command::Folder(cli::FolderCommand::Check { .. }) | Command::Folders(cli::FoldersArgs { old: Some(cli::FolderCommand::Check { .. }), .. }));
     let json = matches!(&cli.command, Command::Recall { json: true, .. } | Command::Recent { json: true, .. });
     let says_which = matches!(&cli.command, Command::Recall { .. } | Command::Recent { .. });
     run_command(cli).map(|text| if says_which { say_what_was_read(text, json) } else { text }).map_err(|e| {
         if e == geniuz::folders::NO_FOLDER_NAMED {
             no_folder_named(takes_all)
         } else if geniuz::folders::refused_over_a_place_file(&e) {
-            format!("{e} Name one with -f <folder>; `geniuz folder list` lists them.")
+            format!("{e} Name one with --folder NAME; `geniuz folders` lists them.")
         } else if e == KEEP_NEEDS_FOLDER && geniuz::folders::Registry::from_env().scan().is_empty() {
             NO_FOLDERS_YET.to_string()
         } else {
@@ -1479,7 +1713,7 @@ fn run(cli: Cli) -> Result<String, String> {
 
 fn run_command(cli: Cli) -> Result<String, String> {
     match cli.command {
-        Command::Skill => {
+        Command::Guide => {
             Ok(skill_text())
         }
 
@@ -1514,7 +1748,10 @@ fn run_command(cli: Cli) -> Result<String, String> {
             Ok(gist)
         }
 
-        Command::Folder(cmd) => folder_cli::run(cmd),
+        Command::Folder(cmd) | Command::Folders(cli::FoldersArgs { old: Some(cmd), .. }) => folder_cli::run(cmd),
+        Command::Folders(args) => folder_cli::folders(args),
+        Command::Story { topic } => Ok(mcp::in_a_shell(&mcp::story_text(Some(&topic.join(" "))))),
+        Command::Welcome => Ok(mcp::in_a_shell(&mcp::welcome_text())),
 
         // The terminal app is gone (5.4.0). The word still answers, so that a habit or a
         // script is told what took its place instead of that there is no such command.
@@ -1633,12 +1870,12 @@ fn run_command(cli: Cli) -> Result<String, String> {
                     ""
                 } else {
                     "\n  or, in a shell such as bash or zsh, send them through the pipe:\n    \
-                     echo \"@...\" | geniuz keep -f <folder> -c - -g \"...\""
+                     echo \"@...\" | geniuz keep --folder NAME -c - -g \"...\""
                 };
                 let words = std::fs::read_to_string(path).map_err(|e| format!(
                     "Failed to read '{}': {}\n  \
                      A leading @ in -c names a file to read. To keep words that begin with @, start them with a space, which is not kept:\n    \
-                     geniuz keep -f <folder> -c \" @...\" -g \"...\"{}",
+                     geniuz keep --folder NAME -c \" @...\" -g \"...\"{}",
                     path, e, through_the_pipe
                 ))?;
                 from_file = Some(path.to_string());
@@ -1717,19 +1954,24 @@ fn run_command(cli: Cli) -> Result<String, String> {
         }
 
         Command::Image { admin: Some(cli::ImageCommand::Admin { action }), .. } => {
-            // Named with -f only, as keeping is: this changes a folder for good. With
-            // no -f, say that; with one, whatever went wrong finding it is the answer.
+            // Named with --folder only, as keeping is: this changes a folder for good. With
+            // no --folder, say that; with one, whatever went wrong finding it is the answer.
             let db = if IN_FOLDER.get().and_then(|f| f.as_deref()).is_none() {
-                return Err("Name the folder with -f <folder>: `geniuz image -f <folder> admin ...`.".to_string());
+                return Err("Name the folder with --folder NAME: `geniuz image --folder NAME admin ...`.".to_string());
             } else {
                 get_db_to_keep()?
             };
             let (id, file, confirm) = match &action {
+                cli::ImageAdmin::Clear => return Ok(if { says_it_may_wait(); db.clear_erased()? } {
+                    "Cleared: nothing of an image withdrawn or replaced earlier is left in this folder's file."
+                } else {
+                    "Another program has the folder open, so a copy may remain in its log. Close it, then run this again."
+                }.to_string()),
                 cli::ImageAdmin::Withdraw { id, confirm } => (id, None, confirm),
                 cli::ImageAdmin::Replace { id, file, confirm } => (id, Some(file), confirm),
             };
             let Some((info, _)) = db.image(id)? else {
-                return Err(format!("No image {} in this folder. `geniuz image -f <folder>` lists them.", id.to_uppercase()));
+                return Err(format!("No image {} in this folder. `geniuz image --folder NAME` lists them.", id.to_uppercase()));
             };
             let short = short8(&info.image_uuid).to_string();
             if info.unavailable {
@@ -1766,20 +2008,21 @@ fn run_command(cli: Cli) -> Result<String, String> {
             if !confirm.trim().eq_ignore_ascii_case(&info.image_uuid) {
                 return Err("--confirm takes the image's full ID, and that isn't it. Nothing was changed. Run it without --confirm to see the full ID.".to_string());
             }
+            says_it_may_wait();
             let change = match &with {
                 Some(p) => db.replace_image(&info.image_uuid, p)?,
                 None => db.withdraw_image(&info.image_uuid)?,
             };
-            let log = if change.erased_from_log {
+            let log = if change.erased {
                 ""
             } else {
-                "\n  Another program had the folder open, so a copy of the old bytes may remain in its log until Geniuz is next closed and opened."
+                "\n  A copy of the old bytes may still be in the folder's file: another program had it open, or the disk was full. `geniuz image --folder NAME admin clear` clears it."
             };
             let n = change.memories.len();
             let memories = if n == 1 { "memory" } else { "memories" };
             Ok(match with {
                 Some(_) => format!("Replaced image {short}: {} x {}, in {n} {memories}.{log}", change.image.width, change.image.height),
-                None => format!("Withdrew image {short}: it is erased from this folder. It is no longer listed, and {n} {memories} now {} an image is unavailable.{log}", if n == 1 { "says" } else { "say" }),
+                None => format!("Withdrew image {short}{}. It is no longer listed, and {n} {memories} now {} an image is unavailable.{log}", if change.erased { ": it is erased from this folder" } else { "" }, if n == 1 { "says" } else { "say" }),
             })
         }
 
@@ -1788,7 +2031,7 @@ fn run_command(cli: Cli) -> Result<String, String> {
             let addressed = id.as_deref().and_then(geniuz::folders::parse_address)
                 .filter(|_| IN_FOLDER.get().and_then(|f| f.as_deref()).is_none());
             let db = match &addressed {
-                Some((folder, _)) => open_resolved(|| geniuz::folders::Registry::from_env().find(folder).map(geniuz::folders::Found::from))?,
+                Some((folder, _)) => open_resolved(|| geniuz::folders::Registry::from_env().find_to_read(folder).map(geniuz::folders::Found::from))?,
                 None => folder_to_read(json, "image")?.ok_or(NO_FOLDERS_YET)?,
             };
             let kb = |b: u64| if b < 1024 { format!("{} bytes", b) } else { format!("{} KB", (b + 512) / 1024) };
@@ -1798,7 +2041,7 @@ fn run_command(cli: Cli) -> Result<String, String> {
                     return Ok(serde_json::to_string_pretty(&serde_json::json!({ "images": all })).unwrap());
                 }
                 if all.is_empty() {
-                    return Ok("No images in this folder yet.\n  To keep one: geniuz keep -f <folder> -c \"what it shows\" -g \"...\" --image <file>".to_string());
+                    return Ok("No images in this folder yet.\n  To keep one: geniuz keep --folder NAME -c \"what it shows\" -g \"...\" --image FILE".to_string());
                 }
                 let mut lines = Vec::new();
                 for i in &all {
@@ -1815,7 +2058,7 @@ fn run_command(cli: Cli) -> Result<String, String> {
                 return Ok(lines.join("\n"));
             };
             let Some((info, data)) = db.image(&id)? else {
-                return Err(format!("No image {} in this folder. `geniuz image -f <folder>` lists them.", id.to_uppercase()));
+                return Err(format!("No image {} in this folder. `geniuz image --folder NAME` lists them.", id.to_uppercase()));
             };
             if info.unavailable {
                 // There are no bytes to give, and no more to say than that.
@@ -1873,13 +2116,23 @@ fn run_command(cli: Cli) -> Result<String, String> {
                 named.and_then(|f| geniuz::folders::Registry::from_env().find(f).ok()).map(|f| f.short_id())
             });
             Ok(format!(
-                "Image {}\n  {} x {}, {}, {}\n  A model spends about {} tokens to look at it.\n  Kept {}{}\n  Shown in: {}\n  To take it out: geniuz image {}{} -o <file>.webp",
+                "Image {}\n  {} x {}, {}, {}\n  A model spends about {} tokens to look at it.\n  Kept {}{}\n  Shown in: {}\n  To take it out: geniuz image {}{} -o FILE.webp",
                 short8(&info.image_uuid), info.width, info.height, kb(info.bytes), on_screen(&info.media_type), info.tokens,
                 on_screen(&shorten_ts(&info.created_at)), replaced, on_screen(&shown_in.join(" ")), folder, short8(&info.image_uuid)
             ))
         }
 
         Command::Recall { query, all, thread, grep, random, keyword: _, full, limit, since, until, count, json } => {
+            // Several addresses or IDs are opened one after another. Any other words are one
+            // question, quoted or not.
+            if query.len() > 1 && !all && !random && !count && grep.is_empty() && thread.is_none()
+                && query.iter().all(|q| geniuz::folders::parse_address(q).is_some() || geniuz::folders::is_memory_id(q)) {
+                if limit.is_some() || since.is_some() || until.is_some() {
+                    return Err("These are opened one by one, so --limit, --since and --until don't go with them. Nothing was read.".to_string());
+                }
+                return open_several(query, json);
+            }
+            let query = (!query.is_empty()).then(|| query.join(" "));
             // --keyword is still accepted so older scripts run, and does nothing: one
             // search reads a query by meaning and by its words together (5.1.6).
             // `recall help` on its own shows recall's help. With anything else given it
@@ -1926,11 +2179,19 @@ fn run_command(cli: Cli) -> Result<String, String> {
             };
             if all {
                 if IN_FOLDER.get().and_then(|f| f.as_deref()).is_some() {
-                    return Err("--all searches every folder, so it can't be combined with --in.".to_string());
+                    return Err("--all searches every folder, so it can't be combined with --folder.".to_string());
                 }
                 return every_folder();
             }
 
+            // An ID alone names one memory as an address does, so it is opened from wherever
+            // it is. Not where a folder was named: then it is looked for there.
+            let anywhere = |id: Option<String>| -> Result<Option<String>, String> {
+                let Some(id) = id else { return Ok(None) };
+                Ok(Some(address_of(&id)?.unwrap_or(id)))
+            };
+            let by_id = query.as_deref().is_some_and(|q| geniuz::folders::parse_address(q).is_none());
+            let (query, thread) = if folder_flag().is_some() || explicit_db_env().is_some_and(|s| !s.is_empty()) { (query.clone(), thread) } else { (anywhere(query.clone())?, anywhere(thread)?) };
             // An address names its own folder, wherever this command would
             // otherwise have looked.
             let opened = query.as_deref().and_then(geniuz::folders::parse_address);
@@ -1938,7 +2199,10 @@ fn run_command(cli: Cli) -> Result<String, String> {
             let db = match opened.as_ref().or(thread_address.as_ref()) {
                 Some((folder, _)) => {
                     let reg = geniuz::folders::Registry::from_env();
-                    open_resolved(|| reg.find(folder).map(geniuz::folders::Found::from))?
+                    let db = open_resolved(|| reg.find_to_read(folder).map(geniuz::folders::Found::from))?;
+                    // Asked for by its ID alone, the answer says which folder it came from.
+                    if by_id { let _ = READ.set(PathBuf::from(&db.db_path)); }
+                    db
                 }
                 None => match folder_to_read(json, "recall")? {
                     Some(db) => db,
@@ -1971,18 +2235,7 @@ fn run_command(cli: Cli) -> Result<String, String> {
             // A bare 8-char or 36-char hex-ish string embeds to noise; treating it as
             // direct retrieval surfaces the matching memory instead of burying it
             // under unrelated results.
-            fn looks_like_uuid(q: &str) -> bool {
-                let s = q.trim();
-                match s.len() {
-                    8 => s.chars().all(|c| c.is_ascii_hexdigit()),
-                    36 => {
-                        let b = s.as_bytes();
-                        b[8] == b'-' && b[13] == b'-' && b[18] == b'-' && b[23] == b'-'
-                            && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
-                    }
-                    _ => false,
-                }
-            }
+            use geniuz::folders::is_memory_id as looks_like_uuid;
 
             // What kind of search this is, for the scope line.
             let mut mode = match query.as_deref() {
@@ -2048,6 +2301,9 @@ fn run_command(cli: Cli) -> Result<String, String> {
                     }
                     if let Some(r) = db.newest_reply(&e.memory_uuid).ok().flatten() {
                         v["newest_reply"] = memory_json(&r, folder.as_deref());
+                    }
+                    if let Some((n, last)) = db.further_on(&e.memory_uuid).ok().flatten() {
+                        v["further_on"] = serde_json::json!({ "count": n, "last": memory_json(&last, folder.as_deref()) });
                     }
                 }
                 let mut out = serde_json::json!({
@@ -2131,6 +2387,9 @@ fn run_command(cli: Cli) -> Result<String, String> {
                 if let Some(r) = db.newest_reply(&e.memory_uuid).ok().flatten() {
                     lines.push(on_screen(&newest_reply_line(&db, &r)));
                 }
+                if let Some(line) = further_on_line(&db, &e.memory_uuid) {
+                    lines.push(on_screen(&line));
+                }
             }
             lines.push(scope);
             Ok(lines.join("\n"))
@@ -2200,14 +2459,14 @@ fn run_command(cli: Cli) -> Result<String, String> {
 
         Command::Watch { interval, since, exec, once, json } => {
             // An address names its own folder: watch that one, as recall opens it,
-            // whatever the default. With -f too, they must agree.
+            // whatever the default. With --folder too, they must agree.
             let db = match since.as_deref().and_then(geniuz::folders::parse_address) {
                 Some((folder, _)) => {
                     let reg = geniuz::folders::Registry::from_env();
                     let named = reg.find(&folder)?;
                     if let Some(flag) = IN_FOLDER.get().and_then(|f| f.as_deref()) {
                         if reg.find(flag)?.uuid != named.uuid {
-                            return Err(format!("--since {} is in folder {}, but -f names {}", since.as_deref().unwrap_or_default(), named.name, flag));
+                            return Err(format!("--since {} is in folder {}, but --folder names {}", since.as_deref().unwrap_or_default(), named.name, flag));
                         }
                     }
                     open_resolved(|| Ok(geniuz::folders::Found::from(named.clone())))?
@@ -2334,7 +2593,7 @@ fn run_command(cli: Cli) -> Result<String, String> {
         Command::Backfill { all } => {
             if all {
                 if IN_FOLDER.get().and_then(|f| f.as_deref()).is_some() {
-                    return Err("--all backfills every folder, so it can't be combined with --in.".to_string());
+                    return Err("--all backfills every folder, so it can't be combined with --folder.".to_string());
                 }
                 let reg = geniuz::folders::Registry::from_env();
                 let report = geniuz::folders::backfill_all(&reg);
@@ -2349,7 +2608,12 @@ fn run_command(cli: Cli) -> Result<String, String> {
 
         Command::Status { json } => {
             let passed_over = dotfiles_passed_over();
-            let db = get_db()?;
+            let db = match get_db() {
+                // Several folders and none chosen: all of them together, and none in particular.
+                Err(e) if e == geniuz::folders::NO_FOLDER_NAMED && !geniuz::folders::Registry::from_env().scan().is_empty() =>
+                    return status_of_all(json, &passed_over),
+                opened => opened?,
+            };
             let path = resolve_db_path()?.to_string_lossy().to_string();
             // Two data directories can each hold a "My memory": this says which one is in use.
             let home = geniuz::data_dir();
@@ -2372,7 +2636,11 @@ fn run_command(cli: Cli) -> Result<String, String> {
             let embeddings = db.embedding_count()?;
 
             let mut lines = vec![
-                format!("Folder: {}", path),
+                match geniuz::folders::identity_at(std::path::Path::new(&path)) {
+                    Some(f) => on_screen(&format!("Folder: {} ({})", f.name, f.short_id())),
+                    None => "Folder: none; GENIUZ_DB names a file outside your folders".to_string(),
+                },
+                format!("File: {}", path),
                 format!("Memories: {}", memories),
                 format!("Searchable by meaning: {} of {}", embeddings, memories),
             ];
@@ -2420,17 +2688,22 @@ fn run_command(cli: Cli) -> Result<String, String> {
                 McpCommand::Install { env } => {
                     mcp::install(&env)
                 }
+                McpCommand::Uninstall => mcp::uninstall(),
                 McpCommand::Status => {
                     mcp::status()
                 }
             }
         }
 
-        Command::Settings(settings_cmd) => {
+        Command::Settings { action, json } => {
             use cli::SettingsCommand;
             use geniuz::settings::Settings;
-            match settings_cmd {
-                SettingsCommand::List { json } => {
+            if json && action.as_ref().is_some_and(|a| !matches!(a, SettingsCommand::List { .. })) {
+                return Err("--json goes with `geniuz settings` alone, which shows them all.".to_string());
+            }
+            match action.unwrap_or(SettingsCommand::List { json }) {
+                SettingsCommand::List { json: here } => {
+                    let json = json || here;
                     let s = Settings::load_strict()?;
                     if json {
                         serde_json::to_string_pretty(&s).map_err(|e| format!("serialize: {}", e))
@@ -2575,7 +2848,7 @@ mod skill_tests {
                 for rest in line.split(command).skip(1) {
                     let rest = rest.split("\\n").next().unwrap_or(rest);
                     let words: Vec<&str> = rest.split_whitespace().collect();
-                    let named = words.windows(2).any(|w| (w[0] == "--in" || w[0] == "-f") && !w[1].starts_with('-'));
+                    let named = words.windows(2).any(|w| ["--folder", "-f", "--in"].contains(&w[0]) && !w[1].starts_with('-'));
                     assert!(named, "{source}: {}without a folder: {line}", command.trim_start_matches("geniuz "));
                 }
             }
@@ -2607,17 +2880,17 @@ mod folder_flag_tests {
     fn a_printed_command_reaches_the_folder_that_was_named() {
         // No folder named: the same lookup finds the same folder again.
         assert_eq!(folder_flag_for(None, || Some("1A2B3C4D".into())), "");
-        assert_eq!(folder_flag_for(Some("Work"), || Some("1A2B3C4D".into())), "-f Work ");
-        assert_eq!(folder_flag_for(Some("client-2.notes_x"), || None), "-f client-2.notes_x ");
+        assert_eq!(folder_flag_for(Some("Work"), || Some("1A2B3C4D".into())), "--folder Work ");
+        assert_eq!(folder_flag_for(Some("client-2.notes_x"), || None), "--folder client-2.notes_x ");
         // A name a shell would split or read differently is given by its ID instead.
         for name in ["My memory", "Tom's", "$HOME", "-x", "Café"] {
-            assert_eq!(folder_flag_for(Some(name), || Some("1A2B3C4D".into())), "-f 1A2B3C4D ", "{name}");
+            assert_eq!(folder_flag_for(Some(name), || Some("1A2B3C4D".into())), "--folder 1A2B3C4D ", "{name}");
         }
-        assert_eq!(folder_flag_for(Some("My memory"), || None), "-f <folder> ");
+        assert_eq!(folder_flag_for(Some("My memory"), || None), "--folder NAME ");
     }
 
     /// A file's path in a printed command reaches the same file in every shell: as it
-    /// was typed, in double quotes, or, when no quoting serves every shell, as <file>.
+    /// was typed, in double quotes, or, when no quoting serves every shell, as FILE.
     #[test]
     fn a_printed_command_reaches_the_file_that_was_named() {
         assert_eq!(file_word_for("shot.png"), "shot.png");
@@ -2626,7 +2899,7 @@ mod folder_flag_tests {
             assert_eq!(file_word_for(path), format!("\"{path}\""), "{path}");
         }
         for path in ["$HOME.png", "a\"b.png", "100%.png", "wow!.png", "`x`.png", "-x.png", "a\u{1b}b.png", "a\u{202E}b.png", ""] {
-            assert_eq!(file_word_for(path), "<file>", "{path:?}");
+            assert_eq!(file_word_for(path), "FILE", "{path:?}");
         }
     }
 }

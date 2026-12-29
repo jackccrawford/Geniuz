@@ -133,7 +133,7 @@ export function openFolderDialog(folder = null, start = {}) {
   archive?.addEventListener('click', async () => {
     if (!archive.dataset.armed) {
       archive.dataset.armed = '1';
-      archive.textContent = 'Archive: hide it, delete nothing';
+      archive.textContent = 'Archive: put it away, delete nothing';
       return;
     }
     try {

@@ -201,6 +201,9 @@ struct MemoryDetail {
     /// How many memories answer it directly, and the newest of them.
     replies: usize,
     newest_reply: Option<ReplyRef>,
+    /// Where the thread went on below the direct replies: how many more, and the last of them.
+    further_on: usize,
+    last_further_on: Option<ReplyRef>,
 }
 
 #[derive(Serialize)]
@@ -985,6 +988,8 @@ fn get_memory_detail(uuid: String, folder: Option<String>) -> Result<Option<Memo
         let replies = e.replies;
         let newest_reply = db.newest_reply(&e.memory_uuid).ok().flatten()
             .map(|r| ReplyRef { uuid: r.memory_uuid, gist: r.gist, created_at: r.created_at });
+        let (further_on, last_further_on) = db.further_on(&e.memory_uuid).ok().flatten()
+            .map_or((0, None), |(n, r)| (n, Some(ReplyRef { uuid: r.memory_uuid, gist: r.gist, created_at: r.created_at })));
         let images = db
             .images_of(&e.memory_uuid)
             .unwrap_or_default()
@@ -994,7 +999,7 @@ fn get_memory_detail(uuid: String, folder: Option<String>) -> Result<Option<Memo
                 unavailable: i.unavailable, replaced_at: i.replaced_at,
             })
             .collect();
-        MemoryDetail { images, replies, newest_reply, ..map_detail(e) }
+        MemoryDetail { images, replies, newest_reply, further_on, last_further_on, ..map_detail(e) }
     }))
 }
 
@@ -1823,6 +1828,8 @@ fn map_detail(e: MemoryEntry) -> MemoryDetail {
         images: Vec::new(),
         replies: 0,
         newest_reply: None,
+        further_on: 0,
+        last_further_on: None,
     }
 }
 

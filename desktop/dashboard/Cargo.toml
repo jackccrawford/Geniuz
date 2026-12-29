@@ -1,6 +1,6 @@
 [package]
 name = "geniuz-dashboard"
-version = "5.5.0"
+version = "5.6.0"
 edition = "2021"
 description = "Geniuz dashboard — native Tauri app for Windows + Mac"
 license = "MIT"
@@ -42,3 +42,9 @@ geniuz = { path = "../.." }
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+
+# zbus speaks to the desktop's message bus on Linux; the opener and single-instance plugins
+# bring it in. This is 5.15.0 with one repair, for RUSTSEC-2026-0724: vendor/zbus/GENIUZ.md
+# says what was changed and when the copy can go.
+[patch.crates-io]
+zbus = { path = "vendor/zbus" }

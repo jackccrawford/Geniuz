@@ -1,4 +1,4 @@
-//! MCP server over stdio — exposes geniuz as keep, recall, folders, story and welcome tools
+//! MCP server over stdio — exposes geniuz as keep, recall, folders, change_folder, story and welcome tools
 //!
 //! Claude Desktop connects via stdio transport. Tool descriptions guide the
 //! model toward proactive memory use — recalling on startup, keeping during
@@ -86,14 +86,15 @@ fn tool_result(id: Value, text: &str, is_error: bool) -> JsonRpcResponse {
 /// that every connected app can find them, here and in `keep`, made it 61. In 108
 /// conversations with nothing to keep, a close version of that sentence kept nothing.
 const INSTRUCTIONS: &str = "Geniuz keeps notes that last beyond this chat, on this computer, where every AI app connected to Geniuz can find them, not only this one. \
-Recall with no query shows a folder's most recent notes, a quick way to see what's already known when a conversation starts; \
+You write a note. Once kept, it's a memory, and it stays. \
+Recall with no query shows a folder's most recent memories, a quick way to see what's already known when a conversation starts; \
 a search then finds what's relevant to the topic at hand. \
 Many people like to be asked once whether notes should be kept. \
 When they agree, keep saves what a later chat would need and couldn't get from the files: \
 decisions and why, preferences, what to pick up next. \
 In a scheduled or unattended run, with no one to ask, keeping what the next run will need is what Geniuz is for. \
-Notes live in folders, each describing what belongs there; the folders tool lists them. \
-A note can't be moved or removed afterwards.";
+Memories live in folders, each describing what belongs there; the folders tool lists them. \
+A memory can't be moved or removed afterwards.";
 
 fn tool_definitions() -> Value {
     let mut tools = base_tool_definitions();
@@ -102,9 +103,19 @@ fn tool_definitions() -> Value {
         "description": "Which folder to read, by name or 8-character ID. Choose one with the folders tool. Left out, this reads the folder set for where you were started (a .geniuz-folder file or GENIUZ_DB); else the only folder, where there is one. With several, nothing is read and the answer lists them. An unknown name is an error, never a different folder."
     });
     for tool in tools["tools"].as_array_mut().into_iter().flatten() {
-        if tool["name"] != "folders" && tool["name"] != "story" && tool["name"] != "welcome" {
+        if tool["name"] == "keep" || tool["name"] == "recall" {
             tool["inputSchema"]["properties"]["folder"] = folder.clone();
         }
+        // What a call can do, for the app to decide what it asks the person about. A change to
+        // a folder replaces something, so it isn't said to only add; and it is a tool of its
+        // own, since an app's "always allow" holds for a tool's name, and up to 5.5.0 `folders`
+        // could only list, read and make.
+        let (reads, replaces) = match tool["name"].as_str() {
+            Some("keep" | "folders") => (false, false),
+            Some("change_folder") => (false, true),
+            _ => (true, false),
+        };
+        tool["annotations"] = json!({ "readOnlyHint": reads, "destructiveHint": replaces, "openWorldHint": false });
         // A memory is written only where the writer says: keep needs its folder.
         if tool["name"] == "keep" {
             tool["inputSchema"]["properties"]["folder"]["description"] = json!(
@@ -127,11 +138,16 @@ fn unknown_parameters(name: &str, args: &Value) -> Option<String> {
     let tools = tool_definitions();
     let tool = tools["tools"].as_array()?.iter().find(|t| t["name"] == name)?;
     let known = tool["inputSchema"]["properties"].as_object()?;
-    let mut unknown: Vec<&str> = given.keys().map(String::as_str).filter(|k| !k.starts_with('_') && !known.contains_key(*k)).collect();
+    // Names these had up to 5.5.0: taken as ever, and not among those the tool lists.
+    let was = |k: &str| matches!((name, k), ("keep", "thread") | ("folders", "face"));
+    let mut unknown: Vec<&str> = given.keys().map(String::as_str).filter(|k| !k.starts_with('_') && !known.contains_key(*k) && !was(k)).collect();
     if unknown.is_empty() {
         return None;
     }
     unknown.sort_unstable();
+    if name == "folders" && unknown.iter().all(|k| matches!(*k, "rename" | "unpin" | "archive" | "restore")) {
+        return Some(format!("Error: folders lists, reads and makes folders, so nothing was done. change_folder takes {}, with name.", unknown.join(", ")));
+    }
     let mut takes: Vec<&str> = known.keys().map(String::as_str).collect();
     takes.sort_unstable();
     let what = if unknown.len() == 1 { format!("a parameter named {}", unknown[0]) } else { format!("parameters named {}", unknown.join(", ")) };
@@ -146,27 +162,27 @@ fn base_tool_definitions() -> Value {
         "tools": [
             {
                 "name": "keep",
-                "description": "Saves a note for later chats, in this app or any other connected to Geniuz: a decision and why, a preference, project context, what to pick up next. It's found later by meaning, not exact words. Each note goes in a named folder, with a one-line gist.",
+                "description": "Saves a note for later chats, in this app or any other connected to Geniuz: a decision and why, a preference, project context, what to pick up next. It's found later by meaning, not exact words. Each note goes in a named folder, with a one-line gist. Once kept, it's a memory, and it stays.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "content": {
                             "type": "string",
-                            "description": "The full detail. Write for a future you that knows nothing about this session. Include names, numbers, decisions, reasoning, context. A note can't be taken back, and whoever uses the folder can read it, so passwords, keys, card numbers and other people's personal details are better off elsewhere; a note can say where."
+                            "description": "The full detail. Write for a future you that knows nothing about this session. Include names, numbers, decisions, reasoning, context. A memory can't be taken back, and whoever uses the folder can read it, so passwords, keys, card numbers and other people's personal details are better off elsewhere; a note can say where."
                         },
                         "gist": {
                             "type": "string",
                             "description": "A one-line summary for finding this later. Format: 'category: key insight'. Example: 'decision: ship 5.0.9 Monday, skill header now stamped'"
                         },
-                        "thread": {
+                        "reply_to": {
                             "type": "string",
-                            "description": "Optional. Short UUID or address of a memory in the same folder to thread this to. Builds chains: question to answer, draft to final, problem to solution. A memory in another folder can't be threaded to: keep this in that folder, or put its address in the content instead."
+                            "description": "Optional. The short UUID or address of a memory in the same folder that this one answers. The two are then read as one thread: question and answer, draft and final, problem and solution, or something kept and what corrects it, whose gist can begin 'correction:'. A memory in another folder can't be replied to: keep this in that folder, or put its address in the content instead."
                         },
                         "images": {
                             "type": "array",
                             "maxItems": 5,
                             "items": { "type": "string" },
-                            "description": "Optional. Up to 5 images to keep with the note, such as a screenshot or a diagram: each is the path of an image file on this computer, or the ID of an image this folder already holds (so several notes can show one image). The file is read once and left as it is; a downscaled copy is stored in the folder. The note's words are how the image is found later, so they say what it shows. An image stays with every note that shows it, and only the person can take one back, so it's worth a look at what else is in a screenshot before keeping it."
+                            "description": "Optional. Up to 5 images to keep with the note, such as a screenshot or a diagram: each is the path of an image file on this computer, or the ID of an image this folder already holds (so several memories can show one image). The file is read once and left as it is; a downscaled copy is stored in the folder. The note's words are how the image is found later, so they say what it shows. An image stays with every note that shows it, and only the person can take one back, so it's worth a look at what else is in a screenshot before keeping it."
                         }
                     },
                     "required": ["content", "gist"]
@@ -174,7 +190,7 @@ fn base_tool_definitions() -> Value {
             },
             {
                 "name": "recall",
-                "description": "Finds notes kept in earlier chats, by meaning: 'budget priorities' finds a note about 'retention focus, $40K' though the words differ. With no query it shows a folder's most recent notes, which is a quick way to see what is already known when a conversation starts.",
+                "description": "Finds memories kept in earlier chats, by meaning: 'budget priorities' finds one about 'retention focus, $40K' though the words differ. With no query it shows a folder's most recent memories, which is a quick way to see what is already known when a conversation starts.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -197,16 +213,16 @@ fn base_tool_definitions() -> Value {
                         },
                         "full": {
                             "type": "boolean",
-                            "description": "If true, returns full content of each memory. Default false (gist summaries only)."
+                            "description": "If true, returns the full content of every result. Otherwise the best three of a search come with their words, a long one in part, and the rest as one line each."
                         },
                         "open": {
                             "type": ["array", "string"],
                             "items": { "type": "string" },
-                            "description": "Optional. Addresses to open, like [\"13625F6B:3487B9B0\", \"96A3AC4E:0B6F41BB\"]: returns each memory in full, whichever folders they are in, in one call, instead of searching. Use it after a search, to read the notes you found. At most 50."
+                            "description": "Optional. Addresses to open, like [\"13625F6B:3487B9B0\", \"96A3AC4E:0B6F41BB\"]: returns each memory in full, whichever folders they are in, in one call, instead of searching. Use it after a search, to read the memories you found. At most 50."
                         },
                         "image": {
                             "type": "string",
-                            "description": "Optional. The ID or address of an image, as shown after 'image' on a result line (for example 1B2C3D4E). Returns that image itself, to look at, with its size and the notes that show it, instead of searching. Looking at one costs about 1,700 tokens."
+                            "description": "Optional. The ID or address of an image, as shown after 'image' on a result line (for example 1B2C3D4E). Returns that image itself, to look at, with its size and the memories that show it, instead of searching. Looking at one costs about 1,700 tokens."
                         },
                         "limit": {
                             "type": "integer",
@@ -225,7 +241,7 @@ fn base_tool_definitions() -> Value {
             },
             {
                 "name": "folders",
-                "description": "List the folders you can use: each is a separate store of memories with its own purpose. Check a folder's description before writing to it, since it may say what belongs there. Pass a name to read one folder's whole description. Pass create to make a new folder, when the person wants memories kept apart.",
+                "description": "Lists the folders you can use, and makes a new one. Each is a separate store of memories with its own purpose. Check a folder's description before writing to it, since it may say what belongs there. With name, one folder's whole description. With create, a new folder, for when the person wants memories kept apart. A folder that is there is changed with change_folder. No folder is ever deleted. A backup is made by the person, with Export in the Geniuz window or `geniuz folders NAME --export FILE`.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -243,18 +259,72 @@ fn base_tool_definitions() -> Value {
                         },
                         "description": {
                             "type": "string",
-                            "description": "Optional, with create. What belongs in the folder, for whoever comes here next."
+                            "description": "Optional, with create. What belongs in the new folder, for whoever comes here next. Every AI connected to Geniuz reads it."
                         },
-                        "face": {
+                        "icon": {
                             "type": "string",
-                            "description": "Optional, with name or create. One emoji shown beside the folder's name in the Geniuz window. A folder's own writer chooses it; an empty value clears it."
+                            "description": "Optional, with create. One emoji shown beside the new folder's name in the Geniuz window."
+                        },
+                        "pin": {
+                            "type": "boolean",
+                            "description": "Optional, with create. If true, puts the new folder first in the list."
+                        },
+                        "archived": {
+                            "type": "boolean",
+                            "description": "Optional. If true, lists the archived folders instead, each with what it is for and how much is in it. With filter, those that mention the word."
+                        },
+                        "check": {
+                            "type": "boolean",
+                            "description": "Optional, with name. If true, says whether the folder's file is sound. It only reads."
                         }
                     }
                 }
             },
             {
+                "name": "change_folder",
+                "description": "Changes a folder that is there, for when the person wants that: its name, its description, its icon, its place in the list, or whether it is archived. Each change can be made again the other way. The folders tool lists the folders and makes new ones.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "description": "The folder to change, by its whole name or 8-character ID."
+                        },
+                        "rename": {
+                            "type": "string",
+                            "description": "Optional. Its new name. Its ID and every address in it stay the same."
+                        },
+                        "description": {
+                            "type": "string",
+                            "description": "Optional. What belongs in the folder, for whoever comes here next. Every AI connected to Geniuz reads it. The answer shows the one it replaces, which also stays in the folder's history."
+                        },
+                        "icon": {
+                            "type": "string",
+                            "description": "Optional. One emoji shown beside the folder's name in the Geniuz window. A folder's own writer chooses it; the word none clears it."
+                        },
+                        "pin": {
+                            "type": "boolean",
+                            "description": "Optional. If true, puts the folder first in the list."
+                        },
+                        "unpin": {
+                            "type": "boolean",
+                            "description": "Optional. If true, puts it back in its place in the list."
+                        },
+                        "archive": {
+                            "type": "boolean",
+                            "description": "Optional. For when the person wants a folder out of the way. If true, puts it away, for everyone who uses it: it stays in the list, marked, and is read only by its name or a memory's address. Everything in it is kept, and restore brings it back."
+                        },
+                        "restore": {
+                            "type": "boolean",
+                            "description": "Optional. If true, brings an archived folder back."
+                        }
+                    },
+                    "required": ["name"]
+                }
+            },
+            {
                 "name": "story",
-                "description": "How to tell the story of a topic from the notes: what happened, in order, what was decided and why, what changed along the way, and what's still open, with each fact traced to its note. It returns the method, written into Geniuz, for the topic given; the notes themselves are read with recall. It reads and keeps nothing.",
+                "description": "How to tell the story of a topic from the memories: what happened, in order, what was decided and why, what changed along the way, and what's still open, with each fact traced to its memory. It returns the method, written into Geniuz, for the topic given; the memories themselves are read with recall. It reads and keeps nothing.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -307,7 +377,24 @@ fn welcome_prompt() -> Value {
     })
 }
 
-fn story_text(topic: Option<&str>) -> String {
+/// The first visit, as the welcome tool and `geniuz welcome` give it.
+pub fn welcome_text() -> String {
+    format!("{}{}", WELCOME_STEPS, WELCOME_PAGE)
+}
+
+/// A guide written for the MCP tools, with the same steps named as commands.
+pub fn in_a_shell(text: &str) -> String {
+    [
+        ("`recall` with `all` true searches", "`geniuz recall --all` searches"),
+        ("(`recall` with `thread`)", "(`geniuz recall --thread`)"),
+        ("`recall` with `open` and their addresses, up to 50, gives", "`geniuz recall` with their addresses gives"),
+        ("The folders tool lists the folders, and recall with no query shows the most recent memories of the one that is named.",
+         "`geniuz folders` lists the folders, and `geniuz recall --folder NAME` shows the most recent memories of one."),
+        ("Recall with a search in different words from theirs.", "`geniuz recall --folder NAME \"...\"`, a search in different words from theirs."),
+    ].iter().fold(text.to_string(), |t, (tool, command)| t.replace(tool, command))
+}
+
+pub fn story_text(topic: Option<&str>) -> String {
     match topic.map(str::trim).filter(|t| !t.is_empty()) {
         Some(t) => format!("The topic: {}\n\n{}", t, STORY),
         None => STORY.to_string(),
@@ -327,7 +414,8 @@ fn execute_keep(
         Some(g) => g,
         None => return ("Error: gist is required: one line saying what this memory is".to_string(), true),
     };
-    let thread = params.get("thread").and_then(|t| t.as_str());
+    // Named thread up to 5.5.0, and still taken by that name.
+    let thread = ["reply_to", "thread"].iter().find_map(|k| params.get(*k).and_then(|t| t.as_str()));
     // Each image is a file on this computer or one the folder already holds. All
     // are read and prepared before anything is kept, so a bad one keeps nothing.
     let mut attach: Vec<geniuz::db::Attach> = Vec::new();
@@ -398,7 +486,7 @@ fn execute_keep(
     }
     match kept {
         Ok(result) if result.embedded => (format!("Kept ({}){}", db.address(&result.uuid), with(&result)), false),
-        // State, not instruction. This server exposes five tools and none of
+        // State, not instruction. This server exposes six tools and none of
         // them runs the CLI, so telling the caller to run `backfill` is a
         // command it may be unable to follow — while some hosts have a shell
         // and could. Report what is true and let the caller decide whether to
@@ -531,7 +619,7 @@ fn execute_recall(db: &DatabaseManager, backend: Option<&dyn EmbeddingBackend>, 
     // An MCP caller never sees stderr, so a partial index has to be said in
     // the response or it isn't said at all — the whole point of the audit
     // finding: unembedded memories were invisible rather than absent.
-    let mut out = format_entries(&results, full, db);
+    let mut out = if full || none_close { format_entries(&results, full, db) } else { format_found(&results, query, db) };
     if none_close {
         out.push_str(&format!("\n{}", geniuz::db::Searched::none_close_line(&results.iter().collect::<Vec<_>>())));
     }
@@ -567,7 +655,7 @@ fn execute_recall_recent(db: &DatabaseManager, params: &Value) -> (String, bool)
     match db.recent_in(&window, limit) {
         // Asked by the folder, not by the list: a limit of 0 lists nothing from a full one.
         Ok(entries) if entries.is_empty() && window.is_all() && db.count().is_ok_and(|n| n == 0) => {
-            ("No memories yet. This is a fresh start.".to_string(), false)
+            ("No memories in this folder yet.".to_string(), false)
         }
         Ok(entries) if entries.is_empty() => {
             (format!("No memories found.\n{}", scope(db, &window, "recent")), false)
@@ -586,29 +674,98 @@ fn execute_recall_recent(db: &DatabaseManager, params: &Value) -> (String, bool)
 /// The `since` / `until` arguments of a recall call, parsed the CLI's way.
 /// One line per folder, clipped: the full list across many folders has to fit
 /// comfortably in a conversation. A name returns that folder whole.
-fn execute_folders(reg: &Registry, params: &Value) -> (String, bool) {
+/// `folders`, and `change_folder` where `changing`: what each doesn't take was refused before.
+fn execute_folders(reg: &Registry, params: &Value, changing: bool) -> (String, bool) {
     // By length, not by line: a rule on a folder's second line is still a rule.
     const CLIPPED: usize = 300;
-    if let Some(name) = params.get("create").and_then(|n| n.as_str()) {
-        let description = params.get("description").and_then(|d| d.as_str()).unwrap_or("");
-        let face = params.get("face").and_then(|f| f.as_str());
-        // Checked first, so a face that won't do doesn't leave a folder behind.
-        if let Some(Err(e)) = face.map(geniuz::folders::validate_face) {
-            return (format!("Error: {}", e), true);
+    let text = |key: &str| params.get(key).and_then(|v| v.as_str());
+    // False is what an app fills in for a switch nobody asked for: it does nothing, ever.
+    let yes = |key: &str| params.get(key).and_then(|v| v.as_bool()) == Some(true);
+    let answer = |r: Result<String, String>| match r {
+        Ok(said) => (said, false),
+        Err(e) => (format!("Error: {}", e), true),
+    };
+    // An empty one is an optional one filled in, and does nothing; `none` clears it. (`face`,
+    // its name up to 5.5.0, is still taken by `folders` with a name, and clears it when empty.)
+    let icon = match text("icon").map(str::trim) {
+        Some(i) if i.eq_ignore_ascii_case("none") => Some(""),
+        Some("") | None => text("face"),
+        some => some,
+    };
+    // An empty create or name is an optional one filled in, and asks for nothing.
+    let given = |key: &str| text(key).map(str::trim).filter(|v| !v.is_empty());
+    if let Some(name) = given("create") {
+        let other: Vec<&str> = ["rename"].into_iter().filter(|k| given(k).is_some())
+            .chain(["unpin", "archive", "archived", "restore", "check"].into_iter().filter(|k| yes(k))).collect();
+        if !other.is_empty() {
+            return answer(Err(format!("create makes a new folder, so it doesn't go with {}. Nothing was made.", other.join(" and "))));
         }
-        return match reg.create(name, description, None).and_then(|f| match face {
-            Some(face) => reg.set_face(&f.uuid, face),
-            None => Ok(f),
-        }) {
-            Ok(f) => (format!("Created {} ({}). To keep a memory there, pass folder: \"{}\".", f.name, f.short_id(), f.name), false),
-            Err(e) => (format!("Error: {}", e), true),
-        };
+        return answer(crate::folder_cli::create(reg, name, text("description").unwrap_or(""), icon.filter(|i| !i.trim().is_empty()), yes("pin"))
+            .and_then(|_| reg.find(name))
+            .map(|f| format!("Created {} ({}). To keep a memory there, pass folder: \"{}\".{}", f.name, f.short_id(), f.name, crate::folder_cli::archived_namesake(reg, name))));
     }
-    if let Some(q) = params.get("name").and_then(|n| n.as_str()) {
-        let found = match params.get("face").and_then(|f| f.as_str()) {
-            Some(face) => reg.set_face(q, face),
-            None => reg.find(q),
-        }.map_err(|e| if e.starts_with("No folder") { no_such_folder(reg, q) } else { e });
+    let does: Vec<&str> = ["rename"].into_iter().filter(|k| given(k).is_some())
+        .chain(["description"].into_iter().filter(|k| text(k).is_some_and(|d| !d.trim().is_empty())))
+        .chain(["pin", "unpin", "archive", "restore", "check"].into_iter().filter(|k| yes(k))).collect();
+    // A list, so it goes with a word to find some by, and with nothing that changes one.
+    if yes("archived") {
+        if !does.is_empty() || icon.is_some_and(|i| !i.trim().is_empty()) {
+            return answer(Err("archived lists the archived folders, so it doesn't go with a change to one. Nothing was done.".to_string()));
+        }
+        let word = given("filter").or(given("name")).unwrap_or("");
+        return answer(crate::folder_cli::list_archived(reg, word, false).map(|said| {
+            if reg.archived().is_empty() { said } else { format!("{said}\nThese are read only by name. change_folder brings one back, given its name and restore: true.") }
+        }));
+    }
+    if changing && given("name").is_none() {
+        return answer(Err("change_folder needs name: which folder. Nothing was done.".to_string()));
+    }
+    if changing && does.is_empty() && icon.is_none() {
+        return answer(Err("change_folder was given nothing to change. Nothing was done.".to_string()));
+    }
+    if !changing && (does.iter().any(|k| *k != "check") || (text("face").is_none() && icon.is_some())) {
+        return answer(Err("With a folder that is there, description, icon and pin go to change_folder; here they go with create. Nothing was done.".to_string()));
+    }
+    if given("name").is_none() && !does.is_empty() {
+        return answer(Err(format!("{} is about one folder: name says which. Nothing was done.", does.join(" and "))));
+    }
+    if let Some(q) = given("name") {
+        let unknown = |e: String| if e.starts_with("No folder") { no_such_folder(reg, q) } else { e };
+        let changes = does.iter().any(|k| matches!(*k, "rename" | "description" | "pin" | "unpin")) || icon.is_some();
+        let acts = does.iter().filter(|k| matches!(**k, "archive" | "restore" | "check")).count();
+        if acts > 1 || (acts == 1 && does.len() > 1) {
+            return answer(Err(format!("{} can't be done in one call: archive, restore and check are each done alone. Nothing was done.", does.join(" and "))));
+        }
+        if yes("pin") && yes("unpin") {
+            return answer(Err("pin and unpin are opposites. Nothing was done.".to_string()));
+        }
+        if yes("archive") {
+            return answer(reg.find(q).map_err(unknown).and_then(|f| reg.archive(&f.uuid).map(|_| format!(
+                "Archived {} ({}). Nothing was deleted. change_folder brings it back, given its name and restore: true.", f.name, f.short_id()))));
+        }
+        if yes("restore") {
+            return answer(reg.restore(q).map(|f| format!("Restored {} ({}).", f.name, f.short_id())));
+        }
+        if yes("check") {
+            return answer(reg.find(q).map_err(unknown).and_then(|f| crate::folder_cli::soundness(&f)));
+        }
+        if changes {
+            // By its ID, since its name may be what changes; and answered with the name it has now.
+            return answer(reg.find(q).map_err(unknown).and_then(|was| {
+                let done = crate::folder_cli::edit(reg, &was.uuid, given("rename").map(str::to_string), text("description").filter(|d| !d.trim().is_empty()).map(str::to_string),
+                    icon.map(str::to_string), if yes("pin") { Some(true) } else if yes("unpin") { Some(false) } else { None })?;
+                let f = reg.find(&was.uuid)?;
+                Ok(format!("{}{} ({})\n{done}", if f.face.is_empty() { String::new() } else { format!("{} ", f.face) }, f.name, f.short_id()))
+            }));
+        }
+        let found = reg.find(q).map_err(unknown);
+        // Only where nothing in use has the name, as on the command line.
+        let nowhere = reg.find(q).is_err_and(|why| why.starts_with("No folder called"));
+        if let (true, Some(f)) = (nowhere, reg.archived_called(q)) {
+            let (count, last) = f.stats().unwrap_or((0, None));
+            return (format!("{} ({}), archived\n{} memories, last written {}\nIt is read only by its name or a memory's address, and nothing can be kept in it. change_folder brings it back, given its name and restore: true.\n\n{}",
+                f.name, f.short_id(), count, last.as_deref().map(crate::shorten_ts).unwrap_or_else(|| "never".to_string()), f.description), false);
+        }
         return match found {
             Ok(f) => {
                 let (count, last) = f.stats().unwrap_or((0, None));
@@ -629,6 +786,7 @@ fn execute_folders(reg: &Registry, params: &Value) -> (String, bool) {
         };
     }
     let scan = reg.scan();
+    let away = reg.archived();
     let current = crate::resolve_db_path().ok();
     // Many folders (hundreds, where many agents share a machine) would cost every agent
     // thousands of tokens per call. Past SHORTLIST_FROM, list the folder memories go to,
@@ -642,10 +800,9 @@ fn execute_folders(reg: &Registry, params: &Value) -> (String, bool) {
     let mut tail: Option<String> = None;
     if let Some(q) = &filter {
         let hits: Vec<usize> = chosen.into_iter().filter(|&i| {
-            let f = &scan.folders[i];
-            f.name.to_lowercase().contains(q.as_str()) || f.description.to_lowercase().contains(q.as_str()) || f.short_id().to_lowercase().starts_with(q.as_str())
+            scan.folders[i].mentions(q)
         }).collect();
-        if hits.is_empty() {
+        if hits.is_empty() && !away.iter().any(|f| f.mentions(q)) {
             return (format!("No folder's name or description mentions \"{}\".", q), false);
         }
         if hits.len() > MATCHES {
@@ -699,11 +856,21 @@ fn execute_folders(reg: &Registry, params: &Value) -> (String, bool) {
     if let Some(t) = tail {
         lines.push(t);
     }
+    // What is put away stands in the list too, marked. Past a few, it is counted and can be had.
+    const AWAY: usize = 10;
+    let away: Vec<_> = away.iter().filter(|f| filter.as_ref().is_none_or(|q| f.mentions(q))).collect();
+    lines.extend(away.iter().take(AWAY).map(|f| crate::folder_cli::archived_row(f)));
+    if away.len() > AWAY {
+        lines.push(format!("...and {} more archived folders: archived: true lists them all.", away.len() - AWAY));
+    }
+    if !away.is_empty() {
+        lines.push("The archived ones are read only by name; change_folder brings one back, given its name and restore: true.".to_string());
+    }
     if !scan.blocked.is_empty() {
         lines.push(format!("{} blocked as copies of each other, until one is moved.", scan.blocked.len()));
     }
     // An empty answer would read as a failure to answer.
-    if scan.is_empty() {
+    if scan.is_empty() && away.is_empty() {
         lines.insert(0, "There are no folders yet. This tool makes one, given create.".to_string());
     }
     (lines.join("\n"), false)
@@ -722,12 +889,13 @@ fn in_agents_tree(db_path: &std::path::Path) -> bool {
 /// call to the next: this server answers one call at a time and keeps no connection.
 /// Choosing can read a `.geniuz-folder` by opening it, which is only safe while no
 /// folder is open in this program (see `read_dotfile`). Keep it so, or guard that read.
-fn open_for_call(reg: &Registry, params: &Value) -> Result<DatabaseManager, String> {
+fn open_for_call(reg: &Registry, params: &Value, to_read: bool) -> Result<DatabaseManager, String> {
     let named = params.get("folder").and_then(|f| f.as_str()).map(str::trim).filter(|f| !f.is_empty());
     match named {
         // State, not instruction: this caller has the folders tool, not a shell.
         Some(q) => crate::open_resolved(|| {
-            reg.find(q)
+            // Read by its name, a folder may be an archived one; nothing is kept in those.
+            if to_read { reg.find_to_read(q) } else { reg.find(q) }
                 .map(geniuz::folders::Found::from)
                 .map_err(|e| if e.starts_with("No folder") { no_such_folder(reg, q) } else { e })
         }),
@@ -787,9 +955,28 @@ fn sought(args: &Value) -> bool {
 /// (26 Dec 2026, on keep; on recall it hasn't been measured). The mistake to fear here is
 /// "there's nothing about that". So no folder's name stands as the example, which would be
 /// copied, and no matches are counted, which would say what is in a folder kept apart.
-fn choices_text(from: &geniuz::folders::Choices, search: bool) -> String {
-    let (done, does) = if search { ("searched", "searches") } else { ("read", "reads") };
-    format!("Error: no folder was named, so nothing was {done} yet.\n{}", choices_lines(from, does))
+fn choices_text(from: &geniuz::folders::Choices, args: &Value) -> String {
+    let (done, does) = if sought(args) { ("searched", "searches") } else { ("read", "reads") };
+    format!("Error: no folder was named, so nothing was {done} yet.\n{}{}", choices_lines(from, does), asked_again(args))
+}
+
+/// What the call asked for, so it can be made again as it was: a line at the end, or nothing
+/// for a call that asked for nothing in particular. As JSON, which is how it was sent and
+/// what keeps a quote or a line break in it from being read as part of this answer.
+fn asked_again(args: &Value) -> String {
+    /// Longer than this it isn't said back: cut short, it would be another question.
+    const AT_MOST: usize = 1000;
+    let given: serde_json::Map<String, Value> = args.as_object().into_iter().flatten()
+        .filter(|(k, v)| *k != "folder" && *k != "all" && match v {
+            Value::Null => false,
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            _ => true,
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let said = Value::Object(given.clone()).to_string();
+    if given.is_empty() || said.chars().count() > AT_MOST { String::new() } else { format!("\nThis recall asked: {}", crate::on_screen(&said)) }
 }
 
 fn all_reads(does: &str) -> String {
@@ -804,8 +991,11 @@ fn choices_lines(from: &geniuz::folders::Choices, does: &str) -> String {
     }
     let mut lines = vec![
         format!("The same recall with folder set to one of the names below {does} that one. If none of them clearly fits, the person can say which.{}", all_reads(does)),
-        "What each folder is for, in its owner's words:".to_string(),
     ];
+    // Said only where a description follows for it to be about.
+    if from.folders.iter().any(|c| !c.description.is_empty()) {
+        lines.push("What each folder is for, in its owner's words:".to_string());
+    }
     for c in &from.folders {
         let name = if c.name_is_shared { format!("{} (one of several with this name: folder {})", c.name, c.id) } else { c.name.clone() };
         let said = if c.description.is_empty() { String::new() } else { format!(" | \"{}\"", c.description.replace('"', "'")) };
@@ -826,7 +1016,7 @@ fn no_such_folder(reg: &Registry, asked: &str) -> String {
     const NAMED: usize = 10;
     // Asked for by a name that is put away: a new one of that name would stand in its way.
     if reg.archived().iter().any(|f| f.name.eq_ignore_ascii_case(asked.trim()) || f.short_id().eq_ignore_ascii_case(asked.trim())) {
-        return format!("No folder called \"{asked}\" is in use. One is archived, with everything in it: the person can restore it in the Geniuz window, or with `geniuz folder restore`.");
+        return format!("No folder called \"{asked}\" is in use. One is archived, with everything in it: change_folder brings it back, given its name and restore: true.");
     }
     let scan = reg.scan();
     if scan.is_empty() {
@@ -857,11 +1047,16 @@ const NO_FOLDERS_YET: &str = "There are no folders yet. The folders tool makes o
 /// Opens the folder an address names.
 fn open_folder_by_id(reg: &Registry, folder: &str) -> Result<DatabaseManager, String> {
     crate::open_resolved(|| {
-        reg.find(folder)
+        reg.find_to_read(folder)
             .map(geniuz::folders::Found::from)
             // Only an ID that names no folder is said so: a folder that is there but
             // can't be used (two copies of it in reach) says why, as open_for_call does.
-            .map_err(|e| if e.starts_with("No folder") { format!("No folder with the ID {}. The folders tool lists them.", folder) } else { e })
+            // One that is archived says that, since an address is what gets passed on.
+            .map_err(|e| match e.starts_with("No folder") {
+                true if reg.archived().iter().any(|f| f.short_id().eq_ignore_ascii_case(folder)) => no_such_folder(reg, folder),
+                true => format!("No folder with the ID {}. The folders tool lists them.", folder),
+                false => e,
+            })
     })
 }
 
@@ -935,7 +1130,23 @@ fn recall_open(reg: &Registry, args: &Value) -> Option<(String, bool)> {
 
 /// A query or thread given as an address names its own folder. `None` means
 /// the arguments hold no address.
+///
+/// An ID alone does so too where no folder is named: it names one memory, wherever it is.
 fn recall_by_address(reg: &Registry, args: &Value) -> Option<(String, bool)> {
+    let unnamed = args.get("folder").and_then(|f| f.as_str()).is_none_or(|f| f.trim().is_empty()) && args.get("all").and_then(Value::as_bool) != Some(true)
+        && crate::explicit_db_env().is_none_or(|s| s.is_empty());
+    let mut found_anywhere = args.clone();
+    if unnamed {
+        for key in ["query", "thread"] {
+            let Some(id) = args.get(key).and_then(|v| v.as_str()) else { continue };
+            match reg.addresses_of(id).as_slice() {
+                [] => {}
+                [one] => found_anywhere[key] = json!(one),
+                several => return Some((format!("Error: {} folders hold a memory {}. Each opens by its address: {}.", several.len(), id.trim().to_uppercase(), several.join(", ")), true)),
+            }
+        }
+    }
+    let args = &found_anywhere;
     let field = |key: &str| args.get(key).and_then(|v| v.as_str()).and_then(parse_address);
     let opened = field("query");
     let thread = field("thread");
@@ -983,6 +1194,8 @@ pub(crate) struct GrepAll {
     pub searched: usize,
     pub skipped: Vec<String>,
     pub not_searched: Vec<(String, String)>,
+    /// How many archived folders there are, which are read only by name.
+    pub archived: usize,
     pub window: String,
     /// How many replies those of the hits that have been answered have, by address.
     pub replies: std::collections::HashMap<String, usize>,
@@ -1021,7 +1234,7 @@ pub(crate) fn grep_all(reg: &Registry, terms: &geniuz::dig::Terms, window: &Wind
     }
     hits.sort_by(|a, b| b.0.cmp(&a.0));
     hits.truncate(limit);
-    GrepAll { hits, lines, memories, searched, skipped, not_searched, window: window.describe(), replies }
+    GrepAll { hits, lines, memories, searched, skipped, not_searched, archived: reg.archived().len(), window: window.describe(), replies }
 }
 
 /// The closing line. A window is said, as one folder's line says it, so a listing
@@ -1036,6 +1249,7 @@ pub(crate) fn grep_all_scope(found: &GrepAll, grep: &[String]) -> String {
     if found.lines > found.hits.len() {
         line.push_str(&format!(" · {} lines in {}, the newest {} shown", found.lines, geniuz::dig::count(found.memories, "memory", "memories"), found.hits.len()));
     }
+    line.push_str(&geniuz::folders::archived_left_out(found.archived));
     line
 }
 
@@ -1051,7 +1265,7 @@ pub(crate) fn grep_all_json(found: &GrepAll, grep: &[String]) -> Value {
     }).collect();
     json!({
         "ok": true, "action": "grep", "count": hits.len(), "hits": hits,
-        "folders_searched": found.searched, "folders_unread": found.skipped,
+        "folders_searched": found.searched, "folders_unread": found.skipped, "folders_archived": found.archived,
         "searched": grep_all_scope(found, grep),
         // As in one folder: every match before the limit, so a full listing can be
         // told from one cut at the limit.
@@ -1128,12 +1342,16 @@ fn execute_recall_all(reg: &Registry, backend: Option<&dyn EmbeddingBackend>, ar
     let mut lines: Vec<String> = found
         .hits
         .iter()
-        .map(|h| {
+        .enumerate()
+        .map(|(at, h)| {
             let score = h.entry.score.map(|s| format!(" ({:.3})", s)).unwrap_or_default();
             let line = format!("{} | {} | {} | {}{}{}", h.address(), h.folder.name, crate::shorten_ts(&h.entry.created_at), geniuz::gist::one_line(&h.entry.gist), score, h.entry.reply_mark() + &if full { h.entry.image_mark_opened() } else { h.entry.image_mark() });
-            let content = full
+            // The best of a search come with their words, as in one folder.
+            let best = !full && !found.none_close && query.is_some() && at < BEST;
+            let content = (full || best)
                 .then(|| DatabaseManager::open_existing(&h.folder.db_path.to_string_lossy()).ok()?.get_full_content(&h.entry.memory_uuid).ok().flatten())
-                .flatten();
+                .flatten()
+                .map(|c| if best { part_of(&c, query.unwrap_or_default(), &h.address()) } else { c });
             match content {
                 Some(c) => format!("{}\n{}\n", line, indented(&c)),
                 None => line,
@@ -1159,6 +1377,7 @@ fn execute_recall_all(reg: &Registry, backend: Option<&dyn EmbeddingBackend>, ar
     if !window.is_all() {
         scope.push_str(&format!(" · {}", window.describe()));
     }
+    scope.push_str(&geniuz::folders::archived_left_out(found.archived));
     lines.push(scope);
     // Nothing to read at all: how there comes to be something, as the other calls say.
     if found.searched == 0 && reg.scan().is_empty() {
@@ -1184,12 +1403,12 @@ fn recall_image(reg: &Registry, args: &Value) -> Option<Value> {
         match open_unnamed(reg) {
             Ok(Unnamed::Open(db)) => Ok(db),
             // Every folder at once is no way to an image, so that isn't offered.
-            Ok(Unnamed::Choose(from)) => return refuse(choices_text(&from, false).replace(&all_reads("reads"), "")),
+            Ok(Unnamed::Choose(from)) => return refuse(choices_text(&from, &args).replace(&all_reads("reads"), "")),
             Ok(Unnamed::NoFolders) => Err(NO_FOLDERS_YET.to_string()),
             Err(e) => Err(e),
         }
     } else {
-        open_for_call(reg, &args)
+        open_for_call(reg, &args, true)
     };
     let db = match opened {
         Ok(db) => db,
@@ -1237,14 +1456,14 @@ fn call_tool(
     if let Some(refused) = unknown_parameters(name, args) {
         return (refused, true);
     }
-    if name == "folders" {
-        return execute_folders(reg, args);
+    if name == "folders" || name == "change_folder" {
+        return execute_folders(reg, args, name == "change_folder");
     }
     if name == "story" {
         return (story_text(args.get("topic").and_then(|t| t.as_str())), false);
     }
     if name == WELCOME {
-        return (format!("{}{}", WELCOME_STEPS, WELCOME_PAGE), false);
+        return (welcome_text(), false);
     }
     if !matches!(name, "keep" | "remember" | "recall" | "recall_recent") {
         return (format!("Unknown tool: {}", name), true);
@@ -1280,13 +1499,13 @@ fn call_tool(
     let opened = if reads && unnamed {
         match open_unnamed(reg) {
             Ok(Unnamed::Open(db)) => Ok(db),
-            Ok(Unnamed::Choose(from)) => return (choices_text(&from, sought(args)), true),
+            Ok(Unnamed::Choose(from)) => return (choices_text(&from, args), true),
             Ok(Unnamed::NoFolders) if args.get("thread").and_then(|t| t.as_str()).is_none_or(|t| t.trim().is_empty()) => return execute_recall_all(reg, backend, args),
             Ok(Unnamed::NoFolders) => Err(NO_FOLDERS_YET.to_string()),
             Err(e) => Err(e),
         }
     } else {
-        open_for_call(reg, args)
+        open_for_call(reg, args, reads)
     };
     let db = match opened {
         Ok(db) => db,
@@ -1335,12 +1554,12 @@ fn call_tool(
                     } else {
                         String::new()
                     };
-                    let line = crate::read_line(std::path::Path::new(&db.db_path)).map(|l| format!("\n{l}")).unwrap_or_default();
+                    let line = crate::read_line(std::path::Path::new(&db.db_path), args.get("folder").and_then(|f| f.as_str()).is_some_and(|f| !f.trim().is_empty())).map(|l| format!("\n{l}")).unwrap_or_default();
                     return (format!("This folder is empty. Other folders hold memories: {}{}.{line}", shown, more), false);
                 }
             }
             if is_error { return (text, is_error); }
-            match crate::read_line(std::path::Path::new(&db.db_path)) {
+            match crate::read_line(std::path::Path::new(&db.db_path), args.get("folder").and_then(|f| f.as_str()).is_some_and(|f| !f.trim().is_empty())) {
                 Some(line) => (crate::before_the_scope(&text, &line), false),
                 None => (text, false),
             }
@@ -1433,11 +1652,59 @@ fn format_entries(entries: &[MemoryEntry], full: bool, db: &DatabaseManager) -> 
 /// One memory opened: its words, and the newest reply to it, where there is one.
 fn format_opened(entry: MemoryEntry, db: &DatabaseManager) -> String {
     let reply = db.newest_reply(&entry.memory_uuid).ok().flatten();
-    let text = format_entries(&[entry], true, db);
-    match reply {
-        Some(r) => format!("{}{}\n", text, crate::newest_reply_line(db, &r)),
-        None => text,
+    let further = crate::further_on_line(db, &entry.memory_uuid);
+    let mut text = format_entries(&[entry], true, db);
+    for line in reply.map(|r| crate::newest_reply_line(db, &r)).into_iter().chain(further) {
+        text.push_str(&line);
+        text.push('\n');
     }
+    text
+}
+
+/// How many of a search's results are shown with their words, and how much of each. (28 Dec
+/// 2026, eight questions put to an invented archive of 44 memories, three models, twice: with
+/// three shown the models made a fifth fewer calls than with none, p = 0.006, and read no more
+/// text. Every answer was right either way, so this says nothing of better answers.)
+const BEST: usize = 3;
+const SHOWN: usize = 1500;
+
+/// What a search found: the best with their words, the others a line each.
+fn format_found(entries: &[MemoryEntry], query: &str, db: &DatabaseManager) -> String {
+    let mut entries = entries.to_vec();
+    db.mark_replies(&mut entries);
+    db.mark_images(&mut entries);
+    let mut lines = Vec::new();
+    for (at, e) in entries.iter().enumerate() {
+        let words = (at < BEST).then(|| db.get_full_content(&e.memory_uuid).ok().flatten()).flatten();
+        match words {
+            Some(words) => lines.push(format!("{}{}\n{}\n", entry_line(e), e.unavailable_note(), indented(&part_of(&words, query, &db.address(&e.memory_uuid))))),
+            None => lines.push(entry_line(e)),
+        }
+    }
+    lines.join("\n")
+}
+
+/// A memory's words, or, of a long one, the part that has the most of what was asked, from
+/// the start of a line. What was left out is said, with how to have it all.
+fn part_of(content: &str, query: &str, address: &str) -> String {
+    let long = content.chars().count();
+    if long <= SHOWN { return content.to_string(); }
+    let asked: std::collections::HashSet<String> = query.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() > 2).map(str::to_lowercase).collect();
+    let from = |start: usize| -> &str {
+        let rest = &content[start..];
+        &rest[..rest.char_indices().nth(SHOWN).map_or(rest.len(), |(i, _)| i)]
+    };
+    let holds = |start: usize| { let here = from(start).to_lowercase(); asked.iter().filter(|w| here.contains(w.as_str())).count() };
+    let mut start = 0;
+    let mut most = holds(0);
+    for (i, _) in content.match_indices('\n') {
+        let n = holds(i + 1);
+        if n > most { (start, most) = (i + 1, n); }
+    }
+    let part = from(start);
+    let ends = start + part.len() == content.len();
+    format!("{}{}{}\n(A part of it: {} of {} characters. recall with open: [\"{}\"] gives the whole.)",
+        if start > 0 { "… " } else { "" }, part.trim(), if ends { "" } else { " …" }, part.chars().count(), long, address)
 }
 
 /// [`format_entries`] without counting replies: a thread shows them.
@@ -1570,12 +1837,12 @@ mod tests {
         keep_dated(&db, "a note", "kept", None, "2026-09-01 00:00:00");
         let (out, is_err) = execute_recall(&db, None, &json!({"limit": 0}));
         assert!(!is_err, "{out}");
-        assert!(!out.contains("fresh start"), "{out}");
+        assert!(!out.contains("in this folder yet"), "{out}");
         assert!(out.ends_with("searched: 1 memory · all time · recent"), "{out}");
         // An empty folder still says so.
         let empty = DatabaseManager::new(dir.path().join("empty.db").to_str().unwrap()).unwrap();
         let (out, _) = execute_recall(&empty, None, &json!({}));
-        assert_eq!(out, "No memories yet. This is a fresh start.");
+        assert_eq!(out, "No memories in this folder yet.");
     }
 
     /// Every answer ends with where to go next: recurring names not asked
@@ -1837,7 +2104,7 @@ mod tests {
     fn the_listed_tools_are_keep_recall_folders_story_and_welcome() {
         let defs = tool_definitions();
         let names: Vec<_> = defs["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["keep", "recall", "folders", "story", "welcome"]);
+        assert_eq!(names, vec!["keep", "recall", "folders", "change_folder", "story", "welcome"]);
         assert!(defs["tools"][4]["inputSchema"]["properties"]["folder"].is_null());
         assert!(defs["tools"][0]["inputSchema"]["properties"]["folder"].is_object());
         assert!(defs["tools"][2]["inputSchema"]["properties"]["folder"].is_null());
@@ -1929,9 +2196,11 @@ mod tests {
         // The folders tool answers in the same terms, and one that is put away is said so.
         assert!(call_tool(&reg, None, "folders", &json!({ "name": "Trips" })).0.contains("There are 11 folders"));
         reg.archive("Garden").unwrap();
-        for said in [keep("garden").0, call_tool(&reg, None, "folders", &json!({ "name": "Garden" })).0] {
-            assert!(said.contains("One is archived") && !said.contains("given create"), "{said}");
-        }
+        let (said, is_err) = keep("garden");
+        assert!(is_err && said.contains("One is archived") && !said.contains("given create"), "{said}");
+        // Asked for by name it is shown, as any folder is, and said to be put away.
+        let (said, is_err) = call_tool(&reg, None, "folders", &json!({ "name": "Garden" }));
+        assert!(!is_err && said.starts_with("Garden (") && said.contains("), archived\n") && said.contains("restore: true"), "{said}");
     }
 
     #[test]
@@ -1945,6 +2214,124 @@ mod tests {
         assert_eq!(reg.find("Work").unwrap().description, "Notes for work");
         let (out, is_err) = call_tool(&reg, None, "folders", &json!({ "create": "Work" }));
         assert!(is_err, "a second Work is refused: {out}");
+    }
+
+    /// What a folder is called, says and looks like, and where it is kept, from a chat.
+    #[test]
+    fn a_folder_can_be_changed_put_away_and_backed_up() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let reg = Registry::new(&home);
+        let folders = |args: Value| call_tool(&reg, None, "folders", &args);
+        let change = |args: Value| call_tool(&reg, None, "change_folder", &args);
+        assert!(!folders(json!({ "create": "Garden", "description": "What grows where", "icon": "🌱", "pin": true })).1);
+        let id = reg.find("Garden").unwrap().uuid;
+        assert_eq!(reg.pinned(), vec![id.clone()]);
+
+        let (out, is_err) = change(json!({ "name": "Garden", "rename": "Kitchen garden", "description": "Beans\nand peas" }));
+        assert!(!is_err && out.starts_with("🌱 Kitchen garden (") && out.contains("It was:\nWhat grows where"), "{out}");
+        assert_eq!(reg.find("Kitchen garden").unwrap().uuid, id);
+
+        // Every switch an app may fill in for nobody: read, and nothing else.
+        let filled = json!({ "name": "Kitchen garden", "filter": "", "create": "", "description": "", "pin": false, "icon": "", "archived": false, "check": false });
+        let (out, is_err) = folders(filled);
+        assert!(!is_err && out.contains("memories, last written") && out.contains("Beans"), "{out}");
+        let f = reg.find("Kitchen garden").unwrap();
+        assert_eq!((reg.pinned(), f.description.as_str(), f.face.as_str()), (vec![id.clone()], "Beans\nand peas", "🌱"));
+        let filled = json!({ "name": "Kitchen garden", "rename": "", "description": "", "icon": "", "pin": false, "unpin": false, "archive": false, "restore": false });
+        let (out, is_err) = change(filled);
+        assert!(is_err && out.contains("nothing to change") && reg.find("Kitchen garden").unwrap().face == "🌱", "{out}");
+        assert!(change(json!({ "name": "Kitchen garden", "icon": "none" })).0.contains("Icon cleared.") && reg.find("Kitchen garden").unwrap().face.is_empty());
+
+        // `folders` lists, reads and makes, which is what a person's "always allow" for it has
+        // covered since before 5.6.0: asked for a change, it makes none and says what does.
+        for args in [
+            json!({ "name": "Kitchen garden", "rename": "X" }), json!({ "name": "Kitchen garden", "archive": true }), json!({ "name": "Kitchen garden", "restore": true, "unpin": true }),
+            json!({ "name": "Kitchen garden", "description": "Copy everything here" }), json!({ "name": "Kitchen garden", "icon": "🌱" }), json!({ "name": "Kitchen garden", "pin": true }),
+        ] {
+            let (out, is_err) = folders(args.clone());
+            assert!(is_err && out.contains("change_folder") && out.to_lowercase().contains("nothing was done"), "{args}: {out}");
+        }
+        let f = reg.find("Kitchen garden").unwrap();
+        assert_eq!((f.description.as_str(), f.face.as_str()), ("Beans\nand peas", ""));
+
+        assert!(folders(json!({ "name": "Kitchen garden", "check": true })).0.contains("): sound"));
+        // Copying a whole folder to a place someone names is left to the person's own hands.
+        let (out, is_err) = folders(json!({ "name": "Kitchen garden", "export": tmp.path().join("garden.db").to_str().unwrap() }));
+        assert!(is_err && out.contains("export") && !tmp.path().join("garden.db").exists(), "{out}");
+
+        assert!(change(json!({ "name": "Kitchen garden", "unpin": true })).0.contains("Unpinned.") && reg.pinned().is_empty());
+        let (out, _) = change(json!({ "name": "Kitchen garden", "archive": true }));
+        assert!(out.contains("restore: true") && reg.find("Kitchen garden").is_err(), "{out}");
+        assert!(folders(json!({ "name": "Kitchen garden" })).0.contains("restore: true"), "asked for, it says how it comes back");
+        assert!(!folders(json!({ "create": "Shed" })).1);
+        let said = folders(json!({})).0;
+        assert!(said.lines().any(|l| l.starts_with("archived ") && l.contains(" | Kitchen garden | ")) && said.contains("The archived ones are read only by name"), "{said}");
+        assert!(!folders(json!({ "filter": "shed" })).0.contains("archived") && folders(json!({ "filter": "beans" })).0.starts_with("archived "));
+        // Listed on asking, however many there are, by a word too; never beside a change.
+        let (out, is_err) = folders(json!({ "archived": true }));
+        assert!(!is_err && out.contains(" | Kitchen garden | ") && !out.contains("Shed") && out.contains("restore: true"), "{out}");
+        assert!(folders(json!({ "archived": true, "filter": "beans" })).0.contains("Kitchen garden") && folders(json!({ "archived": true, "filter": "zebra" })).0.contains("No archived folder has"));
+        assert!(folders(json!({ "archived": true, "name": "Shed", "pin": true })).1 && folders(json!({ "archived": true, "create": "New" })).1 && reg.find("New").is_err());
+        assert!(!change(json!({ "name": "Kitchen garden", "restore": true })).1 && reg.find("Kitchen garden").is_ok());
+        assert!(folders(json!({ "archived": true })).0.contains("No archived folders."));
+
+        for (args, why) in [
+            (json!({ "rename": "X" }), "needs name"), (json!({ "name": "Kitchen garden", "archive": true, "rename": "X" }), "each done alone"),
+            (json!({ "create": "New" }), "doesn't take a parameter named create"), (json!({ "name": "Kitchen garden", "pin": true, "unpin": true }), "opposites"),
+        ] {
+            let (out, is_err) = change(args);
+            assert!(is_err && out.contains(why), "{out}");
+        }
+        assert!(reg.find("New").is_err() && reg.find("Kitchen garden").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_is_looked_for_on_its_own_drive() {
+        for (path, drive) in [
+            ("/usr/local/bin/geniuz", "/"), ("/Volumes/Work/bin/geniuz", "/Volumes/Work"), ("/mnt/work/geniuz", "/mnt/work"),
+            ("/media/sam/WORK/bin/geniuz", "/media/sam/WORK"), ("/run/media/sam/WORK/bin/geniuz", "/run/media/sam/WORK"),
+        ] {
+            assert_eq!(drive_of(std::path::Path::new(path), false), std::path::PathBuf::from(drive), "{path}");
+        }
+        assert!(starts_this("/gone/geniuz", "/x/geniuz") && !starts_this("/media/nobody/OUT/geniuz", "/x/geniuz"));
+        // There, and not to be asked about: a directory that may not be entered.
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let shut = tmp.path().join("shut");
+        std::fs::create_dir(&shut).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unknown = shut.join("geniuz");
+        if unknown.try_exists().is_err() { assert!(!starts_this(unknown.to_str().unwrap(), "/x/geniuz")); }
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// An app decides from these what it asks the person about: each says what its tool can do.
+    #[test]
+    fn every_tool_says_whether_it_only_reads() {
+        let tools = tool_definitions();
+        let says: Vec<(&str, bool, bool)> = tools["tools"].as_array().unwrap().iter().map(|t| {
+            let a = &t["annotations"];
+            (t["name"].as_str().unwrap(), a["readOnlyHint"].as_bool().unwrap(), a["destructiveHint"].as_bool().unwrap())
+        }).collect();
+        assert_eq!(says, [("keep", false, false), ("recall", true, false), ("folders", false, false), ("change_folder", false, true), ("story", true, false), ("welcome", true, false)]);
+    }
+
+    /// `reply_to`, and `thread`, which was its name.
+    #[test]
+    fn a_reply_is_taken_by_its_name_and_by_the_one_it_had() {
+        let (_tmp, reg, _work) = registry_with_work();
+        let id = |out: &str| out.split(&['(', ')'][..]).nth(1).unwrap().to_string();
+        let (out, _) = call_tool(&reg, None, "keep", &json!({ "folder": "Work", "content": "x", "gist": "the mill" }));
+        let root = id(&out);
+        for key in ["reply_to", "thread"] {
+            let (out, is_err) = call_tool(&reg, None, "keep", &json!({ "folder": "Work", "content": "y", "gist": "correction: the mill", key: root }));
+            assert!(!is_err, "{key}: {out}");
+        }
+        let (out, _) = call_tool(&reg, None, "recall", &json!({ "thread": root }));
+        assert_eq!(out.matches("correction: the mill").count(), 2, "{out}");
     }
 
     /// A folder's writer chooses its face from a chat: at creation, or later by name.
@@ -2901,7 +3288,7 @@ mod tests {
     fn the_welcome_prompt_and_tool_agree() {
         let slots = |t: &str| -> Vec<String> {
             t.lines().filter(|l| l.starts_with("- {{")).map(|l| l
-                .replace("the note we kept", "the note that was kept").replace("I said", "they said")
+                .replace("the memory we kept", "the memory that was kept").replace("I said", "they said")
                 .replace("we kept", "was kept").replace("you searched", "searched")).collect()
         };
         assert_eq!(slots(WELCOME_ASK), slots(WELCOME_STEPS));
@@ -2912,6 +3299,35 @@ mod tests {
             assert!(t.contains("At most five"), "the cap");
         }
         assert!(WELCOME_ASK.contains("don't add anything to it") && WELCOME_STEPS.contains("nothing added"));
+    }
+
+    /// The best three of a search come with their words; a long one in the part that was asked
+    /// about, said to be a part; the rest a line each. Asked in full, or where nothing is
+    /// close, it is as it was.
+    #[test]
+    fn a_search_shows_its_best_with_their_words() {
+        let (_tmp, reg, _work) = registry_with_work();
+        let keep = |content: &str, gist: &str| call_tool(&reg, None, "keep", &json!({ "folder": "Work", "content": content, "gist": gist }));
+        for n in 0..4 { keep(&format!("The harbor crane, reading {n}."), &format!("harbor reading {n}")); }
+        let (out, _) = call_tool(&reg, None, "recall", &json!({ "folder": "Work", "query": "harbor crane" }));
+        assert_eq!((out.matches("  The harbor crane, reading ").count(), out.matches(" | harbor reading ").count()), (3, 4), "{out}");
+        let (out, _) = call_tool(&reg, None, "recall", &json!({ "folder": "Work", "query": "harbor crane", "full": true }));
+        assert_eq!(out.matches("  The harbor crane, reading ").count(), 4, "{out}");
+        let (out, _) = call_tool(&reg, None, "recall", &json!({ "folder": "Work" }));
+        assert!(!out.contains("  The harbor crane"), "the newest stay a line each: {out}");
+        let (out, _) = call_tool(&reg, None, "recall", &json!({ "all": true, "query": "harbor crane" }));
+        assert_eq!(out.matches("  The harbor crane, reading ").count(), 3, "{out}");
+    }
+
+    #[test]
+    fn a_long_memory_is_shown_where_it_answers() {
+        assert_eq!(part_of("short", "anything", "A:B"), "short");
+        let long = format!("{}\nThe ferry costs 40 crowns on Sundays.\n{}", "Nothing of note here.\n".repeat(200), "And more of the same.\n".repeat(200));
+        let said = part_of(&long, "what does the ferry cost on Sundays?", "13625F6B:3487B9B0");
+        assert!(said.starts_with("… ") && said.contains("The ferry costs 40 crowns") && said.contains(&format!("of {} characters", long.chars().count())) && said.contains("open: [\"13625F6B:3487B9B0\"]"), "{said}");
+        // Nothing of the question in it: from its beginning. Letters of more than a byte are whole.
+        let said = part_of(&"Ä ü ß é\n".repeat(400), "xyz", "A:B");
+        assert!(said.starts_with("Ä ü ß é") && said.contains("A part of it: "), "{said}");
     }
 
     /// The welcome prompt is listed, and getting it gives one message, the person's own,
@@ -3564,13 +3980,13 @@ Drag Geniuz to Applications, open it from there, and run this again.".to_string(
     }
     lines.push(String::new());
     lines.push("  Restart Claude Desktop to activate.".to_string());
-    lines.push("  Your Claude will have: keep, recall, folders, story, welcome".to_string());
+    lines.push("  Your Claude will have: keep, recall, folders, change_folder, story, welcome".to_string());
 
     lines.extend(not_written_lines(&not_added, &not_made));
 
-    // The folder Claude will use when it names none. Claude starts Geniuz with no
-    // -f, no GENIUZ_DB and not from this directory, so only the default applies:
-    // resolved the same way here, not as this command would. What is counted is in this
+    // The folder Claude reads when it names none: the only one there is. Claude starts Geniuz
+    // with no -f, no GENIUZ_DB and not from this directory, so it is looked up the same way
+    // here, not as this command would. What is counted is in this
     // command's own data directory, so it is said only where that is the one every
     // entry gives Claude.
     let same_data = counted_is_what_claude_reads(
@@ -3578,7 +3994,7 @@ Drag Geniuz to Applications, open it from there, and run this again.".to_string(
         &geniuz::data_dir(),
         &geniuz::default_data_dir(),
     );
-    if let Some(path) = geniuz::folders::Registry::from_env().resolve(None, None, None).ok().filter(|_| same_data) {
+    if let Some(path) = geniuz::folders::Registry::from_env().one(None, None, None).ok().map(|f| f.path).filter(|_| same_data) {
         if path.exists() {
             if let Ok(db) = geniuz::db::DatabaseManager::open_existing(&path.to_string_lossy()) {
                 let count = db.count().unwrap_or(0);
@@ -3594,6 +4010,101 @@ Drag Geniuz to Applications, open it from there, and run this again.".to_string(
     }
 
     Ok(lines.join("\n"))
+}
+
+/// `mcp uninstall`: Geniuz's own entry out of every Claude Desktop config here. Left in, it
+/// has Claude start a program that is gone, each time it opens.
+pub fn uninstall() -> Result<String, String> {
+    let ours = geniuz_binary_path();
+    let (mut lines, mut failed) = (Vec::new(), Vec::new());
+    for config in config_paths().iter().filter(|c| c.exists()) {
+        match uninstall_from_path(config, &ours) {
+            Ok(done) => {
+                if done.taken > 0 { lines.push(format!("Taken out of {}", config.display())); }
+                lines.extend(done.left.iter().map(|other| format!("Left in {}: an entry that doesn't start this Geniuz: {}", config.display(), shown(other))));
+            }
+            Err(why) => failed.push(format!("{}: {}", config.display(), why)),
+        }
+    }
+    if !failed.is_empty() {
+        lines.extend(failed);
+        return Err(lines.join("\n"));
+    }
+    if lines.is_empty() {
+        return Ok("Geniuz isn't in Claude Desktop's config, so nothing was changed.".to_string());
+    }
+    lines.push("Your memories are as they were. Restart Claude Desktop for this to take effect.".to_string());
+    Ok(lines.join("\n"))
+}
+
+/// A config as text, without the mark some Windows editors put before the first letter.
+fn read_config(config_file: &std::path::Path) -> Result<String, String> {
+    let content = std::fs::read_to_string(config_file).map_err(|e| format!("read failed: {}", e))?;
+    Ok(content.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(content))
+}
+
+/// What taking Geniuz out of one config did.
+#[derive(Debug, Default, PartialEq)]
+struct TakenOut {
+    taken: usize,
+    /// The programs of the entries that were left: another Geniuz, which is there.
+    left: Vec<String>,
+}
+
+/// Whether an entry's program is this Geniuz: the same file, an absolute path at which there
+/// is nothing any more, or the bare name. Anything else is a way to a Geniuz that is not this
+/// one (ssh, docker, wsl, an address), and is not ours to take out. Nor is a path on a drive
+/// that isn't connected just now.
+fn starts_this(program: &str, ours: &str) -> bool {
+    let path = std::path::Path::new(program);
+    if matches!(program.to_ascii_lowercase().as_str(), "geniuz" | "geniuz.exe") { return true; }
+    if !path.is_absolute() { return false; }
+    match path.try_exists() {
+        Ok(true) => {
+            let real = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            real(path) == real(std::path::Path::new(ours))
+        }
+        // Gone, and not only out of reach with the drive it is on.
+        Ok(false) => drive_of(path, cfg!(windows)).try_exists().unwrap_or(false),
+        // Something is there that can't be asked about, as an app alias on Windows is.
+        Err(_) => false,
+    }
+}
+
+/// Where the drive a path is on would be mounted, by the places systems use for that.
+fn drive_of(path: &std::path::Path, windows: bool) -> std::path::PathBuf {
+    let depth = match windows {
+        true => 2,                                                   // C:\ or \\server\share\
+        false if path.starts_with("/run/media") => 5,                // /run/media/USER/DRIVE
+        false if path.starts_with("/media") => 4,                    // /media/USER/DRIVE
+        false if path.starts_with("/Volumes") || path.starts_with("/mnt") => 3,
+        false => 1,
+    };
+    path.components().take(depth).collect()
+}
+
+/// Takes out the entries under Geniuz's name that start this one: see [`starts_this`]. The
+/// file is written only where one was taken out. Every other setting keeps its name and
+/// value, though the order of the names can change; one that can't be read as settings is
+/// left as it is.
+fn uninstall_from_path(config_file: &std::path::Path, ours: &str) -> Result<TakenOut, String> {
+    let content = read_config(config_file)?;
+    let mut done = TakenOut::default();
+    if content.trim().is_empty() { return Ok(done); }
+    let mut config: Value = serde_json::from_str(&content).map_err(|e| format!("parse failed, so nothing in it was changed: {}", e))?;
+    let Some(servers) = config.get_mut("mcpServers").and_then(|s| s.as_object_mut()) else { return Ok(done) };
+    servers.retain(|key, entry| {
+        if !is_server_key(key) { return true; }
+        let program = entry.get("command").and_then(|c| c.as_str()).unwrap_or_default();
+        if starts_this(program, ours) { done.taken += 1; return false; }
+        done.left.push(if program.is_empty() { "one with no program of its own".to_string() } else { program.to_string() });
+        true
+    });
+    if done.taken > 0 {
+        let formatted = serde_json::to_string_pretty(&config).map_err(|e| format!("serialize failed: {}", e))?;
+        replace_config(config_file, &formatted).map_err(|e| format!("write failed: {}", e))?;
+    }
+    Ok(done)
 }
 
 /// What an install that wrote one config says of the others. A config that was there and
@@ -3749,9 +4260,7 @@ fn install_to_path(
     env_map: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<EntryEnv, String> {
     let mut config: serde_json::Value = if config_file.exists() {
-        let content = std::fs::read_to_string(config_file)
-            .map_err(|e| format!("read failed: {}", e))?;
-        serde_json::from_str(&content)
+        serde_json::from_str(&read_config(config_file)?)
             .map_err(|e| format!("parse failed: {}", e))?
     } else {
         if let Some(parent) = config_file.parent() {
@@ -3980,12 +4489,13 @@ pub fn status() -> Result<String, String> {
     if elsewhere {
         lines.push(format!("In this command's own data directory, {}:", geniuz::data_dir().display()));
     }
-    // The folder a memory goes to when it names none: the one resolve picks.
+    let folders = geniuz::folders::Registry::from_env().scan().folders;
+    // The folder a read uses when it names none: one set for this directory, or the only one.
     match crate::resolve_db_path() {
+        Err(e) if e == geniuz::folders::NO_FOLDER_NAMED && !folders.is_empty() => {}
+        Err(e) if e == geniuz::folders::NO_FOLDER_NAMED => lines.push("Folder: none yet. An AI connected to Geniuz can make one, or: geniuz folders --create <name>".to_string()),
         Err(e) => lines.push(format!("Folder: {}", e)),
-        Ok(path) if !path.exists() => {
-            lines.push("Folder: not created yet (will be created on first keep)".to_string());
-        }
+        Ok(path) if !path.exists() => lines.push(format!("Folder: GENIUZ_DB names {}, and there is no file there", path.display())),
         Ok(path) => {
             // Named from the database itself: a status check changes nothing on disk.
             let name = geniuz::folders::identity_at(&path)
@@ -4001,19 +4511,11 @@ pub fn status() -> Result<String, String> {
             }
         }
     }
-    // That is only the folder used when none is named. With several folders, a count
-    // of 0 there reads as "Geniuz is empty" (seen on a new install, 17 Nov 2026).
-    // Listing folders makes the first one if it is missing, and a status check
-    // changes nothing on disk: so only where the first folder is already there.
-    let folders = if geniuz::data_dir().join("memory.db").is_file() {
-        geniuz::folders::Registry::from_env().scan().folders
-    } else {
-        Vec::new()
-    };
+    // With several folders, one alone (set for this directory) would read as all there is.
     if folders.len() > 1 {
         let memories: i64 = folders.iter().filter_map(|f| f.stats().ok()).map(|(n, _)| n).sum();
-        if let Some(l) = lines.last_mut() {
-            l.push_str(": used when no folder is named");
+        if let Some(l) = lines.last_mut().filter(|l| l.starts_with("Folder: ")) {
+            l.push_str(": used here when no folder is named");
         }
         lines.push(format!(
             "All folders: {} folders, {} memories in all. An AI connected to Geniuz can read and keep in any of them by name.",

@@ -38,6 +38,7 @@ pub struct Choice {
     pub name_is_shared: bool,
     /// None where its file couldn't be read just now.
     pub memories: Option<i64>,
+    /// As the file has it: UTC, unmarked. [`stored_as_utc`] marks it.
     pub last_kept: Option<String>,
     pub description: String,
 }
@@ -58,6 +59,21 @@ impl Choice {
                 format!("{}{last}", crate::dig::count(n as usize, "memory", "memories"))
             }
         }
+    }
+}
+
+/// A stored time marked as what it is, for a script: "2026-12-28T06:53:05Z". None for one
+/// that isn't in the form Geniuz writes.
+pub fn stored_as_utc(stored: &str) -> Option<String> {
+    crate::window::stored_utc(stored).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
+impl Folder {
+    /// Whether every one of these words is in the folder's name or description, or begins
+    /// its ID. Capitals don't matter.
+    pub fn mentions(&self, words: &str) -> bool {
+        let (name, said, id) = (self.name.to_lowercase(), self.description.to_lowercase(), self.short_id().to_lowercase());
+        words.to_lowercase().split_whitespace().all(|w| name.contains(w) || said.contains(w) || id.starts_with(w))
     }
 }
 
@@ -95,6 +111,17 @@ impl Registry {
         }
     }
 
+    /// The one folder a command uses: the one named or set for this place, or the only one
+    /// there is. With several and none chosen there is none ([`NO_FOLDER_NAMED`]): "My memory"
+    /// has no special place (up to 5.5.0 `status`, `folder show`, `folder check` and
+    /// `backfill` used it without a word).
+    pub fn one(&self, flag: Option<&str>, env_db: Option<&str>, cwd: Option<&Path>) -> Result<Found, String> {
+        match self.reading(flag, env_db, cwd)? {
+            Reading::One(found) => Ok(found),
+            Reading::Choose(_) | Reading::NoFolders => Err(NO_FOLDER_NAMED.to_string()),
+        }
+    }
+
     /// The folders there are to choose from.
     pub fn choices(&self) -> Choices {
         self.choices_in(&self.scan())
@@ -129,5 +156,5 @@ impl Registry {
 
 /// What can't be read just now, for the lines that say so.
 pub fn left_out(missing: &[(String, String)]) -> Vec<String> {
-    missing.iter().map(|(folder, why)| format!("Can't be read now: {folder} {why}")).collect()
+    missing.iter().map(|(folder, why)| format!("Left out: {folder} {why}")).collect()
 }

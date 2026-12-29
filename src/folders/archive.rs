@@ -2,6 +2,34 @@
 
 use super::*;
 
+/// Moves a folder's directory. Windows refuses it while any program has a file in it open,
+/// which a search has for a moment as it fills in vectors, so there it is tried for two
+/// seconds before it is given up.
+fn rename_folder(from: &Path, to: &Path) -> std::io::Result<()> {
+    let tries = if cfg!(windows) { 20 } else { 1 };
+    for _ in 1..tries {
+        match std::fs::rename(from, to) {
+            Err(e) if held_open(&e) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            done => return done,
+        }
+    }
+    std::fs::rename(from, to)
+}
+
+/// "Access is denied" (5) and "being used by another process" (32), as Windows says of a
+/// directory in which a file is open.
+fn held_open(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5 | 32))
+}
+
+/// Why a folder wasn't put away or brought back.
+fn couldnt_move(name: &str, dir: &Path, e: &std::io::Error, windows: bool) -> String {
+    if windows && held_open(e) {
+        return format!("{name} is busy just now: a program has it open, such as a search that is still running. Nothing was changed. Try again in a moment. ({e})");
+    }
+    format!("Couldn't move {}: {}", dir.display(), e)
+}
+
 impl Registry {
     /// Retire a folder by moving it into `archive/` beside itself, one level
     /// below where Geniuz reads. Nothing is deleted, and `restore` brings it back.
@@ -36,8 +64,7 @@ impl Registry {
         if target.exists() {
             return Err(format!("{} already exists.", target.display()));
         }
-        std::fs::rename(&dir, &target)
-            .map_err(|e| format!("Couldn't move {}: {}", dir.display(), e))?;
+        rename_folder(&dir, &target).map_err(|e| couldnt_move(&folder.name, &dir, &e, cfg!(windows)))?;
         Ok(target)
     }
 
@@ -158,7 +185,7 @@ impl Registry {
         if target.exists() {
             return Err(format!("{} already exists.", target.display()));
         }
-        std::fs::rename(dir, &target).map_err(|e| format!("Couldn't move {}: {}", dir.display(), e))?;
+        rename_folder(dir, &target).map_err(|e| couldnt_move(&folder.name, dir, &e, cfg!(windows)))?;
         self.find_now(&folder.uuid)
     }
 }
@@ -219,4 +246,46 @@ pub(super) fn archived_in(root: &Path, mut seen: Option<&mut Remembered>) -> Vec
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder that is only busy isn't said to be one the person may not touch.
+    #[test]
+    fn a_busy_folder_is_said_to_be_busy() {
+        for code in [5, 32] {
+            let said = couldnt_move("Work", Path::new("/x/Work"), &std::io::Error::from_raw_os_error(code), true);
+            assert!(said.starts_with("Work is busy just now") && said.contains("Nothing was changed. Try again in a moment."), "{said}");
+        }
+        // Another reason, and the same number where it means something else, are said as they are.
+        for (code, windows) in [(3, true), (5, false)] {
+            assert!(couldnt_move("Work", Path::new("/x/Work"), &std::io::Error::from_raw_os_error(code), windows).starts_with("Couldn't move /x/Work: "));
+        }
+    }
+
+    /// On Windows a folder with a file open can't be moved: it is refused in those words,
+    /// stays whole, and goes once the file is closed. Elsewhere it moves at once.
+    #[test]
+    fn a_folder_in_which_a_file_is_open_waits_and_then_goes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let reg = Registry::new(&home);
+        let work = reg.create("Work", "", None).unwrap();
+        let open = std::fs::File::open(&work.db_path).unwrap();
+        let first = reg.archive("Work");
+        if cfg!(windows) {
+            assert!(first.unwrap_err().starts_with("Work is busy just now"));
+            // Let go of within the two seconds, it goes without a word.
+            let closing = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(500)); drop(open); });
+            reg.archive("Work").unwrap();
+            closing.join().unwrap();
+        } else {
+            first.unwrap();
+            drop(open);
+        }
+        assert!(reg.scan().folders.is_empty() && reg.archived().len() == 1);
+    }
 }

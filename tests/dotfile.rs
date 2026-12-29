@@ -105,7 +105,7 @@ fn mcp_status(home: &Path, cwd: &Path) -> Option<String> {
     }
     let out = command(home, cwd, &["mcp", "status"]).env("HOME", &person).env_remove("XDG_CONFIG_HOME").output().unwrap();
     let said = format!("{}{}", text(&out).0, text(&out).1);
-    assert!(said.contains(&*person.to_string_lossy()) && said.contains("\nFolder: "), "{said}");
+    assert!(said.contains(&*person.to_string_lossy()) && (said.contains("\nFolder: ") || said.contains("\nAll folders: ")), "{said}");
     Some(said)
 }
 #[cfg(not(unix))]
@@ -191,7 +191,7 @@ fn a_link_is_refused_and_nothing_of_the_file_it_leads_to_is_said() {
         }
         let why = not_used(&project.join(".geniuz-folder"), "it is a link");
         let said = refused(&home, &cwd, &["recall"]);
-        assert!(said.starts_with(&format!("{why}\nNothing was read.\nYou have 2 folders.")) && !said.contains("garden"), "{said}");
+        assert!(said.starts_with(&format!("{why}\nNothing was read yet. You have 2 folders: ")) && !said.contains("garden"), "{said}");
         let (answers, _) = mcp(&home, &cwd, &[("recall", json!({}))]);
         assert!(answers[0].1 && answers[0].0.starts_with(&format!("Error: {why}\nNothing was read. The same recall with folder set to one")), "{}", answers[0].0);
         assert!(worked(&home, &cwd, &["recall", "--all"]).contains("garden"), "asked for, every folder is read");
@@ -260,7 +260,7 @@ fn a_name_no_folder_has_is_refused_by_where_it_stands_and_not_by_what_it_says() 
     for args in [&["recall"][..], &["recent"], &["status"], &["status", "--json"], &["folder", "show"]] {
         let said = refused(&home, &project, args);
         // A recall also lists the folders there are.
-        let then = if args[0].starts_with("rec") { "\nNothing was read.\nYou have 2 folders." } else { " Name one with -f <folder>; `geniuz folder list` lists them." };
+        let then = if args[0].starts_with("rec") { "\nNothing was read yet. You have 2 folders: " } else { " Name one with --folder NAME; `geniuz folders` lists them." };
         assert!(said.starts_with(&format!("{why}{then}")), "{args:?}: {said}");
     }
     let (answers, _) = mcp(&home, &project, &[("recall", json!({})), ("recall", json!({ "query": "invoice" }))]);
@@ -328,7 +328,7 @@ fn status_says_which_file_was_passed_over_and_why() {
     std::fs::write(&file, "Marigold\nHyacinth\n").unwrap();
     for args in [&["status"][..], &["status", "--json"], &["folder", "show"]] {
         let said = refused(&home, &project, args);
-        assert_eq!(said.trim_end(), format!("{} Name one with -f <folder>; `geniuz folder list` lists them.",
+        assert_eq!(said.trim_end(), format!("{} Name one with --folder NAME; `geniuz folders` lists them.",
             not_used(&file, "it holds something other than a folder's name or ID")), "{args:?}");
     }
 

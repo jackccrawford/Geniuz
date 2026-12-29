@@ -13,7 +13,7 @@ export async function mount(container) {
   root.innerHTML = `
     <header class="main-header">
       <h1 class="main-header__title">Archived</h1>
-      <p class="main-header__sub">Hidden, not deleted. Restoring puts a folder back exactly as it was.</p>
+      <p class="main-header__sub">Put away, not deleted. Restoring puts a folder back exactly as it was.</p>
     </header>
     <div class="main-body">
       <div class="archived-list"></div>

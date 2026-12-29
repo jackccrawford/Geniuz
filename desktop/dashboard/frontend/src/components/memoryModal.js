@@ -79,6 +79,10 @@ export async function openMemory(uuid, { onClose, folder = null } = {}) {
       <span class="memory-modal__answered-says">${Number(m.replies) > 1 ? `${Number(m.replies)} replies, the newest` : 'A reply'} from ${su.esc(su.timeFull(m.newest_reply.created_at))}</span>
       <span class="memory-modal__answered-gist">${su.esc(m.newest_reply.gist || '(no gist)')}</span>
     </button>` : ''}
+    ${m.last_further_on ? `<button type="button" class="memory-modal__answered memory-modal__further">
+      <span class="memory-modal__answered-says">${Number(m.further_on) > 1 ? `${Number(m.further_on)} more further on in this thread, the last` : 'One more further on in this thread,'} from ${su.esc(su.timeFull(m.last_further_on.created_at))}</span>
+      <span class="memory-modal__answered-gist">${su.esc(m.last_further_on.gist || '(no gist)')}</span>
+    </button>` : ''}
     <div class="memory-modal__text">${text ? su.renderText(text) : ''}</div>
     ${(m.images || []).length ? `<div class="memory-modal__images">${m.images.map((i) => i.unavailable ? `
       <figure class="memory-modal__image memory-modal__image--withdrawn">
@@ -112,7 +116,8 @@ export async function openMemory(uuid, { onClose, folder = null } = {}) {
     replyTo({ uuid: m.uuid, folder: folderId, gist: m.gist });
   });
   // A memory can't be changed, so what puts it right is a reply: named above its words.
-  d.querySelector('.memory-modal__answered')?.addEventListener('click', () => openMemory(m.newest_reply.uuid, { onClose, folder }));
+  d.querySelector('.memory-modal__answered:not(.memory-modal__further)')?.addEventListener('click', () => openMemory(m.newest_reply.uuid, { onClose, folder }));
+  d.querySelector('.memory-modal__further')?.addEventListener('click', () => openMemory(m.last_further_on.uuid, { onClose, folder }));
   const idBtn = d.querySelector('.memory-modal__id');
   idBtn.addEventListener('click', async () => {
     try {

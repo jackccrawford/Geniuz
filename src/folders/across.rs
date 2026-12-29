@@ -10,6 +10,67 @@ pub fn parse_address(text: &str) -> Option<(String, String)> {
     (hex8(folder) && hex8(memory)).then(|| (folder.to_uppercase(), memory.to_uppercase()))
 }
 
+/// A memory's ID as it is typed: the 8 characters a list shows, or the whole of it.
+pub fn is_memory_id(text: &str) -> bool {
+    let s = text.trim();
+    let b = s.as_bytes();
+    match b.len() {
+        SHORT_ID => b.iter().all(u8::is_ascii_hexdigit),
+        36 => b.iter().enumerate().all(|(i, c)| if [8, 13, 18, 23].contains(&i) { *c == b'-' } else { c.is_ascii_hexdigit() }),
+        _ => false,
+    }
+}
+
+impl Registry {
+    /// The addresses of the memories with this ID, in whichever folders hold one. An ID names
+    /// a memory as an address does, so finding it reads nothing nobody asked for. A folder
+    /// that can't be read just now is passed over: the ID is then as good as not found. One
+    /// that is archived is looked in where no folder in use holds it: it can be read by name.
+    pub fn addresses_of(&self, id: &str) -> Vec<String> {
+        if !is_memory_id(id) {
+            return Vec::new();
+        }
+        let id = id.trim().to_uppercase();
+        let found = self.holding(&self.scan().folders, &id);
+        if found.is_empty() { self.holding(&self.archived(), &id) } else { found }
+    }
+
+    fn holding(&self, folders: &[Folder], id: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for f in folders {
+            let Ok(conn) = open_read_only(&f.db_path) else { continue };
+            let holds = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM memories WHERE substr(memory_uuid, 1, 8) = ?1 AND (length(?2) = 8 OR upper(memory_uuid) = ?2))",
+                [&id[..SHORT_ID], id], |r| r.get::<_, bool>(0));
+            if holds.unwrap_or(false) {
+                found.push(format!("{}:{}", f.short_id(), &id[..SHORT_ID]));
+            }
+        }
+        found
+    }
+}
+
+impl Registry {
+    /// The archived folder with this name or ID, where it is the only one.
+    pub fn archived_called(&self, name: &str) -> Option<Folder> {
+        let name = name.trim();
+        let mut found = self.archived().into_iter().filter(|f| name_key(&f.name) == name_key(name) || f.short_id().eq_ignore_ascii_case(name) || f.uuid.eq_ignore_ascii_case(name));
+        found.next().filter(|_| found.next().is_none())
+    }
+
+    /// The folder a read names: one in use, or else an archived one. What has been put away
+    /// can be looked into by whoever names it, as a directory called Archive can, and an
+    /// address goes on opening its memory; a search that names no folder passes it by, and
+    /// nothing is kept in it ([`Registry::find`] doesn't give it). A folder that is there and
+    /// can't be used is never covered by an archived one of its name.
+    pub fn find_to_read(&self, query: &str) -> Result<Folder, String> {
+        self.find(query).or_else(|why| match self.archived_called(query) {
+            Some(f) if why.starts_with("No folder called") => Ok(f),
+            _ => Err(why),
+        })
+    }
+}
+
 /// What to look for across every folder.
 pub enum Search<'a> {
     Recent,
@@ -31,6 +92,12 @@ impl Hit {
     }
 }
 
+/// The end of the line that says what was searched, where folders are archived: a memory in
+/// one of them isn't found, and without this nothing would say that it was left out.
+pub fn archived_left_out(n: usize) -> String {
+    if n == 0 { String::new() } else { format!(" · {} not searched", crate::dig::count(n, "archived folder", "archived folders")) }
+}
+
 /// The result of searching every folder.
 pub struct Across {
     pub hits: Vec<Hit>,
@@ -40,6 +107,8 @@ pub struct Across {
     pub skipped: Vec<String>,
     /// Folders known but not usable right now, each with the reason: see [`not_searched`].
     pub not_searched: Vec<(String, String)>,
+    /// How many archived folders there are, which are read only by name.
+    pub archived: usize,
     /// True where every folder that holds something could only be searched by the
     /// question's words: see [`crate::db::Searched`].
     pub by_words: bool,
@@ -52,7 +121,7 @@ pub struct Across {
 /// was typed, then newest.
 pub fn search_across(reg: &Registry, search: &Search, window: &Window, limit: usize) -> Across {
     let scan = reg.scan();
-    let mut out = Across { hits: Vec::new(), searched: 0, memories: 0, skipped: Vec::new(), not_searched: not_searched(&scan), by_words: false, none_close: false };
+    let mut out = Across { hits: Vec::new(), searched: 0, memories: 0, skipped: Vec::new(), not_searched: not_searched(&scan), archived: reg.archived().len(), by_words: false, none_close: false };
     let (mut by_words, mut by_meaning) = (false, false);
     let (mut none_close, mut some_close) = (false, false);
     // One allowance for all the folders together: each may hold memories that wait for

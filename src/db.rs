@@ -196,7 +196,7 @@ const VECTOR_BYTES: usize = crate::embedding::EMBEDDING_DIM * 4;
 
 /// The SQL that asks whether `column` holds a vector search can use. One put in by
 /// another program as text can have the right length, and search can't read it.
-fn usable_sql(column: &str) -> String {
+pub(crate) fn usable_sql(column: &str) -> String {
     format!("(typeof({column}) = 'blob' AND length({column}) = {VECTOR_BYTES})")
 }
 
@@ -2391,8 +2391,8 @@ pub struct ImageChange {
     pub image: ImageInfo,
     /// Short IDs of the memories that show it, oldest first.
     pub memories: Vec<String>,
-    /// Whether the old bytes were folded out of the write-ahead log as well as the file.
-    pub erased_from_log: bool,
+    /// Whether every copy of the old bytes is out of the file and its write-ahead log.
+    pub erased: bool,
 }
 
 const IMAGE_INFO_COLUMNS: &str = "image_uuid, media_type, width, height, bytes, tokens, created_at, used_by, withdrawn_at, replaced_at";
@@ -2570,6 +2570,28 @@ impl DatabaseManager {
         }))
     }
 
+    /// Where a thread went on below the direct replies: how many memories answer an answer to
+    /// this one, at any depth, and the last kept of them. None where the last word is a
+    /// direct reply, which [`Self::newest_reply`] names, or where there is nothing further.
+    pub fn further_on(&self, memory_uuid: &str) -> Result<Option<(usize, MemoryEntry)>, String> {
+        let gist = gist_sql("m.payload", 200);
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "{THREAD_DOWN} SELECT CAST(m.memory_uuid AS TEXT), {gist}, COALESCE(CAST(m.created_at AS TEXT), ''), m.parent_uuid,
+                    COUNT(*) OVER (), SUM(m.parent_uuid IS ?1) OVER ()
+               FROM memories m JOIN down ON m.memory_uuid = down.uuid
+              WHERE m.memory_uuid <> ?1 ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1"
+        )).map_err(|e| e.to_string())?;
+        let last = stmt.query_row([memory_uuid], |row| {
+            let parent: Option<String> = row.get(3)?;
+            Ok((row.get::<_, i64>(4)? - row.get::<_, i64>(5)?, MemoryEntry {
+                memory_uuid: row.get(0)?, gist: text_at(row, 1)?, created_at: row.get(2)?,
+                parent_uuid: parent, content: None, score: None, images: Vec::new(), images_unavailable: 0, replies: 0,
+            }))
+        }).optional().map_err(|e| format!("Query failed: {}", e))?;
+        Ok(last.filter(|(n, e)| *n > 0 && e.parent_uuid.as_deref() != Some(memory_uuid)).map(|(n, e)| (n as usize, e)))
+    }
+
     /// The images a memory shows, in order, without their bytes.
     pub fn images_of(&self, memory: &str) -> Result<Vec<ImageInfo>, String> {
         let Some(full) = self.resolve_uuid(memory)? else { return Ok(Vec::new()) };
@@ -2679,18 +2701,36 @@ impl DatabaseManager {
         tx.execute("DELETE FROM _meta WHERE key = 'image_change_allowed'", [])
             .map_err(|e| format!("Couldn't change the image: {}", e))?;
         tx.commit().map_err(|e| format!("Failed to commit: {}", e))?;
-        // The old bytes may still sit in the write-ahead log from when the image
-        // was kept. Folding the log into the file and emptying it removes them. A
-        // reader holding the log open can prevent that; say so rather than claim it.
-        let erased_from_log = conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0))
-            .map(|busy| busy == 0)
-            .unwrap_or(false);
+        // The image is withdrawn or replaced by now, whatever happens here: a copy that
+        // couldn't be cleared is something to say, not a reason to call it undone.
+        let erased = Self::clear(&conn).unwrap_or(false);
         let image = conn
             .query_row(&format!("SELECT {IMAGE_INFO_COLUMNS} FROM image_info WHERE image_uuid = ?1"), [&full], image_info_row)
             .map_err(|e| format!("Failed to read image: {}", e))?;
         let memories = self.memories_showing(&full)?;
-        Ok(ImageChange { image, memories, erased_from_log })
+        Ok(ImageChange { image, memories, erased })
+    }
+
+    /// Clear the folder's file of what images withdrawn or replaced before have left in it.
+    /// `false` if another program has the folder open, so a copy may remain in its log.
+    pub fn clear_erased(&self) -> Result<bool, String> {
+        Self::clear(&self.conn()?)
+    }
+
+    /// Write the file anew from what is in it now, and empty its log.
+    ///
+    /// Erasing a row where it stands isn't enough. As a folder grows, SQLite moves rows from
+    /// page to page, and a copy can stay behind in the unused part of a page, where nothing
+    /// reads it and nothing overwrites it. A rebuilt file holds only what the tables hold.
+    /// Memories keep their order: they are copied in the order of their rowids.
+    fn clear(conn: &Connection) -> Result<bool, String> {
+        conn.execute_batch("PRAGMA secure_delete = ON; VACUUM;")
+            .map_err(|e| format!("Couldn't clear the folder's file: {}", e))?;
+        // The old bytes may still sit in the write-ahead log. Folding the log into the file
+        // and emptying it removes them. A reader holding the log open can prevent that.
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0))
+            .map(|busy| busy == 0)
+            .map_err(|e| format!("Couldn't empty the folder's log: {}", e))
     }
 
     /// The short IDs of the memories that show an image, oldest first.
@@ -3009,7 +3049,7 @@ mod tests {
         assert_eq!(told["unavailable"], true);
         assert!(told.get("withdrawn_at").is_none(), "{told}");
         assert_eq!(change.memories, vec![a.uuid.clone(), b.uuid.clone()]);
-        assert!(change.erased_from_log);
+        assert!(change.erased);
         assert!(!holds(&on_disk()), "no trace of the bytes in the file or its log");
 
         // The row and its links stay, so both memories still point at it, as unavailable.
@@ -3045,6 +3085,81 @@ mod tests {
         let conn = db.conn().unwrap();
         assert!(conn.execute("UPDATE images SET width = 1", []).is_err());
         assert_eq!(conn.query_row("SELECT count(*) FROM _meta WHERE key = 'image_change_allowed'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    /// Bytes of these images still in the folder's file or its log: how many images left some.
+    fn images_left_in(file: &std::path::Path, images: &[Vec<u8>]) -> usize {
+        let mut all = std::fs::read(file).unwrap();
+        all.extend(std::fs::read(file.with_extension("db-wal")).unwrap_or_default());
+        let pieces: std::collections::HashSet<&[u8]> = all.windows(24).collect();
+        images.iter().filter(|i| i[30..].chunks_exact(24).any(|c| pieces.contains(c))).count()
+    }
+
+    /// A picture that doesn't compress, so its bytes are its own, `side` pixels each way.
+    fn noise(seed: u32, side: u32) -> crate::pictures::Picture {
+        let mut state = seed.wrapping_mul(2_654_435_761) | 1;
+        let im = image::RgbImage::from_fn(side, side, |_, _| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            image::Rgb([state as u8, (state >> 8) as u8, (state >> 16) as u8])
+        });
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(im)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        crate::pictures::prepare(&png).unwrap()
+    }
+
+    /// A folder that has grown: SQLite has moved rows from page to page and left copies of
+    /// them behind. Those go with the image too.
+    #[test]
+    fn an_image_leaves_nothing_behind_in_a_folder_that_has_grown() {
+        for side in [10, 40, 90] {
+            let (db, dir) = fresh_db();
+            let file = dir.path().join("memory.db");
+            let mut kept = vec![];
+            for n in 0..12 {
+                let p = noise(n * 97 + side, side + n);
+                let k = db.keep_with_images("pic", "pic", None, &[Attach::New(p.clone())], Some(&MockBackend)).unwrap();
+                kept.push((k.images[0].clone(), p.data.to_vec()));
+            }
+            let order = |db: &DatabaseManager| db.recent(50).unwrap().into_iter().map(|e| e.memory_uuid).collect::<Vec<_>>();
+            let before = order(&db);
+            let bytes: Vec<Vec<u8>> = kept.iter().map(|k| k.1.clone()).collect();
+            assert_eq!(images_left_in(&file, &bytes), 12, "all are there to begin with");
+            for (n, (id, _)) in kept.iter().enumerate() {
+                let change = if n % 2 == 0 { db.withdraw_image(id) } else { db.replace_image(id, &noise(5000 + n as u32, side)) }.unwrap();
+                assert!(change.erased, "{side}");
+            }
+            assert_eq!(images_left_in(&file, &bytes), 0, "side {side}: withdrawn and replaced images left bytes in the file");
+            assert_eq!(order(&db), before, "the memories are in the order they were kept");
+        }
+    }
+
+    /// What an earlier Geniuz left behind when an image was withdrawn is cleared as well.
+    #[test]
+    fn clearing_removes_what_an_earlier_withdrawal_left() {
+        let (db, dir) = fresh_db();
+        let mut bytes = vec![];
+        for n in 0..12 {
+            let p = noise(n + 1, 10 + n);
+            db.keep_with_images("pic", "pic", None, &[Attach::New(p.clone())], Some(&MockBackend)).unwrap();
+            bytes.push(p.data.to_vec());
+        }
+        // As 5.5.0 did it: erased in place, and the log emptied.
+        {
+            let conn = db.conn().unwrap();
+            conn.execute_batch(&format!(
+                "PRAGMA secure_delete = ON; DROP TRIGGER prevent_image_update;
+                 UPDATE images SET data = NULL, sha256 = NULL, width = 0, height = 0, withdrawn_at = {NOW_UTC};"
+            )).unwrap();
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+        }
+        let file = dir.path().join("memory.db");
+        assert!(images_left_in(&file, &bytes) > 0, "nothing was left to clear: this test shows nothing");
+        assert!(db.clear_erased().unwrap());
+        assert_eq!(images_left_in(&file, &bytes), 0);
     }
 
     #[test]
@@ -3489,6 +3604,17 @@ mod tests {
         assert_eq!(db.newest_reply(&all[0].memory_uuid).unwrap().unwrap().memory_uuid, all[2].memory_uuid);
         assert!(db.newest_reply(&all[1].memory_uuid).unwrap().is_none());
         assert_eq!(db.newest_reply(&whole(&first).memory_uuid).unwrap().unwrap().replies, 1, "the newest has been answered itself");
+        // What answers an answer isn't a direct reply, and is where the thread stands now.
+        let (n, last) = db.further_on(&whole(&first).memory_uuid).unwrap().unwrap();
+        assert_eq!((n, last.gist.as_str()), (1, "why"));
+        assert!(db.further_on(&all[2].memory_uuid).unwrap().is_none(), "its last word is a direct reply");
+        let deep = insert(&db, "asked in May", Some("deep"), Some(&last.memory_uuid[..8]));
+        insert(&db, "and settled", Some("settled"), Some(&deep));
+        let (n, last) = db.further_on(&whole(&first).memory_uuid).unwrap().unwrap();
+        assert_eq!((n, last.gist.as_str()), (3, "settled"));
+        let three = insert(&db, "so it is green", Some("in the end"), Some(&first));
+        assert!(db.further_on(&whole(&first).memory_uuid).unwrap().is_none(), "a direct reply has the last word, and is named already");
+        assert_eq!(db.newest_reply(&whole(&first).memory_uuid).unwrap().unwrap().memory_uuid, whole(&three).memory_uuid);
         // A root is stored as its own parent, and is not its own answer.
         let alone = whole(&insert(&db, "nobody answered", Some("alone"), None));
         assert_eq!(db.stored(&alone.memory_uuid).unwrap().unwrap().parent_uuid.as_deref(), Some(alone.memory_uuid.as_str()));
@@ -3499,7 +3625,7 @@ mod tests {
         for (i, e) in many.iter_mut().enumerate().take(2 * AT_ONCE + 1) { e.memory_uuid = format!("{i:036}"); }
         db.mark_replies(&mut many);
         db.mark_images(&mut many);
-        assert_eq!((many[0].replies, many.last().unwrap().replies), (0, 2));
+        assert_eq!((many[0].replies, many.last().unwrap().replies), (0, 3));
         db.mark_replies(&mut []);
         // An answer whose time some other program stored as bytes is still an answer.
         db.conn().unwrap().execute(

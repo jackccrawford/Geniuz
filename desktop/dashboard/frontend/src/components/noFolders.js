@@ -34,7 +34,7 @@ export function hiddenFolders(list) {
   const says = [
     archived.length && n(archived.length, 'Your folder is archived. It is as it was, and can be put back.', '# folders are archived. They are as they were, and can be put back.'),
     unavailable && n(unavailable, 'A folder is out of reach just now, on a drive that isn\u2019t connected, perhaps. It shows again once it can be reached.', '# folders are out of reach just now, on a drive that isn\u2019t connected, perhaps. They show again once they can be reached.'),
-    unusable && n(unusable, 'A folder is here and can\u2019t be opened. \u201cgeniuz folder list\u201d in a terminal says why.', '# folders are here and can\u2019t be opened. \u201cgeniuz folder list\u201d in a terminal says why.'),
+    unusable && n(unusable, 'A folder is here and can\u2019t be opened. \u201cgeniuz folders\u201d in a terminal says why.', '# folders are here and can\u2019t be opened. \u201cgeniuz folders\u201d in a terminal says why.'),
     blocked && n(blocked, 'A folder isn\u2019t shown because it is one of two copies.', '# folders aren\u2019t shown because they are copies of one another.'),
   ].filter(Boolean);
   return says.length ? { says, archived: archived.length > 0 } : null;
