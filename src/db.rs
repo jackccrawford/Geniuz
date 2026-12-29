@@ -1259,7 +1259,8 @@ impl DatabaseManager {
         let words_only = || self.keyword_search_knowing(query, window, limit, known);
         let cached = self.get_cached_embeddings()?;
         if cached.is_empty() {
-            if let Some(hint) = backfill_hint(self.count().unwrap_or(0), || crate::embedding::meaning_cannot_run().is_some() || crate::embedding::waiting_for_model()) {
+            if let Some(hint) = backfill_hint(self.count().unwrap_or(0), || crate::embedding::meaning_cannot_run().is_some() || crate::embedding::waiting_for_model()
+                || crate::folders::Registry::from_env().is_archived(Path::new(&self.db_path))) {
                 eprintln!("[geniuz] {}", hint);
             }
             return words_only();
@@ -1925,44 +1926,6 @@ impl DatabaseManager {
         ).map_err(|e| format!("Query failed: {}", e))
     }
 
-    /// All memories in the same thread as `uuid`, ordered oldest-first.
-    /// A thread is the recursive ancestor chain plus all descendants —
-    /// every memory sharing the same root via parent_uuid.
-    pub fn thread_for(&self, uuid: &str, limit: usize) -> Result<Vec<MemoryEntry>, String> {
-        let resolved = self.resolve_uuid(uuid)?
-            .ok_or_else(|| format!("Memory not found: {}", uuid))?;
-        let (gist, content) = (gist_sql("m.payload", 200), content_sql("m.payload"));
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare(&format!(
-            "WITH target AS (
-                SELECT root_uuid FROM memory_chains WHERE memory_uuid = ?1 LIMIT 1
-             )
-             SELECT m.memory_uuid,
-                    {gist} as gist,
-                    m.created_at,
-                    m.parent_uuid,
-                    {content} as content
-             FROM memories m
-             JOIN memory_chains c ON c.memory_uuid = m.memory_uuid
-             WHERE c.root_uuid = (SELECT root_uuid FROM target)
-             ORDER BY m.created_at ASC
-             LIMIT ?2",
-        )).map_err(|e| format!("Query failed: {}", e))?;
-        let rows = stmt.query_map(rusqlite::params![resolved, limit], |row| {
-            Ok(MemoryEntry {
-                memory_uuid: row.get(0)?,
-                gist: text_at(row, 1)?,
-                created_at: row.get(2)?,
-                parent_uuid: row.get(3)?,
-                content: text_or_none(row, 4)?,
-                score: None,
-                images: Vec::new(),
-                images_unavailable: 0, replies: 0,
-            })
-        }).map_err(|e| format!("Query failed: {}", e))?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
-    }
-
     /// The whole thread `id` (a UUID or prefix) belongs to: up from `id` to its root, then every memory under
     /// that root, oldest first, inside `window`, at most `limit` of them
     /// (search feature 6).
@@ -2201,7 +2164,7 @@ impl DatabaseManager {
     pub fn embedding_count(&self) -> Result<usize, String> {
         let conn = self.conn()?;
         let c: i64 = conn.query_row(
-            &format!("SELECT COUNT(*) FROM memory_embeddings WHERE {}", usable_sql("embedding")), [], |r| r.get(0))
+            &format!("SELECT COUNT(*) FROM memories m JOIN memory_embeddings e ON e.memory_uuid = m.memory_uuid WHERE {}", usable_sql("e.embedding")), [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
         Ok(c as usize)
     }
@@ -3976,7 +3939,7 @@ mod tests {
         let parent_short = insert(&db, "parent memory", Some("parent"), None);
         let _child_short = insert(&db, "child memory", Some("child"), Some(&parent_short));
         // Parent has one descendant in its thread (parent + 1 child).
-        let chain = db.thread_for(&parent_short, 10).unwrap();
+        let chain = db.thread_in(&parent_short, &Window::all(), 10).unwrap().entries;
         assert!(
             chain.len() >= 2,
             "thread chain includes parent and child (got {} entries)",
@@ -4027,7 +3990,7 @@ mod tests {
         for p in ["%", "_", "_%"] {
             let r = db.keep_with_backend("unrelated", "unrelated", Some(p), Some(&MockBackend));
             assert!(r.is_err(), "parent {:?} threaded the keep under the only memory", p);
-            assert!(db.thread_for(p, 10).is_err(), "thread {:?} opened a thread", p);
+            assert!(db.thread_in(p, &Window::all(), 10).is_err(), "thread {:?} opened a thread", p);
             assert!(db.get_by_uuid_prefix(p).unwrap().is_none(), "{:?} opened a memory", p);
         }
     }
@@ -4544,6 +4507,10 @@ mod tests {
         assert_eq!(db.unembedded_count().unwrap(), 0);
         assert_eq!(db.embedding_count().unwrap(), 2);
         assert!(db.ungisted_memories().unwrap().is_empty());
+        // A vector whose memory isn't there, as in a file put together by hand, is not one of
+        // them: "2 memories, 3 embedded" was said of such a file.
+        db.conn().unwrap().execute("INSERT INTO memory_embeddings SELECT 'NOT-HERE', embedding FROM memory_embeddings LIMIT 1", []).unwrap();
+        assert_eq!((db.count().unwrap(), db.embedding_count().unwrap(), db.unembedded_count().unwrap()), (2, 2, 0));
     }
 
     /// The nearest results come however far they are, and are said not to be close when

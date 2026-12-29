@@ -1468,8 +1468,15 @@ fn read_of(path: &std::path::Path) -> Option<(geniuz::folders::Folder, usize, bo
 /// of them archived, the other is read without a question. Not where the folder was `named`:
 /// then nothing was left out that was asked for. None for a file GENIUZ_DB names that is no folder here.
 pub fn read_line(path: &std::path::Path, named: bool) -> Option<String> {
-    read_of(path).map(|(f, of, away)| if away { format!("read an archived folder: {}", f.name) } else { format!("read 1 folder of {of}: {}{}", f.name,
+    read_of(path).map(|(f, of, away)| if away { geniuz::folders::read_archived(&f.name) } else { format!("read 1 folder of {of}: {}{}", f.name,
         geniuz::folders::archived_left_out(if named { 0 } else { geniuz::folders::Registry::from_env().archived().len() })) })
+}
+
+/// Said after a search's results where some memories can't be found by meaning yet. A
+/// backfill refuses an archived folder, so none is advised there.
+fn not_embedded_yet(n: usize, archived: bool) -> String {
+    format!("\n({} {} not embedded yet, so these results may be incomplete. Each search here embeds more of them{})",
+        n, if n == 1 { "memory" } else { "memories" }, if archived { "." } else { "; 'geniuz backfill' does all of them now." })
 }
 
 /// `line` before the closing line, which scripts read as the last.
@@ -2200,8 +2207,9 @@ fn run_command(cli: Cli) -> Result<String, String> {
                 Some((folder, _)) => {
                     let reg = geniuz::folders::Registry::from_env();
                     let db = open_resolved(|| reg.find_to_read(folder).map(geniuz::folders::Found::from))?;
-                    // Asked for by its ID alone, the answer says which folder it came from.
-                    if by_id { let _ = READ.set(PathBuf::from(&db.db_path)); }
+                    // Asked for by its ID alone, the answer says which folder it came from;
+                    // and always where that one is archived, since a reply there is refused.
+                    if by_id || reg.is_archived(std::path::Path::new(&db.db_path)) { let _ = READ.set(PathBuf::from(&db.db_path)); }
                     db
                 }
                 None => match folder_to_read(json, "recall")? {
@@ -2357,8 +2365,10 @@ fn run_command(cli: Cli) -> Result<String, String> {
             }
             // Unembedded memories are keyword-findable but invisible to
             // ranking. Say so, so the gap reads as absent rather than as
-            // nothing-was-there.
-            if let Ok(n) = db.unembedded_count() {
+            // nothing-was-there. Of a search only: the newest ones, or one opened by its ID,
+            // are all there whatever is embedded.
+            let searched = query.is_some() && !opened_one;
+            if let Some(n) = searched.then(|| db.unembedded_count().ok()).flatten() {
                 if by_words && geniuz::embedding::waiting_for_model() {
                     // Whether or not these have embeddings: the question has none.
                     lines.push(format!("\n{}", no_model_yet()));
@@ -2366,10 +2376,8 @@ fn run_command(cli: Cli) -> Result<String, String> {
                     // No backfill is advised where the engine can't run it.
                     lines.push("\n(Found by their words: the built-in search model isn't running on this computer.)".to_string());
                 } else if n > 0 {
-                    lines.push(format!(
-                        "\n({} {} not embedded yet, so these results may be incomplete. Each search here embeds more of them; 'geniuz backfill' does all of them now.)",
-                        n, if n == 1 { "memory" } else { "memories" }
-                    ));
+                    let archived = geniuz::folders::Registry::from_env().is_archived(std::path::Path::new(&db.db_path));
+                    lines.push(not_embedded_yet(n, archived));
                 }
             }
             lines.extend(harvest.lines());
@@ -2685,8 +2693,15 @@ fn run_command(cli: Cli) -> Result<String, String> {
                     mcp::serve();
                     Ok(String::new())
                 }
-                McpCommand::Install { env } => {
+                McpCommand::Install { env, json: false } => {
                     mcp::install(&env)
+                }
+                // Printed where it failed too, for the Windows installer, which reads why.
+                McpCommand::Install { env, json: true } => {
+                    let (said, added) = mcp::install_json(&env)?;
+                    println!("{}", said);
+                    if !added { std::process::exit(1); }
+                    Ok(String::new())
                 }
                 McpCommand::Uninstall => mcp::uninstall(),
                 McpCommand::Status => {
@@ -2760,6 +2775,16 @@ pub(crate) fn tests_use_their_own_home() {
 /// The GENIUZ_HOME the tests were started with, kept so a test can show it is not used.
 #[cfg(test)]
 static INHERITED_HOME: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+mod said_after_a_search {
+    /// A backfill refuses an archived folder, so its search doesn't advise one.
+    #[test]
+    fn a_backfill_is_advised_only_where_it_would_run() {
+        assert_eq!(super::not_embedded_yet(1, true), "\n(1 memory not embedded yet, so these results may be incomplete. Each search here embeds more of them.)");
+        assert!(super::not_embedded_yet(2, false).contains("2 memories not") && super::not_embedded_yet(2, false).ends_with("; 'geniuz backfill' does all of them now.)"));
+    }
+}
 
 #[cfg(test)]
 mod own_home_tests {

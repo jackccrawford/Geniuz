@@ -149,7 +149,7 @@ fn a_data_folder_that_is_not_a_full_path_is_said_and_left_out() {
     data_dir(&s, ".geniuz");
     let config = config_inside(&s, None);
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    std::fs::write(&config, r#"{"mcpServers":{"Geniuz":{"command":"/gone","env":{"GENIUZ_HOME":"notes","OTHER":"x"}}}}"#).unwrap();
+    std::fs::write(&config, r#"{"mcpServers":{"Geniuz":{"command":"/gone/geniuz","env":{"GENIUZ_HOME":"notes","OTHER":"x"}}}}"#).unwrap();
 
     let said = out(&geniuz(&s, None, &["mcp", "status"]));
     assert!(said.contains("Data folder: \"notes\" is not a full path"), "{said}");
@@ -209,6 +209,17 @@ fn the_memories_claude_will_find_are_counted_only_in_the_folder_claude_reads() {
     // The entry names none, so Claude reads the default, which is not this shell's.
     let said = out(&geniuz(&s, Some(&notes), &["mcp", "install", "--env", "GENIUZ_HOME="]));
     assert!(!said.contains(find_them), "{said}");
+    // Where nobody asked for the default, that is said, with how Claude gets this one.
+    let config = config_inside(&s, Some(&notes));
+    for start in ["{}", r#"{"mcpServers":{"geniuz":{"command":"/gone/geniuz"}}}"#] {
+        std::fs::write(&config, start).unwrap();
+        let said = out(&geniuz(&s, Some(&notes), &["mcp", "install"]));
+        assert!(said.contains("Claude will use the default folder") && said.contains(&format!("--env \"GENIUZ_HOME={notes_s}\"")), "{said}");
+    }
+    let said = out(&geniuz(&s, Some(&notes), &["mcp", "install", "--env", &format!("GENIUZ_HOME={notes_s}")]));
+    assert!(!said.contains("Claude will use the default folder"), "{said}");
+    let said = out(&geniuz(&s, None, &["mcp", "install"]));
+    assert!(!said.contains("Claude will use the default folder"), "kept from the entry: {said}");
 }
 
 /// A config whose "mcpServers" is a list is not one Claude reads servers from. Install
@@ -284,6 +295,11 @@ fn uninstall_takes_out_its_own_entry_and_leaves_the_rest() {
         let said = out(&geniuz(&s, Some(&shell), &["mcp", "uninstall"]));
         assert!(said.contains("Left in") && std::fs::read_to_string(&config).unwrap() == was, "{entry}: {said}");
     }
+    // Nor does an install take such a way out, by its name alone: it says why, and how both can be there.
+    let was = r#"{"mcpServers":{"geniuz":{"command":"wsl","args":["geniuz","mcp","serve"]}}}"#;
+    std::fs::write(&config, was).unwrap();
+    let run = geniuz(&s, Some(&shell), &["mcp", "install"]);
+    assert!(!run.status.success() && out(&run).contains("starts something else (wsl)") && out(&run).contains("another name") && std::fs::read_to_string(&config).unwrap() == was, "{}", out(&run));
     // With the mark some Windows editors put first, it is read all the same.
     std::fs::write(&config, "\u{feff}{\"mcpServers\":{\"Geniuz\":{\"command\":\"geniuz\"}},\"theme\":\"dark\"}").unwrap();
     assert!(out(&geniuz(&s, Some(&shell), &["mcp", "uninstall"])).contains("Taken out of") && read()["theme"] == "dark");
@@ -292,4 +308,36 @@ fn uninstall_takes_out_its_own_entry_and_leaves_the_rest() {
     std::fs::write(&config, "{ not settings").unwrap();
     let run = geniuz(&s, Some(&shell), &["mcp", "uninstall"]);
     assert!(!run.status.success() && out(&run).contains("nothing in it was changed") && std::fs::read_to_string(&config).unwrap() == "{ not settings");
+}
+
+/// What `mcp install --json` answers, which the Windows installer reads for its last page by
+/// the very text looked for here (ClaudeSaid and ConnectClaude in installer/windows/Geniuz.iss).
+#[test]
+fn install_says_as_data_what_became_of_each_config() {
+    let s = scratch();
+    let shell = data_dir(&s, "shell");
+    let config = config_inside(&s, Some(&shell));
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let iss = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/installer/windows/Geniuz.iss")).unwrap();
+    for (was, state, added) in [
+        (r#"{"mcpServers":{}}"#, "written", true),
+        (r#"{"mcpServers":{"geniuz":{"command":"wsl","args":["geniuz","mcp","serve"]}}}"#, "leads_elsewhere", false),
+        ("{ not settings", "not_added", false),
+        // A name made to look like an answer is said with its quotes escaped, and passes for nothing.
+        (r#"{"mcpServers":{"geniuz":{"command":"\"state\": \"written\""}}}"#, "leads_elsewhere", false),
+    ] {
+        std::fs::write(&config, was).unwrap();
+        let run = geniuz(&s, Some(&shell), &["mcp", "install", "--json"]);
+        let said = String::from_utf8_lossy(&run.stdout).into_owned();
+        let v: serde_json::Value = serde_json::from_str(&said).unwrap_or_else(|e| panic!("{e}: {said}"));
+        assert_eq!((run.status.success(), &v["ok"]), (added, &added.into()), "{said}");
+        assert_eq!((&v["configs"][0]["state"], v["configs"][0]["why"].is_string()), (&state.into(), !added), "{said}");
+        assert_eq!(v["configs"][0]["config"], config.display().to_string());
+        let looked_for = format!("\"state\": \"{state}\"");
+        assert!(iss.contains(&looked_for) && said.contains(&looked_for), "{looked_for}");
+        for other in ["written", "leads_elsewhere", "not_added"].iter().filter(|o| **o != state) {
+            assert!(!said.contains(&format!("\"state\": \"{other}\"")), "{other}: {said}");
+        }
+        assert_eq!(std::fs::read_to_string(&config).unwrap() == was, !added);
+    }
 }

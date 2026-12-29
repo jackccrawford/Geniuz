@@ -959,6 +959,26 @@ fn over_mcp_a_recall_says_that_an_archived_folder_was_left_out() {
         assert!(!is_err && said.contains("the ferry"), "{args}: {said}");
     }
     assert!(call("recall", serde_json::json!({ "folder": "Birch" })).0.contains("\nread an archived folder: Birch\nsearched: "));
+    // Opened by an address or an ID, too, here and on the command line: whoever replies is refused.
+    for args in [serde_json::json!({ "query": address }), serde_json::json!({ "open": [address] }), serde_json::json!({ "query": id }), serde_json::json!({ "thread": address }), serde_json::json!({ "thread": id })] {
+        assert_eq!(call("recall", args.clone()).0.matches("read an archived folder: Birch\n").count(), 1, "{args}: {}", call("recall", args.clone()).0);
+    }
+    for args in [&["recall", &address][..], &["recall", id], &["recall", "--thread", &address]] {
+        assert!(text(&geniuz(&home, args)).0.contains("\nread an archived folder: Birch\nsearched: "), "{args:?}: {:?}", text(&geniuz(&home, args)));
+    }
+    // The newest ones, or one opened, are whole whatever is embedded; only a search may miss some.
+    for (args, may_miss) in [(&["recall", "-f", "Birch"][..], false), (&["recall", &address], false), (&["recall", "-f", "Birch", "ferry"], true)] {
+        let said = text(&geniuz(&home, args)).0;
+        assert_eq!(said.contains("by meaning") || said.contains("may be incomplete") || said.contains("by words"), may_miss, "{args:?}: {said}");
+    }
+    // One in use says so only where it was asked for by its ID alone, which doesn't tell the folder.
+    let mill = call("keep", serde_json::json!({ "folder": "Alder", "content": "It grinds rye.", "gist": "fact: the mill" })).0;
+    let mill = mill.split(&['(', ')'][..]).nth(1).unwrap().to_string();
+    let said = call("recall", serde_json::json!({ "query": mill.rsplit(':').next().unwrap() })).0;
+    assert!(said.contains(&format!("\nread the folder Alder: {mill}\n")) && !said.contains("archived"), "{said}");
+    let said = call("recall", serde_json::json!({ "thread": mill.rsplit(':').next().unwrap() })).0;
+    assert!(said.contains(&format!("\nread the folder Alder: {mill}\nsearched: ")), "{said}");
+    for args in [serde_json::json!({ "query": mill }), serde_json::json!({ "open": [mill] }), serde_json::json!({ "thread": mill })] { assert!(!call("recall", args.clone()).0.contains("\nread "), "{args}"); }
     for args in [&["recall", &address][..], &["recall", id], &["recall", "-f", "birch"], &["recall", "-f", "Birch", "--grep", "nine"], &["recall", "--thread", &address], &["recall", "-f", "Birch", "--count"], &["image", "-f", "Birch"]] {
         assert!(geniuz(&home, args).status.success(), "{args:?}: {:?}", text(&geniuz(&home, args)));
     }

@@ -58,6 +58,12 @@ impl Registry {
         found.next().filter(|_| found.next().is_none())
     }
 
+    /// Whether this file is an archived folder's.
+    pub fn is_archived(&self, db_path: &std::path::Path) -> bool {
+        let real = |p: &std::path::Path| std::fs::canonicalize(p).ok();
+        real(db_path).is_some_and(|here| self.archived().iter().any(|f| real(&f.db_path).as_ref() == Some(&here)))
+    }
+
     /// The folder a read names: one in use, or else an archived one. What has been put away
     /// can be looked into by whoever names it, as a directory called Archive can, and an
     /// address goes on opening its memory; a search that names no folder passes it by, and
@@ -90,6 +96,11 @@ impl Hit {
         let memory: String = self.entry.memory_uuid.chars().take(SHORT_ID).collect();
         format!("{}:{}", self.folder.short_id(), memory.to_uppercase())
     }
+}
+
+/// The line that says an answer came from an archived folder.
+pub fn read_archived(name: &str) -> String {
+    format!("read an archived folder: {name}")
 }
 
 /// The end of the line that says what was searched, where folders are archived: a memory in

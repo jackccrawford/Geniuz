@@ -185,6 +185,27 @@ struct ClaudeConfigTests {
         }
     }
 
+    /// An entry of this name that leads to a Geniuz somewhere else is the person's own. The
+    /// app used to take it out, and its env with it, when it repaired another beside it.
+    @Test func anEntryThatLeadsElsewhereIsLeft() {
+        let start = #""command":"\/Applications\/Geniuz.app\/geniuz""#
+        for entry in [#"{"args":["box","geniuz","mcp","serve"],"command":"ssh","env":{"GENIUZ_HOME":"x"}}"#,
+                      #"{"command":"\/bin\/sh"}"#, #"{"url":"https:\/\/example.org\/mcp"}"#, #"{"command":"\/Volumes\/Not Here\/notes.sh"}"#] {
+            for name in ["geniuz", "Geniuz"] {
+                #expect(written(#"{"mcpServers": {"\#(name)": \#(entry)}}"#) == "nothing", "\(entry)")
+            }
+            // Beside one of ours, ours is brought up to date, with its own env and no other's.
+            #expect(written(#"{"mcpServers": {"geniuz": \#(entry), "Geniuz": {"command": "/gone/geniuz", "env": {"OTHER": "y"}}}}"#)
+                == #"{"mcpServers":{"geniuz":\#(entry),"Geniuz":{"args":["mcp","serve"],\#(start),"env":{"OTHER":"y"}}}}"#, "\(entry)")
+            #expect(written(#"{"mcpServers": {"Geniuz": \#(entry), "geniuz": {"command": "/gone/geniuz"}}}"#)
+                == #"{"mcpServers":{"geniuz":{"args":["mcp","serve"],\#(start)},"Geniuz":\#(entry)}}"#, "\(entry)")
+        }
+        // Another copy on this Mac, one whose program is gone, and one that starts nothing make way.
+        for entry in [#"{"command": "/usr/local/bin/geniuz"}"#, #"{"command": "geniuz"}"#, #"{"command": "/x/geniuz.bin"}"#, #"{"command": "/x/clawmark"}"#, #"{"command": "/gone/notes.sh"}"#, #"{"command": ""}"#, "{}", "null", "3"] {
+            #expect(written(#"{"mcpServers": {"geniuz": \#(entry)}}"#) == #"{"mcpServers":{"Geniuz":{"args":["mcp","serve"],\#(start)}}}"#, "\(entry)")
+        }
+    }
+
     @Test func settingsThatCantBeReadAreLeftAsTheyAre() {
         for file in ["", "not json", #"{"mcpServers": {"#, "[]", #"["Geniuz"]"#, #""text""#, "3", "true"] {
             #expect(written(file) == "nothing", "\(file)")

@@ -33,7 +33,7 @@ On a Mac, the menubar tells you when a newer Geniuz is out, and **Download** ope
 | You use | Next step |
 |---|---|
 | Claude Code, Cursor, Windsurf | `geniuz guide` prints instructions to give your agent |
-| Claude Desktop | Connects by itself when Geniuz opens. Restart Claude Desktop once. To connect by hand: `geniuz mcp install`. It keeps a data folder the entry already names (before 5.3.5 it dropped it); `--env GENIUZ_HOME=<that folder, as a full path>` sets or changes it, `--env GENIUZ_HOME=` with nothing after it goes back to the default, and `geniuz mcp status` says which data folder the entry gives Claude, or that it names none |
+| Claude Desktop | Connects by itself when Geniuz opens. Restart Claude Desktop once. To connect by hand: `geniuz mcp install`. It keeps a data folder the entry already names (before 5.3.5 it dropped it); `--env GENIUZ_HOME=<that folder, as a full path>` sets or changes it, `--env GENIUZ_HOME=` with nothing after it goes back to the default, and `geniuz mcp status` says which data folder the entry gives Claude, or that it names none. An entry called "geniuz" that you wrote yourself, one that reaches another computer for example, stays as it is, and install says so. If Claude doesn't show Geniuz: [When something isn't right](help.md) |
 | Your own agents | Call `geniuz keep` and `geniuz recall` from a shell, or run `geniuz mcp serve` |
 
 Then keep talking. Your AI saves what matters as you go. Tomorrow, in a new chat, ask it what you told it today.
