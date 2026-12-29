@@ -29,7 +29,7 @@ A time given to `--since` or `--until` without a zone is read as local time. `cr
 Tables `memory_embeddings` and `memory_gist_embeddings` hold one vector for a memory's words and one for its gist. Table `embedding_meta` holds notes about them.
 
 - An opened memory's `--json` says whether it has each: `embedded.words` and `embedded.gist`.
-- `geniuz status --json` counts them for the folder, under `index`: `by_meaning`, `not_yet` and `gists`. One that could not be counted, because its table is not in the file, is `null`, never 0.
+- `geniuz status --json` counts them for the folder, under `index`: `by_meaning`, `not_yet` and `gists`. One that could not be counted, because its table is not in the file, is `null`, never 0. With several folders and none named, `folder` is `null` and the numbers of all of them together are under `all_folders`; `folders` says how many there are, and `folders_not_counted` names any left out.
 
 ## Images
 
@@ -67,6 +67,6 @@ runs SQLite's own integrity check, says whether every guard is there, and exits 
 | A folder's own facts | `geniuz folder show NAME --json` |
 | How much is searchable by meaning, and how many images | `geniuz status --json` |
 | How many threads and replies | `threads` in `geniuz status --json` |
-| Whether a memory has been answered | From 5.4.1: `replies`, how many answer it directly, on each memory `recall` or `recent` gives with `--json` and on each line `recall --grep --json` finds; left out where there are none, and in a thread shown whole, which holds them itself. One memory opened alone also has `newest_reply` |
+| Whether a memory has been answered | From 5.4.1: `replies`, how many answer it directly, on each memory `recall` or `recent` gives with `--json` and on each line `recall --grep --json` finds; left out where there are none, and in a thread shown whole, which holds them itself. One memory opened alone also has `newest_reply` and, where the thread went on below its direct replies, `further_on`: how many more, and the last of them |
 
 A search by meaning has no count: it ranks every memory, so there is nothing true to count. `--grep` counts the memories that hold the words.

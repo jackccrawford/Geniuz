@@ -13,7 +13,7 @@
 ; mkdir failure.
 
 #define MyAppName "Geniuz"
-#define MyAppVersion "5.5.0"
+#define MyAppVersion "5.6.0"
 #define MyAppPublisher "Managed Ventures LLC"
 #define MyAppURL "https://geniuz.life"
 #define MyAppExeName "geniuz.exe"
@@ -126,6 +126,12 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; \
 ; Users who quit the tray can re-launch from here.
 Name: "{userprograms}\Geniuz"; Filename: "{app}\{#MyAppTrayExeName}"; \
   IconFilename: "{app}\Geniuz.ico"; Comment: "{#MyAppDescription}"
+
+[UninstallRun]
+; Take Geniuz's entry out of Claude Desktop's config, while the program that can do it is
+; still here. Left in, Claude goes on trying to start a program that is gone.
+Filename: "{app}\{#MyAppExeName}"; Parameters: "mcp uninstall"; \
+  Flags: runhidden waituntilterminated; RunOnceId: "ClaudeDesktopEntry"
 
 [UninstallDelete]
 ; (The window's web data is cleared in CurUninstallStepChanged, which can wait for it.)

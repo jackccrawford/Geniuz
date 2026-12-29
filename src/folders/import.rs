@@ -206,7 +206,7 @@ impl Registry {
             why.extend(seen.iter().map(|p| format!("{} {}", p.display(), crate::folders::out_of_reach_why(p))));
             return Err(format!(
                 "Not imported. {}, so Geniuz can't tell whether this folder is already there. \
-                 Reconnect it and run `geniuz folder list`, or take it off the list with `geniuz folder remove`, then import.",
+                 Reconnect it and run `geniuz folders`, or take it off the list with `geniuz folder remove`, then import.",
                 why.join("; ")
             ));
         }
@@ -214,7 +214,7 @@ impl Registry {
         // the move left unreadable on the way.
         if let Some(at) = self.mid_move(&uuid) {
             return Err(format!(
-                "This folder is already here, part-way through a move ({}). Run `geniuz folder list` with both drives connected to finish it. Nothing was changed.",
+                "This folder is already here, part-way through a move ({}). Run `geniuz folders` with both drives connected to finish it. Nothing was changed.",
                 at.display()
             ));
         }
@@ -270,7 +270,7 @@ impl Registry {
         let archived = self.archived();
         if let Some(f) = archived.iter().find(|f| same(&f.uuid)) {
             return Err(format!(
-                "This folder is already here, archived: {} ({}). Bring it back with `geniuz folder restore {}`. Nothing was changed.",
+                "This folder is already here, archived: {} ({}). Bring it back with `geniuz folders {} --restore`. Nothing was changed.",
                 f.name,
                 f.short_id(),
                 f.short_id()

@@ -1636,7 +1636,7 @@ dependencies = [
 
 [[package]]
 name = "geniuz"
-version = "5.5.0"
+version = "5.6.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1663,7 +1663,7 @@ dependencies = [
 
 [[package]]
 name = "geniuz-dashboard"
-version = "5.5.0"
+version = "5.6.0"
 dependencies = [
  "chrono",
  "geniuz",
@@ -6625,8 +6625,6 @@ dependencies = [
 [[package]]
 name = "zbus"
 version = "5.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3bcbf15c8708d7fc1be0c993622e0a5cbd5e8b52bfa40afa4c3e0cd8d724ac1"
 dependencies = [
  "async-broadcast",
  "async-executor",

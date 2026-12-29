@@ -5,7 +5,7 @@
 | Address | Two short IDs that open one memory from anywhere: `13625F6B:3487B9B0`, folder then memory. `keep` answers with one. |
 | Agents, Shared | The two groups in Find's list of folders. A folder in a directory named `agents` is an agent's own; the rest are shared. |
 | Allow list | The directories you added, where Geniuz looks for folders besides its own data directory. |
-| Archive | Hiding a folder by moving it into `archive/`. Nothing is deleted, and it can be restored. |
+| Archive | Putting a folder away by moving it into `archive/`. It stays in the list, marked, and can be read by its name or by the address of a memory in it. A search that names no folder passes it by, nothing can be kept in it, and it can be restored. Nothing is deleted. |
 | Backfill | Embedding memories that do not have one yet. |
 | Capture | Loading existing files into memory in bulk. |
 | Content | The full detail of a memory. |
@@ -20,9 +20,9 @@
 | Keep | Saving a memory. `remember` still works as another name for it. |
 | MCP | Model Context Protocol, a standard way for AI tools to call other programs. |
 | Memory | One entry that Geniuz will not change: a gist, content, and optionally a parent. |
-| My memory | The first folder, made by a Geniuz before 5.3.1 as `memory.db` at the root of the data directory. Geniuz 5.3.2 or later, or `geniuz folder move-first`, backs it up and gives it a directory named by its ID, like every other folder. A `memory.db` still at the root after that is a link to it (macOS and Linux) or a new folder an older Geniuz made (`geniuz folder list` says so). It is one folder among the others: with several, `recall` reads it only when it is named (up to 5.4.3 it read My memory when nothing was). A fresh install has none. |
+| My memory | The first folder, made by a Geniuz before 5.3.1 as `memory.db` at the root of the data directory. Geniuz 5.3.2 or later, or `geniuz folder move-first`, backs it up and gives it a directory named by its ID, like every other folder. A `memory.db` still at the root after that is a link to it (macOS and Linux) or a new folder an older Geniuz made (`geniuz folders` says so). It is one folder among the others: with several, `recall` reads it only when it is named (up to 5.4.3 it read My memory when nothing was). A fresh install has none. |
 | Parent | The earlier memory that a memory replies to. |
-| Pin | Putting a folder first in `geniuz folder list`, and in what an AI is shown when there are many. |
+| Pin | Putting a folder first in `geniuz folders`, and in what an AI is shown when there are many. |
 | Recall | Searching your memories, by meaning and by their words together. With nothing to search for, it shows the newest. |
 | Short ID | The first 8 characters of a UUID. A folder's short ID works anywhere its name does. |
 | Station | The older name for a folder, from before Geniuz 4.0. |

@@ -2567,7 +2567,7 @@ fn a_folder_already_here_is_refused_in_use_or_archived_and_nothing_changes() {
 
     reg.archive("Work").unwrap();
     let err = reg.import(&file, None).unwrap_err();
-    assert!(err.contains("archived") && err.contains("folder restore"), "{err}");
+    assert!(err.contains("archived") && err.contains("--restore"), "{err}");
     assert!(reg.scan().folders.iter().all(|f| !f.uuid.eq_ignore_ascii_case(&there.uuid)));
 
     // One of the folders in use, named as the file to import.
@@ -6363,4 +6363,29 @@ fn a_word_one_folder_holds_as_typed_is_not_taken_for_its_like_in_another() {
     assert_eq!(words("schon"), ["schon wieder Regen", "ein schöner Abend war schön"]);
     for i in 0..9 { keep("Farm", &format!("schöner Tag {i}")); }
     assert_eq!((words("schon").len(), words("schon")[0].as_str()), (9, "schon wieder Regen"));
+}
+
+/// What has been put away can be read by whoever names it. A folder that is there and can't
+/// be used is not covered by an archived one of its name, and neither of two is guessed at.
+#[test]
+fn an_archived_folder_is_found_to_read_and_never_in_place_of_another() {
+    let (_tmp, reg) = setup();
+    let first = reg.create("Work", "", None).unwrap();
+    reg.archive("Work").unwrap();
+    assert!(reg.find("Work").is_err());
+    for name in ["work", &first.uuid, &first.short_id()] { assert_eq!(reg.find_to_read(name).unwrap().uuid, first.uuid); }
+    assert!(reg.find_to_read("Wor").unwrap_err().starts_with("No folder called"));
+    // One in use has the name before it.
+    let second = reg.create("Work", "", None).unwrap();
+    assert_eq!(reg.find_to_read("Work").unwrap().uuid, second.uuid);
+    // That one is blocked as a copy: said, and the archived one isn't read in its stead.
+    let twin = reg.home.join("twin");
+    std::fs::create_dir_all(&twin).unwrap();
+    std::fs::copy(&second.db_path, twin.join("memory.db")).unwrap();
+    let why = reg.find_to_read("Work").unwrap_err();
+    assert!(!why.starts_with("No folder called"), "{why}");
+    std::fs::remove_dir_all(&twin).unwrap();
+    // Two archived ones of the name: neither.
+    reg.archive("Work").unwrap();
+    assert!(reg.find_to_read("Work").is_err() && reg.find_to_read(&second.short_id()).is_ok());
 }

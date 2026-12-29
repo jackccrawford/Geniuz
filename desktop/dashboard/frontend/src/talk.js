@@ -41,7 +41,7 @@ export function noneSeen(isWindows) {
 export function howToConnect(isMac) {
   return [
     { with: 'Claude Desktop', how: isMac ? 'The Geniuz menu bar app connects it. Restart Claude once afterwards.' : 'Run \u201cgeniuz mcp install\u201d in a terminal, then restart Claude.' },
-    { with: 'Claude Code, or another AI with a terminal', how: 'Say to it:', say: 'Run geniuz skill, and do as it says.' },
+    { with: 'Claude Code, or another AI with a terminal', how: 'Say to it:', say: 'Run geniuz guide, and do as it says.' },
     { with: 'Another app that speaks MCP', how: 'Add the command \u201cgeniuz mcp serve\u201d to it.' },
   ];
 }

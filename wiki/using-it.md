@@ -32,7 +32,7 @@ On a Mac, the menubar tells you when a newer Geniuz is out, and **Download** ope
 
 | You use | Next step |
 |---|---|
-| Claude Code, Cursor, Windsurf | `geniuz skill` prints instructions to give your agent |
+| Claude Code, Cursor, Windsurf | `geniuz guide` prints instructions to give your agent |
 | Claude Desktop | Connects by itself when Geniuz opens. Restart Claude Desktop once. To connect by hand: `geniuz mcp install`. It keeps a data folder the entry already names (before 5.3.5 it dropped it); `--env GENIUZ_HOME=<that folder, as a full path>` sets or changes it, `--env GENIUZ_HOME=` with nothing after it goes back to the default, and `geniuz mcp status` says which data folder the entry gives Claude, or that it names none |
 | Your own agents | Call `geniuz keep` and `geniuz recall` from a shell, or run `geniuz mcp serve` |
 
@@ -40,13 +40,14 @@ Then keep talking. Your AI saves what matters as you go. Tomorrow, in a new chat
 
 ### The tools your AI gets
 
-Over MCP there are five tools. The server also explains to a connecting AI when each is useful.
+Over MCP there are six tools. The server also explains to a connecting AI when each is useful.
 
 | Tool | What it does |
 |---|---|
-| `recall` | Finds memories by meaning and by their words. With no query it shows a folder's newest. An address in the query opens that memory, and `open` takes up to 50 addresses and returns each memory in full, whichever folders they are in, in one call |
-| `keep` | Saves a memory. It names its folder, its gist and its content every time, and can name a thread and up to five images |
-| `folders` | Lists the folders with their descriptions. `name` reads one in full, and `create` makes a new one |
+| `recall` | Finds memories by meaning and by their words. With no query it shows a folder's newest. The best three of a search come with their words, a long one in the part that was asked about, and the rest a line each. An address in the query opens that memory, and `open` takes up to 50 addresses and returns each memory in full, whichever folders they are in, in one call |
+| `keep` | Saves a memory. It names its folder, its gist and its content every time, and can name the memory it replies to and up to five images |
+| `folders` | Lists the folders with their descriptions, and `create` makes a new one. `name` reads one in full and `check` looks over its file. `archived` lists the ones put away |
+| `change_folder` | Changes a folder that is there: `rename`, `description`, `icon`, `pin`, `unpin`, `archive`, `restore`. A tool of its own, so that "always allow" for `folders` doesn't cover it. On the command line both are `geniuz folders`, with the same names as options. A backup is made by you, in the dashboard or with `geniuz folders Work --export FILE`: a chat app that could copy a whole folder to any place could be talked into it by a page it reads |
 | `story` | Returns the method for telling the story of a topic from the memories: what happened, in order, what was decided and why, what changed along the way, and what is still open, each fact traced to its memory. The AI then does the reading |
 | `welcome` | A short first visit, for a person who asks to be shown Geniuz: a few steps that keep one note of theirs and find it again, and a ready-made page. The same welcome is an MCP prompt, in apps that list prompts |
 
@@ -55,12 +56,12 @@ A parameter a tool doesn't take is refused by name, and nothing is done. Before 
 ## Commands
 
 ```bash
-geniuz keep -f Work -c "what happened" -g "category: short summary"
-geniuz keep -f Work -c "@notes.md" -g "session: review"
-echo "content" | geniuz keep -f Work -c - -g "piped: from a process"
-geniuz keep -f Work -c "follow-up" -g "update" -p 98672A90
-geniuz keep -f Work -c "On 21 Mar we decided ..." -g "decision, 21 Mar: pricing"
-geniuz -f Work keep -c "for the Work folder" -g "note: client call"
+geniuz keep --folder Work -c "what happened" -g "category: short summary"
+geniuz keep --folder Work -c "@notes.md" -g "session: review"
+echo "content" | geniuz keep --folder Work -c - -g "piped: from a process"
+geniuz keep --folder Work -c "follow-up" -g "update" -p 98672A90
+geniuz keep --folder Work -c "On 21 Mar we decided ..." -g "decision, 21 Mar: pricing"
+geniuz --folder Work keep -c "for the Work folder" -g "note: client call"
 
 geniuz recall "topic"
 geniuz recall "topic" --since 7d
@@ -75,22 +76,22 @@ geniuz recall -l 5
 geniuz recall --all "topic"
 geniuz recall 13625F6B:3487B9B0
 
-geniuz keep -f Work -c "The error dialog" -g "bug: save dialog" --image shot.png
-geniuz keep -f Work -c "Same dialog, fixed" -g "fix: save dialog" --image-id 1B2C3D4E
-geniuz image -f Work
-geniuz image -f Work 1B2C3D4E -o shot.webp
+geniuz keep --folder Work -c "The error dialog" -g "bug: save dialog" --image shot.png
+geniuz keep --folder Work -c "Same dialog, fixed" -g "fix: save dialog" --image-id 1B2C3D4E
+geniuz image --folder Work
+geniuz image --folder Work 1B2C3D4E -o shot.webp
 
 geniuz dashboard
-geniuz capture -f Docs ./docs/
+geniuz capture --folder Docs ./docs/
 geniuz backfill --all
-geniuz status -f Docs
-geniuz watch -f Docs
+geniuz status --folder Docs
+geniuz watch --folder Docs
 geniuz watch --since 13625F6B:9D778206 --exec 'echo "{uuid}" "{gist}"'
 geniuz watch --once --since 13625F6B:9D778206
 geniuz mcp install
 geniuz mcp status
 geniuz mcp serve
-geniuz settings list
+geniuz settings
 ```
 
 On Windows, in cmd or Windows PowerShell 5.1, keep long text from a file in place of the pipe, with the file's name in double quotes: `-c "@notes.md"`. cmd's `echo` keeps the quote marks, and that PowerShell turns every character outside ASCII (an accent, a dash) into a question mark on its way through a pipe. The quotes are for PowerShell, which reads an unquoted `@notes.md` as something of its own and stops with an error; they do no harm in cmd. That PowerShell also splits text given on the line where it holds double quotes, and a file has to be saved as UTF-8: what it writes with `>` isn't.
@@ -99,39 +100,46 @@ On Windows, in cmd or Windows PowerShell 5.1, keep long text from a file in plac
 
 A memory is dated when it's kept. To record something that happened earlier, say when in the gist or content, as above.
 
-Every command takes `-f <folder>` (or `--in <folder>`), anywhere on the line, to use that folder for one command. `watch --since` takes an address and shows only what came after it. Give it the last address you saw and it continues where you stopped, even after a restart. `--once` checks a single time and exits with 0 if there's something new, which suits a script. It exits with 1 if there is nothing new or if something went wrong. A command that `--exec` could not start for one of the new memories, or that starts and then fails, is reported on stderr (which names the memories), and the exit is still 0, because the commands for the others ran.
+Every command that uses a folder takes `--folder NAME` (`-f` for short, or `--in`, its name up to 5.5.0), anywhere on the line, to use that folder for one command. `watch --since` takes an address and shows only what came after it. Give it the last address you saw and it continues where you stopped, even after a restart. `--once` checks a single time and exits with 0 if there's something new, which suits a script. It exits with 1 if there is nothing new or if something went wrong. A command that `--exec` could not start for one of the new memories, or that starts and then fails, is reported on stderr (which names the memories), and the exit is still 0, because the commands for the others ran.
 
 `geniuz remember` still works as another name for `keep`, and `geniuz recent` for `recall` with no search.
 
 ## Folders
 
 ```bash
-geniuz folder list
-geniuz folder list --archived
-geniuz folder show Work
-geniuz folder create Work -d "Client projects. No passwords here."
-geniuz folder create Notes --at ~/notes
-geniuz folder rename Work Clients
-geniuz folder describe Clients "Client projects, and who owns them."
-geniuz folder face Clients 🧰
-geniuz folder add /some/directory
-geniuz folder remove /some/directory
-geniuz folder move Clients --to /some/directory
-geniuz folder archive Clients
-geniuz folder export Clients ~/Backups/clients.db
-geniuz folder import ~/Backups/clients.db
-geniuz folder restore Clients
-geniuz folder pin Clients
-geniuz folder unpin Clients
+geniuz folders
+geniuz folders invoices        # those with the word in the name or description
+geniuz folders --archived
+geniuz folders Work            # that folder in full
+geniuz folders --create Work -d "Client projects. No passwords here."
+geniuz folders Work --rename Clients -d "Client projects, and who owns them." --icon 🧰
+geniuz folders Clients --pin
+geniuz folders Clients --unpin
+geniuz folders Clients --archive
+geniuz folders Clients --restore
+geniuz folders Clients --export ~/Backups/clients.db
+geniuz folders --check         # is every folder's file sound? reads only
 ```
 
-A pinned folder comes first in `geniuz folder list`, and in what an AI is shown when there are many. It doesn't change the order in the dashboard.
+What is about where a folder's file sits has commands of its own:
+
+```bash
+geniuz folder create Notes --at ~/notes
+geniuz folder move Clients --to /some/directory
+geniuz folder import ~/Backups/clients.db
+geniuz folder add /some/directory
+geniuz folder remove /some/directory
+```
+
+Up to 5.5.0 each of the first list was a command too, such as `geniuz folder rename` and `geniuz folder archive`. They all still work, after `folder` or `folders`. A folder whose name is one of those words, such as `list`, is named by its ID.
+
+A pinned folder comes first in `geniuz folders`, before the ones used last, and in what an AI is shown when there are many. It doesn't change the order in the dashboard.
 
 **A name or an ID, either one.** Wherever a command takes a folder, you can give its name or the first 8 characters of its ID, in any case: `Work`, `work` and `95e6e59c` all open the same folder, and so does the full ID. A typo is an error, never a near match. If two folders share a name, use the ID; if two IDs share their first 8 characters (very unlikely), use the name or the full ID.
 
 The first time the dashboard opens with no folders, it offers three to begin with, Work, Home and A project, each with a description you can change before it is made, or an empty one of your own.
 
-In the dashboard, folders are in the sidebar and in the Folders menu. Each folder has a face. Its writer can choose one emoji for it (`geniuz folder face`, or the folders tool in a chat); without one it is a small mosaic of nine tiles laid out from the folder's ID, so every folder has its own and it stays the same when the folder is renamed. Hover a folder and click **···** to change its icon, edit its name and description, or copy its ID. The sidebar is one list. **Recent**, **A–Z** and **Largest** above it change the order: by when something was last kept, by name, or by how many memories. Click the one in use again to turn it round. Keep has a pulldown for choosing a folder, and Find can search any selection of them.
+In the dashboard, folders are in the sidebar and in the Folders menu. Each folder has a face. Its writer can choose one emoji for it (`geniuz folders Work --icon 🧰`, or the folders tool in a chat); without one it is a small mosaic of nine tiles laid out from the folder's ID, so every folder has its own and it stays the same when the folder is renamed. Hover a folder and click **···** to change its icon, edit its name and description, or copy its ID. The sidebar is one list. **Recent**, **A–Z** and **Largest** above it change the order: by when something was last kept, by name, or by how many memories. Click the one in use again to turn it round. Keep has a pulldown for choosing a folder, and Find can search any selection of them.
 
 Find is the box at the top of the sidebar. It looks in every folder, and the page of results narrows to a folder or a span of days. A memory is always kept in a folder, so **Keep something…** is at the top of a folder's page (in the middle of an empty one), and **Keep in this folder…** in its menu, the three dots on its row, with "Find in this folder" beside it. The Keep page's title says which folder it keeps in. With only one folder the button is on Lately too. Choosing a folder shows it in place: the sidebar stays as it is and the list changes.
 
@@ -139,7 +147,7 @@ Find is the box at the top of the sidebar. It looks in every folder, and the pag
 
 A folder's own page has the same mosaic for that folder alone, in the folder's colour, once something has been kept there on two days or more. Newest first, the list goes back from the day you press; oldest first, it goes on from it.
 
-A memory that has been answered says so. Its window names the newest reply above its words, and a click opens it. A memory can't be changed, so a correction is a reply, and this is how the reader of the old one learns of it.
+A memory that has been answered says so. Its window names the newest reply above its words, and the last memory further on in the thread where there is one, and a click opens it. A memory can't be changed, so a correction is a reply, and this is how the reader of the old one learns of it.
 
 To change a folder's face in the dashboard, click the face beside its name at the top of its page, or choose **Change icon…** from its menu. The sheet that opens has a row of eight colours, the folder's mosaic in each of them, and emoji in groups. Type in its box to search them, or paste any emoji. An emoji with a colour stands on a tile of that colour. **Pick for me** chooses a face from the folder's name and description: by meaning where the search model is on this computer, by the words they share where it isn't. Press it again for another. **Reset** goes back to the folder's own mosaic. Each choice is kept as it is made. The colour is kept in the folder, as its face is; the command line shows the face without it, and so does a Geniuz from before 5.4.0.
 
@@ -151,9 +159,9 @@ To give a project its own folder for reading, put the folder's name or ID in a `
 
 ### Where a memory goes
 
-Wherever the writer says. Every keep names its folder: `-f Work` on the command line, the folder in the dashboard's Keep pulldown, or the folder your AI chooses with its folders tool. On the command line and from your AI, a keep that names no folder is refused; nothing is kept by guess. The easiest way to keep something is to ask your AI to save it: it knows your folders and picks the right one.
+Wherever the writer says. Every keep names its folder: `--folder Work` on the command line, the folder in the dashboard's Keep pulldown, or the folder your AI chooses with its folders tool. On the command line and from your AI, a keep that names no folder is refused; nothing is kept by guess. The easiest way to keep something is to ask your AI to save it: it knows your folders and picks the right one.
 
-Reading is more forgiving. `recall` with no folder (and `recent`, `watch` and `image`) reads the database `GENIUZ_DB` names, else the project's `.geniuz-folder`, else the only folder there is. With several and none of these, it reads nothing and lists them, so that what you keep apart isn't shown by accident; the command line then ends with exit code 3. A command that reads one folder, such as `status` or `folder show`, uses My memory where an older Geniuz made one, and otherwise asks you to name it. `recall --all` always reads every folder.
+Reading is more forgiving. `recall` with no folder (and `recent`, `watch` and `image`) reads the database `GENIUZ_DB` names, else the project's `.geniuz-folder`, else the only folder there is. With several and none of these, it reads nothing and lists them, so that what you keep apart isn't shown by accident; the command line then ends with exit code 3. `folder show` and `folder check` do the same, `status` tells of all the folders together, and `backfill` asks for a folder or `--all`. No folder is used without a word because it was the first, as My memory was in some commands up to 5.5.0. `recall --all` always reads every folder.
 
 ### Reading a folder
 
@@ -167,7 +175,7 @@ A memory can show up to five images: a screenshot, a chart, a photo of a whitebo
 
 **In the dashboard**, the Keep page has an Images row. Paste an image, drag one onto it, or choose a file. A memory that has images shows a small mark in the list, and the images themselves when you open it.
 
-**From the command line**, add `--image <file>` to `keep`, once per image, or `--image-id <ID>` to show an image that is already kept. One image can serve many memories. `geniuz image -f <folder>` lists a folder's images, and `geniuz image -f <folder> <ID> -o file.webp` takes one out.
+**From the command line**, add `--image FILE` to `keep`, once per image, or `--image-id ID` to show an image that is already kept. One image can serve many memories. `geniuz image --folder NAME` lists a folder's images, and `geniuz image --folder NAME ID -o file.webp` takes one out.
 
 **Through an AI tool**, `keep` takes `images` (file paths, or the IDs of images already kept), and `recall` takes `image` to hand one back to look at. A result line names a memory's images after the gist, such as `· image 1B2C3D4E`. The picture is only loaded when it is asked for by that ID, so recalling a memory costs nothing extra.
 
@@ -180,9 +188,9 @@ When an AI looks at an image, or at anything it recalls, the company that provid
 An image is the one thing in Geniuz that can be removed. If you kept a picture you shouldn't have, its owner can have it erased, or have another put in its place, such as the same screenshot with a number blurred.
 
 ```bash
-geniuz image -f Work admin withdraw 1B2C3D4E
-geniuz image -f Work admin withdraw 1B2C3D4E --confirm <FULL-ID>
-geniuz image -f Work admin replace 1B2C3D4E blurred.png
+geniuz image --folder Work admin withdraw 1B2C3D4E
+geniuz image --folder Work admin withdraw 1B2C3D4E --confirm <FULL-ID>
+geniuz image --folder Work admin replace 1B2C3D4E blurred.png
 ```
 
 It takes two runs. The first changes nothing: it prints the image, the memories that show it, and the line to run next. The second carries `--confirm` with the image's full ID, and does it. If you use Geniuz through an AI agent that can run commands, ask it to do this for you. It is not offered through MCP, so an AI tool that can't run commands can't do it.
@@ -250,13 +258,13 @@ Your choices are in one place: the dashboard's Settings page. On a Mac, the gear
 | Check for updates automatically, and how often | Daily, weekly, or only when you ask |
 | Keyboard shortcuts | Opens the list, where you can change one |
 
-`geniuz settings list` shows the same choices from the command line, and `geniuz settings set <name> <value>` changes one. They are kept in `settings.json`.
+`geniuz settings` shows the same choices from the command line, and `geniuz settings set NAME <value>` changes one. They are kept in `settings.json`.
 
 These variables are for unusual setups:
 
 | Variable | What it does |
 |---|---|
-| `GENIUZ_DB` | Use one specific memory file, for the CLI and MCP |
+| `GENIUZ_DB` | Read one specific memory file, for the CLI and MCP. It has to be there: a path with a slip in it is said, and no file is made |
 | `GENIUZ_EMBED_SPAWN`, `GENIUZ_EMBED_IDLE` | Control the embed helper |
 | `GENIUZ_EMBED_SOCKET` | A name for the embed helper's socket. On Mac and Linux it is a file inside Geniuz's own private directory; on Windows it is part of a pipe name that only you may open. It cannot name a path |
 | `GENIUZ_EMBED_URL`, `GENIUZ_EMBED_MODEL` | The embedding service to try if the built-in model fails to load or couldn't be downloaded, or isn't on this computer yet when the dashboard makes missing embeddings as it opens |
@@ -299,3 +307,8 @@ gsettings reset org.gnome.desktop.interface font-hinting
 
 A proper fix is being worked on, so that the menu reads correctly with any font setting.
 
+## Taking Geniuz off a computer
+
+Claude Desktop goes on trying to start Geniuz until its entry is gone from Claude's settings. The Windows uninstaller takes it out. On a Mac or Linux, quit Geniuz and run `geniuz mcp uninstall` before the program is removed. It takes out only the entry that starts this Geniuz, or one whose program is gone, and leaves everything else in the file. For Claude Code: `claude mcp remove --scope user Geniuz`.
+
+Your memories stay in `~/.geniuz`, on every system, whatever is removed.

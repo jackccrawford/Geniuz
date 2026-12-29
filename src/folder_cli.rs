@@ -9,12 +9,14 @@ const CLIPPED: usize = 200;
 pub fn run(cmd: FolderCommand) -> Result<String, String> {
     let reg = Registry::from_env();
     match cmd {
-        FolderCommand::List { archived: true, json } => list_archived(&reg, json),
-        FolderCommand::List { archived: false, json } => list(&reg, json),
+        FolderCommand::List { words, archived, json } => {
+            let words = words.join(" ");
+            if archived { list_archived(&reg, words.trim(), json) } else { list(&reg, words.trim(), json) }
+        }
         FolderCommand::Show { name, json } => show(&reg, name.as_deref(), json),
         FolderCommand::Create { name, description, at } => {
             let f = reg.create(&name, &description, at.as_deref())?;
-            Ok(format!("Created {} ({})\nKeep a memory in it with: geniuz keep -f {} -c \"...\" -g \"...\"", f.name, f.short_id(), f.short_id()))
+            Ok(created(&reg, &f))
         }
         FolderCommand::Add { path } => {
             let found = reg.add(&path)?;
@@ -24,12 +26,17 @@ pub fn run(cmd: FolderCommand) -> Result<String, String> {
         }
         FolderCommand::Export { all: Some(dir), .. } => export_all(&reg, &dir),
         FolderCommand::Export { name, to, all: None } => {
+            // `folder export --folder Garden out.db`: the folder is named already, so the one word
+            // that is left is the file.
+            let (name, to) = match (name, to, crate::folder_flag()) {
+                (Some(file), None, Some(named)) => (Some(named.to_string()), Some(PathBuf::from(file))),
+                (Some(_), Some(_), Some(_)) => return Err("The folder is named twice: with --folder, and before the file. Name it once.".to_string()),
+                (name, to, _) => (name, to),
+            };
             let name = name.ok_or("Name the folder to export, or use --all <DIRECTORY>.")?;
             let to = to.ok_or_else(|| format!("Say where to write it: geniuz folder export {} <FILE>", name))?;
             let f = reg.find(&name)?;
-            let bytes = export_one(&f, &to)?;
-            Ok(format!("Exported {} ({}) to {} ({}).\nIt is a backup to keep: every memory and image, in one file.",
-                f.name, f.short_id(), to.display(), size(bytes)))
+            exported(&f, &to)
         }
         FolderCommand::Import { file, name } => {
             let got = reg.import(&file, name.as_deref())?;
@@ -39,7 +46,7 @@ pub fn run(cmd: FolderCommand) -> Result<String, String> {
                 out.push_str(&format!(" It was called \"{}\"; its ID is the same.", old));
             }
             out.push_str(&format!(
-                "\nIt holds what the folder held when it was exported. {} wasn't changed; keep it as a backup.\nRead it with: geniuz recall -f {}",
+                "\nIt holds what the folder held when it was exported. {} wasn't changed; keep it as a backup.\nRead it with: geniuz recall --folder {}",
                 file.display(), f.short_id()
             ));
             Ok(out)
@@ -55,6 +62,12 @@ pub fn run(cmd: FolderCommand) -> Result<String, String> {
         FolderCommand::Rename { name, new_name } => {
             let f = reg.rename(&name, &new_name)?;
             Ok(format!("Renamed to {}. Its ID is still {}.", f.name, f.short_id()))
+        }
+        FolderCommand::Edit { folder, name, description, face, pin, unpin } => {
+            if name.is_none() && description.is_none() && face.is_none() && !pin && !unpin {
+                return Err("Say what to change: --name, --description, --icon, --pin or --unpin. Nothing was changed.".to_string());
+            }
+            edit(&reg, &folder, name, description, face, if pin { Some(true) } else if unpin { Some(false) } else { None })
         }
         FolderCommand::Face { name, face } => {
             let f = reg.set_face(&name, face.as_deref().unwrap_or(""))?;
@@ -85,7 +98,7 @@ pub fn run(cmd: FolderCommand) -> Result<String, String> {
             let f = reg.find(&name)?;
             let to = reg.archive(&f.uuid)?;
             Ok(format!(
-                "Archived. Nothing was deleted; it's at {}.\nBring it back with: geniuz folder restore {}",
+                "Archived. Nothing was deleted; it's at {}.\nBring it back with: geniuz folders {} --restore",
                 to.display(),
                 f.short_id()
             ))
@@ -107,6 +120,153 @@ pub fn run(cmd: FolderCommand) -> Result<String, String> {
     }
 }
 
+/// `geniuz folders`, with the options the MCP folders tool has. A word that is a folder's
+/// name or ID is that folder; any other finds those that mention it.
+pub fn folders(args: crate::cli::FoldersArgs) -> Result<String, String> {
+    let reg = Registry::from_env();
+    let words = args.words.join(" ");
+    let named = match (words.trim(), crate::folder_flag()) {
+        ("", None) => None,
+        ("", Some(flag)) => Some(flag.to_string()),
+        (_, Some(_)) if args.create.is_none() => return Err("The folder is named twice: with --folder, and by itself. Name it once.".to_string()),
+        (w, _) => Some(w.to_string()),
+    };
+    let pinned = if args.pin { Some(true) } else if args.unpin { Some(false) } else { None };
+    if let Some(name) = &args.create {
+        // `folders Garden --create`: the name is there, before the option.
+        if name.is_empty() || !words.is_empty() {
+            let all = [name.as_str(), words.as_str()].join(" ");
+            return Err(match all.trim() {
+                "" => "A new folder needs a name: geniuz folders --create NAME".to_string(),
+                all => crate::on_screen(&format!("The new folder's name goes after --create, in quotes where it has a space: geniuz folders --create \"{all}\"")),
+            });
+        }
+        return create(&reg, name, args.description.as_deref().unwrap_or(""), args.icon.as_deref(), args.pin);
+    }
+    let changes = args.rename.is_some() || args.description.is_some() || args.icon.is_some() || pinned.is_some();
+    let Some(name) = named else {
+        if args.check {
+            return check(&reg, None, true, args.json);
+        }
+        if changes || args.archive || args.restore || args.export.is_some() {
+            return Err("Say which folder: `geniuz folders NAME ...`. `geniuz folders` lists them.".to_string());
+        }
+        return if args.archived { list_archived(&reg, "", args.json) } else { list(&reg, "", args.json) };
+    };
+    if (args.archive || args.restore || args.export.is_some() || args.check) && changes {
+        return Err("One thing at a time: change the folder first, then archive, restore, export or check it. Nothing was changed.".to_string());
+    }
+    // Only a folder's own name or ID is changed, put away or copied. A word that others
+    // merely mention is refused, and they are named, since one of them may be meant.
+    let acts = changes || args.archive || args.export.is_some() || args.check;
+    if let (true, Err(why)) = (acts, reg.find(&name)) {
+        let near: Vec<String> = reg.scan().folders.iter().filter(|f| f.mentions(&name)).map(|f| crate::on_screen(&format!("  {} | {}", f.short_id(), f.name))).collect();
+        if near.is_empty() || !why.starts_with("No folder") { return Err(why); }
+        // Each line on its own: a line break inside one is shown as a mark, not as a break.
+        return Err(format!("{}\n{}\nGive its whole name or its ID.", crate::on_screen(&format!("No folder is called \"{name}\", so nothing was done. {} it:",
+            if near.len() == 1 { "One mentions" } else { "These mention" })), near.join("\n")));
+    }
+    if args.archive { return run(FolderCommand::Archive { name }); }
+    if args.restore { return run(FolderCommand::Restore { name }); }
+    if let Some(to) = args.export {
+        let f = reg.find(&name)?;
+        return exported(&f, &to);
+    }
+    if args.check { return check(&reg, Some(&name), false, args.json); }
+    if changes { return edit(&reg, &name, args.rename, args.description, args.icon, pinned); }
+    if args.archived { return list_archived(&reg, &name, args.json); }
+    // As data it is always the list, whether one folder or several are in it.
+    if args.json { return list(&reg, &name, true); }
+    match reg.find(&name) {
+        Ok(f) => {
+            let mut said = show(&reg, Some(&f.uuid), false)?;
+            let others = reg.scan().folders.iter().filter(|o| o.uuid != f.uuid && o.mentions(&name)).count();
+            if others > 0 {
+                said.push_str("\n\n");
+                said.push_str(&crate::on_screen(&format!("{others} more {} \"{name}\": geniuz folder list {name}", if others == 1 { "mentions" } else { "mention" })));
+            }
+            Ok(said)
+        }
+        // Only where nothing in use has the name: a folder that is there and can't be used, or
+        // two of one name, is said, and not covered by an archived one.
+        Err(why) => match reg.archived_called(&name).filter(|_| why.starts_with("No folder called")) {
+            Some(f) => Ok(format!("{}\n\nArchived: it is read only by its name or a memory's address, and nothing can be kept in it. To bring it back: geniuz folders {} --restore", card(&f)?, f.short_id())),
+            None => list(&reg, &name, false),
+        },
+    }
+}
+
+/// A new folder, with what it is given. What would be refused is looked at first, so that a
+/// refusal leaves no folder behind.
+pub fn create(reg: &Registry, name: &str, description: &str, icon: Option<&str>, pin: bool) -> Result<String, String> {
+    if let Some(icon) = icon { geniuz::folders::validate_face(icon)?; }
+    let f = reg.create(name, description, None)?;
+    if let Some(icon) = icon { reg.set_face(&f.uuid, icon)?; }
+    if pin { reg.set_pinned(&f.uuid, true)?; }
+    Ok(created(reg, &f))
+}
+
+fn created(reg: &Registry, f: &Folder) -> String {
+    format!("Created {} ({})\nKeep a memory in it with: geniuz keep --folder {} -c \"...\" -g \"...\"{}", f.name, f.short_id(), f.short_id(), archived_namesake(reg, &f.name))
+}
+
+/// Said with a new folder where an archived one has its name: that one can't come back while
+/// the name is in use, and it may be the one that was wanted.
+pub fn archived_namesake(reg: &Registry, name: &str) -> String {
+    let away: Vec<String> = reg.archived().iter().filter(|a| a.name.trim().eq_ignore_ascii_case(name.trim())).map(Folder::short_id).collect();
+    if away.is_empty() { return String::new(); }
+    format!("\n{}", crate::on_screen(&format!("An archived folder has this name too ({}), with everything in it. To bring that one back, this one needs another name first.", away.join(", "))))
+}
+
+/// Whether one folder's file is sound, in a line and the reasons.
+pub fn soundness(f: &Folder) -> Result<String, String> {
+    let checked = f.check()?;
+    Ok(check_report(&[(f.clone(), checked)], &[], false, false).0)
+}
+
+/// One folder written to a file, and what is said of it.
+pub fn exported(f: &Folder, to: &std::path::Path) -> Result<String, String> {
+    let bytes = export_one(f, to)?;
+    Ok(format!("Exported {} ({}) to {} ({}).\nIt is a backup to keep: every memory and image, in one file.",
+        f.name, f.short_id(), to.display(), size(bytes)))
+}
+
+/// `folder edit`: each change in turn, on the folder by its ID, since its name may be one of
+/// them. Where one is refused, those made before it stay, and are said with the reason.
+pub fn edit(reg: &Registry, folder: &str, name: Option<String>, description: Option<String>, face: Option<String>, pinned: Option<bool>) -> Result<String, String> {
+    let was = reg.find(folder)?;
+    let id = was.uuid.clone();
+    let mut done: Vec<String> = Vec::new();
+    // The name first: it is the change most often refused, and then nothing else was made.
+    let mut change = || -> Result<(), String> {
+        if let Some(n) = &name {
+            let f = reg.rename(&id, n)?;
+            done.push(format!("Renamed to {}. Its ID is still {}.", f.name, f.short_id()));
+        }
+        if let Some(d) = &description {
+            reg.describe(&id, d)?;
+            // Every connected AI reads a description, so what was changed is shown, whoever did it.
+            done.push(if was.description.trim().is_empty() { "Description set.".to_string() } else {
+                format!("Description changed. The earlier one stays in its history. It was:\n{}", was.description)
+            });
+        }
+        if let Some(f) = &face {
+            let f = reg.set_face(&id, f)?;
+            done.push(if f.face.is_empty() { "Icon cleared.".to_string() } else { format!("Icon: {}", f.face) });
+        }
+        if let Some(on) = pinned {
+            reg.set_pinned(&id, on)?;
+            done.push(if on { "Pinned." } else { "Unpinned." }.to_string());
+        }
+        Ok(())
+    };
+    match change() {
+        Ok(()) => Ok(done.join("\n")),
+        Err(why) if done.is_empty() => Err(format!("{why}\nNothing was changed.")),
+        Err(why) => Err(format!("{}\nThen: {why}", done.join("\n"))),
+    }
+}
+
 fn in_use() -> Option<PathBuf> {
     crate::resolve_db_path().ok().map(|p| std::fs::canonicalize(&p).unwrap_or(p))
 }
@@ -116,16 +276,35 @@ fn is_in_use(f: &Folder, using: &Option<PathBuf>) -> bool {
     using.as_ref() == Some(&path)
 }
 
-fn list(reg: &Registry, json: bool) -> Result<String, String> {
-    let scan = reg.scan();
+fn list(reg: &Registry, words: &str, json: bool) -> Result<String, String> {
+    let mut scan = reg.scan();
+    let any = !scan.is_empty();
+    if !words.is_empty() {
+        scan.folders.retain(|f| f.mentions(words));
+    }
     let using = in_use();
     if json {
         return list_json(reg, &scan, &using);
     }
-    Ok(list_text(reg, &scan, &using))
+    // Pinned first, as pinning promises, then last used first, for whoever looks for the
+    // folder of a while ago. The JSON keeps the order it had, which the menu bar's app
+    // reads: pinned first, then by name.
+    let pinned = reg.pinned();
+    let below = |f: &Folder| !pinned.iter().any(|p| p.eq_ignore_ascii_case(&f.uuid));
+    let last = |f: &Folder| f.stats().ok().and_then(|(_, last)| last);
+    let mut dated: Vec<(Option<String>, Folder)> = scan.folders.drain(..).map(|f| (last(&f), f)).collect();
+    dated.sort_by(|(a, f), (b, g)| below(f).cmp(&below(g)).then_with(|| b.cmp(a)).then_with(|| f.name.to_lowercase().cmp(&g.name.to_lowercase())));
+    scan.folders = dated.into_iter().map(|(_, f)| f).collect();
+    // Put away, and still there: they stand in the list, marked, as a directory called Archive
+    // would. (Jack, 28 Dec 2026: in a file system one sees what has been put away.)
+    let away: Vec<Folder> = reg.archived().into_iter().filter(|f| words.is_empty() || f.mentions(words)).collect();
+    if scan.folders.is_empty() && away.is_empty() && any && !words.is_empty() {
+        return Ok(crate::on_screen(&format!("No folder has \"{words}\" in its name or description. `geniuz folders` lists them all.")));
+    }
+    Ok(list_text(reg, &scan, &away, &using))
 }
 
-fn list_text(reg: &Registry, scan: &Scan, using: &Option<PathBuf>) -> String {
+fn list_text(reg: &Registry, scan: &Scan, away: &[Folder], using: &Option<PathBuf>) -> String {
     let pinned = reg.pinned();
     let mut lines = Vec::new();
     for f in &scan.folders {
@@ -146,10 +325,16 @@ fn list_text(reg: &Registry, scan: &Scan, using: &Option<PathBuf>) -> String {
         }
         lines.push(line);
     }
+    for f in away {
+        lines.push(format!("  {}", archived_row(f)));
+    }
+    if !away.is_empty() {
+        lines.push("The archived ones are read only by name. To bring one back: geniuz folders NAME --restore".to_string());
+    }
     // An empty list would read as nothing having happened. Said only when there is
     // nothing else to say: a folder out of reach or unreadable is named below instead.
-    if scan.is_empty() {
-        lines.push("No folders yet. Make one with: geniuz folder create <name>".to_string());
+    if scan.is_empty() && away.is_empty() {
+        lines.push("No folders yet. Make one with: geniuz folders --create NAME".to_string());
     }
     for b in &scan.blocked {
         lines.push(format!("! Blocked: {} {}: {} and {}. Move one of them.", b.name, b.reason, b.db_path.display(), b.other.display()));
@@ -197,7 +382,7 @@ fn list_text(reg: &Registry, scan: &Scan, using: &Option<PathBuf>) -> String {
 
 /// Said by `folder list` while "My memory" names more than one folder, whatever is at the
 /// root: an older Geniuz made a first folder again, or a name was changed in its file.
-const CLASH: &str = "More than one folder is called My memory, so a keep or a read that names it is refused. `geniuz folder rename <ID> <new name>` gives one of them another name.";
+const CLASH: &str = "More than one folder is called My memory, so a keep or a read that names it is refused. `geniuz folder rename ID <new name>` gives one of them another name.";
 
 /// The lines of a list as they are printed. A list names paths and gives reasons, and a
 /// path is whatever a directory or a file was called: every line is shown as a folder's
@@ -222,14 +407,25 @@ fn same_place(a: &std::path::Path, b: &std::path::Path) -> bool {
     full(a) == full(b)
 }
 
-fn list_archived(reg: &Registry, json: bool) -> Result<String, String> {
-    let archived = reg.archived();
+/// An archived folder's line in a list of the others. The mark stands before the ID, where
+/// nothing an owner writes can: a description beginning "archived" can't pass for it, and a
+/// script that takes the first word for an ID fails at once.
+pub fn archived_row(f: &Folder) -> String {
+    let held = f.stats().map(|(count, last)| format!("{} · {}", memories(count), last.map(|t| crate::shorten_ts(&t)).unwrap_or_else(|| "never".to_string()))).unwrap_or_else(|why| why);
+    let summary = clip(&f.description);
+    crate::on_screen(&format!("archived {} | {} | {}{}{}", f.short_id(), f.name, held, if summary.is_empty() { "" } else { " · " }, summary))
+}
+
+pub fn list_archived(reg: &Registry, words: &str, json: bool) -> Result<String, String> {
+    let mut archived = reg.archived();
+    let any = !archived.is_empty();
+    archived.retain(|f| words.is_empty() || f.mentions(words));
     if json {
         let rows: Vec<_> = archived.iter().map(|f| folder_json(f, false)).collect();
         return serde_json::to_string_pretty(&rows).map_err(|e| e.to_string());
     }
     if archived.is_empty() {
-        return Ok("No archived folders.".to_string());
+        return Ok(if any { crate::on_screen(&format!("No archived folder has \"{words}\" in its name or description.")) } else { "No archived folders.".to_string() });
     }
     let lines: Vec<_> = archived
         .iter()
@@ -264,6 +460,7 @@ fn list_json(reg: &Registry, scan: &Scan, using: &Option<PathBuf>) -> Result<Str
         .collect();
     let mut out = serde_json::json!({
         "folders": folders,
+        "archived": reg.archived().iter().map(|f| folder_json(f, false)).collect::<Vec<_>>(),
         "blocked": blocked,
         "unavailable": scan.unavailable,
         "first_folder_problem": scan.first_folder_problem,
@@ -310,6 +507,7 @@ fn folder_json(f: &Folder, using: bool) -> serde_json::Value {
         "created": f.created,
         "created_utc": created_utc(&f.created),
         "memories": count,
+        "last_written_utc": last.as_deref().and_then(geniuz::folders::stored_as_utc),
         "last_written": last,
         "images": images,
         "path": f.db_path,
@@ -331,7 +529,8 @@ fn created_utc(created: &str) -> Option<String> {
 
 /// The folder named, or without a name the one a read would use; and the path in
 /// use, for marking it.
-fn chosen(reg: &Registry, name: Option<&str>) -> Result<(Folder, Option<PathBuf>), String> {
+/// With several and none chosen, they are listed and the program ends.
+fn chosen(reg: &Registry, name: Option<&str>, command: &str, json: bool) -> Result<(Folder, Option<PathBuf>), String> {
     // Resolved once: the path in use, or the reason there isn't one.
     let resolved = crate::resolve_db_path().map(|p| std::fs::canonicalize(&p).unwrap_or(p));
     let using = resolved.as_ref().ok().cloned();
@@ -340,6 +539,9 @@ fn chosen(reg: &Registry, name: Option<&str>) -> Result<(Folder, Option<PathBuf>
         None => {
             // Say why there's no folder in use, as the command that resolves it would.
             if let Err(e) = &resolved {
+                if e == geniuz::folders::NO_FOLDER_NAMED && !reg.scan().is_empty() {
+                    crate::list_to_choose(command, json);
+                }
                 return Err(e.clone());
             }
             reg.scan()
@@ -354,18 +556,23 @@ fn chosen(reg: &Registry, name: Option<&str>) -> Result<(Folder, Option<PathBuf>
 }
 
 fn show(reg: &Registry, name: Option<&str>, json: bool) -> Result<String, String> {
-    let (folder, using) = chosen(reg, name)?;
+    let (folder, using) = chosen(reg, name, "folder show", json)?;
     if json {
         return serde_json::to_string_pretty(&folder_json(&folder, is_in_use(&folder, &using)))
             .map_err(|e| e.to_string());
     }
+    card(&folder)
+}
+
+/// A folder in full, as `folders NAME` shows it.
+fn card(folder: &Folder) -> Result<String, String> {
     let (count, last) = folder.stats()?;
     let mut lines = vec![
         folder.name.clone(),
         format!("ID: {}", folder.uuid),
         format!("Memories: {}", count),
         format!("Last written: {}", last.map(|t| crate::on_screen(&crate::shorten_ts(&t))).unwrap_or_else(|| "never".to_string())),
-        format!("Location: {}", display_dir(&folder)),
+        format!("Location: {}", display_dir(folder)),
     ];
     if !folder.face.is_empty() {
         lines.insert(1, format!("Face: {}", folder.face));
@@ -402,7 +609,7 @@ fn check(reg: &Registry, name: Option<&str>, all: bool, json: bool) -> Result<St
         let left = geniuz::folders::not_checked(&scan);
         (scan.folders, left)
     } else {
-        (vec![chosen(reg, name)?.0], Vec::new())
+        (vec![chosen(reg, name, "folder check", json)?.0], Vec::new())
     };
     // A file that couldn't be read wasn't checked: it is named with the places, not
     // called damaged.
@@ -799,7 +1006,7 @@ mod export_tests {
         let db = dir.path().join("Work").join("memory.db");
         let why = format!("Couldn't open {}: unable to open database file", db.display());
         let scan = Scan { unreadable: vec![(db.clone(), why.clone())], ..Default::default() };
-        assert!(list_text(&reg, &scan, &None).lines().any(|l| l == format!("? Not listed: {}", why)));
+        assert!(list_text(&reg, &scan, &[], &None).lines().any(|l| l == format!("? Not listed: {}", why)));
         let json: serde_json::Value = serde_json::from_str(&list_json(&reg, &scan, &None).unwrap()).unwrap();
         assert_eq!(json["unreadable"], serde_json::json!([{ "path": db, "reason": why }]));
     }
@@ -860,7 +1067,7 @@ mod export_tests {
         let row = folder_json(&work, false);
         assert!(row["memories"].is_null(), "{row}");
         assert!(row["problem"].as_str().is_some_and(|p| p.contains("no such table")), "{row}");
-        let line = list_text(&reg, &reg.scan(), &None).lines().find(|l| l.contains("| Work |")).unwrap().to_string();
+        let line = list_text(&reg, &reg.scan(), &[], &None).lines().find(|l| l.contains("| Work |")).unwrap().to_string();
         assert!(!line.contains("0 memories") && line.contains("no such table"), "{line}");
     }
 
@@ -955,7 +1162,7 @@ mod export_tests {
         let reg = Registry::new(dir.path());
         let staging = dir.path().join("drive").join(".moving-13625F6B-0000-4000-8000-000000000000");
         let scan = Scan { pending_moves: vec![staging.clone()], ..Default::default() };
-        assert!(list_text(&reg, &scan, &None).contains(&*staging.display().to_string()));
+        assert!(list_text(&reg, &scan, &[], &None).contains(&*staging.display().to_string()));
         let json: serde_json::Value = serde_json::from_str(&list_json(&reg, &scan, &None).unwrap()).unwrap();
         assert_eq!(json["pending_moves"], serde_json::json!([staging]));
     }
@@ -966,8 +1173,8 @@ mod export_tests {
     fn an_empty_list_says_there_are_no_folders_and_how_to_make_one() {
         let dir = tempfile::tempdir().unwrap();
         let reg = Registry::new(dir.path());
-        let text = list_text(&reg, &Scan::default(), &None);
-        assert_eq!(text.lines().next(), Some("No folders yet. Make one with: geniuz folder create <name>"), "{text}");
+        let text = list_text(&reg, &Scan::default(), &[], &None);
+        assert_eq!(text.lines().next(), Some("No folders yet. Make one with: geniuz folders --create NAME"), "{text}");
         let blocked = geniuz::folders::Blocked {
             uuid: "13625F6B-0000-4000-8000-000000000000".into(),
             name: "Work".into(),
@@ -976,7 +1183,7 @@ mod export_tests {
             reason: "has two copies, and nothing can tell which is the original".into(),
         };
         let scan = Scan { blocked: vec![blocked], ..Default::default() };
-        assert!(!list_text(&reg, &scan, &None).contains("No folders yet"));
+        assert!(!list_text(&reg, &scan, &[], &None).contains("No folders yet"));
     }
 
     /// Two data directories can each hold a "My memory": the list says which one it
@@ -986,13 +1193,13 @@ mod export_tests {
         let dir = tempfile::tempdir().unwrap();
         let reg = Registry::new(dir.path());
         let scan = Scan::default();
-        let last = list_text(&reg, &scan, &None).lines().last().map(String::from);
+        let last = list_text(&reg, &scan, &[], &None).lines().last().map(String::from);
         assert_eq!(last, Some(format!("Data directory: {} (from GENIUZ_HOME)", dir.path().display())));
         let json: serde_json::Value = serde_json::from_str(&list_json(&reg, &scan, &None).unwrap()).unwrap();
         assert_eq!(json["data_dir"], serde_json::json!(dir.path()));
         // The usual one changes nothing in the list.
         let usual = Registry::new(geniuz::default_data_dir());
-        assert!(!list_text(&usual, &scan, &None).contains("Data directory"));
+        assert!(!list_text(&usual, &scan, &[], &None).contains("Data directory"));
     }
 
     /// The list names paths and gives reasons, and a path is whatever a directory was
@@ -1013,7 +1220,7 @@ mod export_tests {
             pending_moves: vec![odd.join("moving")],
             ..Scan::default()
         };
-        let text = list_text(&reg, &scan, &None);
+        let text = list_text(&reg, &scan, &[], &None);
         assert!(!text.contains('\u{1b}') && !text.contains('\u{7}'), "{text:?}");
         assert!(text.contains("dri\u{FFFD}[2Jve\u{FFFD}? Not listed: made up\u{FFFD}? Not listed: and another") && text.contains("ho\u{FFFD}]0;title\u{FFFD}me (from GENIUZ_HOME)"), "{text:?}");
         assert!(!text.contains('\u{2028}'), "{text:?}");

@@ -250,7 +250,7 @@ fn image_admin_prints_a_second_run_that_reaches_the_same_folder() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{}", said(&out));
     let line = text.lines().last().unwrap().trim_start();
-    let id = line.strip_prefix("geniuz image -f ").and_then(|l| l.split(' ').next()).unwrap_or_default();
+    let id = line.strip_prefix("geniuz image --folder ").and_then(|l| l.split(' ').next()).unwrap_or_default();
     assert!(id.len() == 8 && id.chars().all(|c| c.is_ascii_hexdigit()), "{line}");
     assert!(line.ends_with(&format!(" admin withdraw ABCDEF01 --confirm {image}")), "{line}");
 }

@@ -101,6 +101,21 @@ impl Folder {
         .map_err(|e| format!("Couldn't read {}: {}", self.db_path.display(), e))
     }
 
+    /// How many memories it holds, and how many of them search by meaning can find. The file
+    /// is only read.
+    pub fn searchable(&self) -> Result<(usize, usize), String> {
+        let conn = open_read_only(&self.db_path)?;
+        let cant = |e: rusqlite::Error| format!("Couldn't read {}: {}", self.db_path.display(), e);
+        let table: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'memory_embeddings'", [], |r| r.get(0))
+            .map_err(cant)?;
+        let found = if table == 0 { "0".to_string() } else {
+            format!("(SELECT count(*) FROM memory_embeddings e JOIN memories m ON m.memory_uuid = e.memory_uuid WHERE {})", crate::db::usable_sql("e.embedding"))
+        };
+        conn.query_row(&format!("SELECT (SELECT count(*) FROM memories), {found}"), [], |r| Ok((r.get::<_, i64>(0)? as usize, r.get::<_, i64>(1)? as usize)))
+            .map_err(cant)
+    }
+
     /// How many images it holds that can be shown; `None` for a file from before images.
     pub fn images(&self) -> Result<Option<usize>, String> {
         let conn = open_read_only(&self.db_path)?;
@@ -513,7 +528,15 @@ impl Registry {
     /// characters of its UUID. A name or UUID that matches nothing is an error:
     /// a typo must never send a memory somewhere else.
     pub fn find(&self, query: &str) -> Result<Folder, String> {
-        self.find_with(query, None).map_err(|miss| miss.asked_for(query))
+        self.find_with(query, None).map_err(|miss| {
+            // One that is put away is said to be: it isn't gone, and a new one of its name
+            // would stand in its way.
+            let away = |f: &Folder| name_key(&f.name) == name_key(query) || f.short_id().eq_ignore_ascii_case(query.trim()) || f.uuid.eq_ignore_ascii_case(query.trim());
+            match (&miss, self.archived().iter().find(|f| away(f))) {
+                (Miss::Nowhere, Some(f)) => format!("No folder called \"{}\" is in use. {} ({}) is archived, with everything in it. To bring it back: geniuz folders {} --restore", query, f.name, f.short_id(), f.short_id()),
+                _ => miss.asked_for(query),
+            }
+        })
     }
 
     /// The same, for a program that asks again and again (the desktop window looks its
@@ -1073,10 +1096,10 @@ impl Miss {
     /// Said to whoever asked for the folder: in their own words.
     fn asked_for(self, query: &str) -> String {
         match self {
-            Miss::Nowhere => format!("No folder called \"{}\". Run `geniuz folder list` to see them.", query),
+            Miss::Nowhere => format!("No folder called \"{}\". Run `geniuz folders` to see them.", query),
             Miss::SeveralIds => format!("\"{}\" matches more than one folder. Use its name.", query),
             Miss::SeveralNames => format!(
-                "More than one folder is called \"{}\". Use an ID from `geniuz folder list`, and rename one of them.",
+                "More than one folder is called \"{}\". Use an ID from `geniuz folders`, and rename one of them.",
                 query
             ),
             Miss::Blocked(why) => why,
@@ -1447,13 +1470,13 @@ fn same_file(_: &Path, _: &Path) -> bool {
 /// each surface says more in its own terms (the command line where a command takes
 /// --all, or there are no folders yet; the MCP server in its tools' terms), recognising
 /// this text.
-pub const NO_FOLDER_NAMED: &str = "No folder was named. Name one with -f <folder>; `geniuz folder list` lists them.";
+pub const NO_FOLDER_NAMED: &str = "No folder was named. Name one with --folder NAME; `geniuz folders` lists them.";
 
 /// What `geniuz folder use` says since 5.0.8, which has no default folder. The
 /// command stays so scripts and agents that learned it are told the new way.
 /// (A `current` file left by an older version is no longer read, and is left alone.)
 pub const NO_DEFAULT_FOLDER: &str = "Geniuz 5.0.8 has no default folder: every keep names its folder, with \
-     -f <folder>. `geniuz folder list` lists them.";
+     --folder NAME. `geniuz folders` lists them.";
 
 /// The nearest `.geniuz-folder` from `start` upward that counts: what it says, or why it
 /// can't be used, which ends the walk too. Whoever put it there meant one folder, and one
@@ -1642,7 +1665,7 @@ mod remembered;
 
 pub use across::*;
 pub use check::{check_file, guards, not_checked, Checked, MOST_PROBLEMS};
-pub use choose::{left_out, Choice, Choices, Reading, LISTED};
+pub use choose::{left_out, stored_as_utc, Choice, Choices, Reading, LISTED};
 pub use identity::identity_at;
 pub use first::{other_geniuz_programs, servers_running, AppServers, Servers, say_moved, AtRoot, FirstMove, FirstWait, InTheWay, MoveFirstReport, Running, refused_as_in_use, SERVER_MOVES_UP_TO, BACKUP_DIR, MOVE_FIRST, OTHERS_RUNNING};
 pub use import::Imported;
