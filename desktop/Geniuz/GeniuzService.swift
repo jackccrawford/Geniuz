@@ -1038,6 +1038,8 @@ class GeniuzService: ObservableObject {
         guard let json = ClaudeConfig.settings(in: data),
               let servers = ClaudeConfig.servers(in: json) else { return .unreadable }
         guard let entry = ClaudeConfig.entry(in: servers) else { return .absent }
+        // The person's own way to a Geniuz somewhere else is not ours to judge or repair.
+        guard ClaudeConfig.makesWay(entry) else { return .healthy }
         let command = entry["command"] as? String ?? ""
         guard command.hasPrefix("/") else { return .healthy }
         return ClaudeCommand.works(command, probe: runIt) ? .healthy : .broken

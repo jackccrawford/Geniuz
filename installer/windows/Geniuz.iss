@@ -13,12 +13,14 @@
 ; mkdir failure.
 
 #define MyAppName "Geniuz"
-#define MyAppVersion "5.6.0"
+#define MyAppVersion "5.6.1"
 #define MyAppPublisher "Managed Ventures LLC"
 #define MyAppURL "https://geniuz.life"
 #define MyAppExeName "geniuz.exe"
 #define MyAppTrayExeName "geniuz-dashboard.exe"
 #define MyAppDescription "Your AI remembers now."
+; On the last page, and taken from it where Claude Desktop was not given Geniuz.
+#define RestartClaude "If Claude Desktop is open, restart it so it can use Geniuz: right-click the Claude icon near the clock, choose Quit, then open Claude again."
 
 [Setup]
 AppId={{B0EA9F1E-5C2C-4C1B-9F4A-7D3E1B2C9A7E}
@@ -63,6 +65,11 @@ ArchitecturesInstallIn64BitMode=x64compatible
 ; is archived as a commercial-customer recipe at installer/windows/saved-for-later/README.md.
 MinVersion=10.0.22000
 UninstallDisplayName={#MyAppName}
+; The uninstaller is a program of its own, which Setup writes as unins000.exe. For a release
+; (ISCC /DRelease) the compiler puts a copy in output\ to be signed, and packs the signed one.
+#ifdef Release
+SignedUninstaller=yes
+#endif
 UninstallDisplayIcon={app}\Geniuz.ico
 SetupIconFile=Geniuz.ico
 ; Branded wizard page images (Geniuz logo on white).
@@ -77,12 +84,12 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Messages]
 ; Claude Desktop reads its MCP servers only when it starts, and closing its
 ; window leaves it running in the tray, so say how to restart it for real.
-FinishedLabel=Setup has finished installing [name] on your computer.%n%nIf Claude Desktop is open, restart it so it can use Geniuz: right-click the Claude icon near the clock, choose Quit, then open Claude again.
+FinishedLabel=Setup has finished installing [name] on your computer.%n%n{#RestartClaude}
 ; The page with the one box (see [Tasks]).
 WizardSelectTasks=My memory
 SelectTasksDesc=Move it in with your other folders?
 SelectTasksLabel2=An older Geniuz kept its first folder, My memory, apart from your other folders. Setup can move it in with them. A backup is made first, and every memory stays the same.%n%nDo you use this same memory folder on another computer? Then clear the box until Geniuz there is 5.3.1 or later.
-FinishedLabelNoIcons=Setup has finished installing [name] on your computer.%n%nIf Claude Desktop is open, restart it so it can use Geniuz: right-click the Claude icon near the clock, choose Quit, then open Claude again.
+FinishedLabelNoIcons=Setup has finished installing [name] on your computer.%n%n{#RestartClaude}
 
 [Tasks]
 ; Asked only where the chosen memory folder has a first folder to move. Ticked: it is
@@ -143,18 +150,11 @@ Type: dirifempty; Name: "{app}"
 ; child can't access the database file → "Geniuz Disconnected" in Claude.
 ; (OI)(CI)F = object inherit + container inherit + full control on contents.
 Filename: "{sys}\icacls.exe"; \
-  Parameters: """{code:GetDataDir}"" /grant ""*S-1-15-2-1:(OI)(CI)M"""; \
+  Parameters: "{code:GetQuotedDataDir} /grant ""*S-1-15-2-1:(OI)(CI)M"""; \
   StatusMsg: "Granting sandboxed apps access to memory folder..."; \
   Flags: runhidden
 
-; Wire Claude Desktop MCP config. Pass GENIUZ_HOME so the entry includes
-; the env block — important on Windows because sandboxed Claude doesn't
-; inherit the user's HKCU environment; the path has to be embedded in the
-; MCP config itself.
-Filename: "{app}\{#MyAppExeName}"; \
-  Parameters: "mcp install --env GENIUZ_HOME=""{code:GetDataDir}"""; \
-  StatusMsg: "Configuring Claude Desktop integration..."; \
-  Flags: runhidden
+; Claude Desktop is given Geniuz in ConnectClaude below, which reads the answer.
 
 ; Launch the tray immediately so the user sees Geniuz appear as soon as
 ; the installer finishes — not on next login. `nowait` because the tray
@@ -167,6 +167,8 @@ Filename: "{app}\{#MyAppTrayExeName}"; \
 var
   DataDirPage: TInputDirWizardPage;
   FirstFolderNote: String;
+  ClaudeNote: String;
+  ClaudeAdded: Boolean;
 
 // >>> earlier folder
 function ExpandEnvironmentStrings(lpSrc: String; lpDst: String; nSize: DWORD): DWORD;
@@ -248,6 +250,20 @@ begin
   Result := DataDirPage.Values[0];
 end;
 
+// A path as one argument of a command line. A backslash before the closing quote would make
+// that quote part of the path, as in "D:\", so it is written twice there.
+function Quoted(const Path: String): String;
+begin
+  Result := '"' + Path;
+  if (Path <> '') and (Path[Length(Path)] = '\') then Result := Result + '\';
+  Result := Result + '"';
+end;
+
+function GetQuotedDataDir(Param: string): string;
+begin
+  Result := Quoted(GetDataDir(''));
+end;
+
 function NeedsAddPath(Param: string): Boolean;
 var
   OrigPath: string;
@@ -283,9 +299,9 @@ begin
   if Pos('"outcome": "moved"', Answer) > 0 then
   begin
     if Pos('"made_by_an_older_geniuz": true', Answer) > 0 then
-      Result := 'A folder that an older Geniuz had made again is now in with your other folders. A backup was made first.'
+      Result := 'A folder left by an older Geniuz is now together with your other folders. A backup was made first.'
     else
-      Result := 'Your first folder, My memory unless you renamed it, is now in with your other folders. A backup was made first.';
+      Result := 'Your first folder is now together with your other folders. A backup was made first.';
   end
   else if (Pos('"outcome": "nothing_to_move"', Answer) > 0) or
     (Pos('"outcome": "already_moved"', Answer) > 0) or
@@ -294,7 +310,7 @@ begin
   else if (Pos('"outcome": "refused"', Answer) = 0) and not AtRoot then
     Result := ''
   else
-    Result := 'My memory was not moved in with your other folders. Nothing is lost, and it works as before. To move it later, quit Claude Desktop and Geniuz, then run this in a new terminal window: geniuz folder move-first';
+    Result := 'My memory is still in its old place. Nothing is lost, and it works as before. The next update will try again.';
 end;
 
 // Give the first folder of a Geniuz before 5.3.1 a directory of its own. On Windows an
@@ -350,27 +366,111 @@ begin
     Log('First folder, said: ' + Result);
 end;
 
-// What was done with the first folder, said on the last page before "Click Finish", after
-// which nobody reads on. The box that starts Geniuz makes room for it. A silent install has no pages: it is in its log
-// (/LOG) all the same.
-procedure ShowOnLastPage(const Note: String);
+// The last page's words, changed. The box that starts Geniuz makes room for them.
+procedure ChangeLastPage(const Words: String);
 var
   Before: Integer;
-  Words, Last: String;
 begin
-  if Note = '' then exit;
   Before := WizardForm.FinishedLabel.Height;
-  Words := WizardForm.FinishedLabel.Caption;
-  Last := SetupMessage(msgClickFinish);
-  if StringChangeEx(Words, Last, Note + #13#10#13#10 + Last, True) = 0 then
-    Words := Words + #13#10#13#10 + Note;
   WizardForm.FinishedLabel.Caption := Words;
   WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
   Before := WizardForm.FinishedLabel.Height - Before;
   WizardForm.RunList.Top := WizardForm.RunList.Top + Before;
   WizardForm.RunList.Height := WizardForm.RunList.Height - Before;
 end;
+
+// What was done with the first folder, said on the last page before "Click Finish", after
+// which nobody reads on. A silent install has no pages: it is in its log (/LOG) all the same.
+procedure ShowOnLastPage(const Note: String);
+var
+  Words, Last: String;
+begin
+  if Note = '' then exit;
+  Words := WizardForm.FinishedLabel.Caption;
+  Last := SetupMessage(msgClickFinish);
+  if StringChangeEx(Words, Last, Note + #13#10#13#10 + Last, True) = 0 then
+    Words := Words + #13#10#13#10 + Note;
+  ChangeLastPage(Words);
+end;
 // <<< first folder
+
+// >>> claude desktop
+// What the person is told of Claude Desktop, from what `mcp install --json` answered; ''
+// where it was given Geniuz, and where there is no Claude Desktop. Read from its data, not
+// its sentences (a test beside the command holds the form looked for here). A quote inside
+// a path or a reason is escaped there, so neither can pass for the data.
+//
+// Said for somebody who has never seen a settings file. What happened, by file, is in the
+// log; what to do is on the page named here (wiki/help.md), which sends people back to
+// Setup, not to `geniuz mcp install`: Setup puts the chosen memory folder into the entry.
+//
+// A computer can have two settings files, the Windows Store's Claude and the other, and
+// Setup can't tell which one this person's Claude reads. Where one was given Geniuz and one
+// was not, the advice to restart stands, and the page is named beside it.
+function ClaudeSaid(const Answer: String): String;
+begin
+  if Pos('"state": "written"', Answer) > 0 then
+  begin
+    if (Pos('"state": "leads_elsewhere"', Answer) > 0) or (Pos('"state": "not_added"', Answer) > 0) then
+      Result := 'If you don''t see Geniuz in Claude after that, ask Claude to help. Tell it to read geniuz.life/help'
+    else
+      Result := '';
+  end
+  else if Pos('"state": "leads_elsewhere"', Answer) > 0 then
+    Result := 'Claude already has a Geniuz connection that was set up by hand, so Setup left it alone. If you want this Geniuz in Claude too, ask Claude to help. Tell it to read geniuz.life/help'
+  else if (Pos('"state": "not_added"', Answer) > 0) or (Pos('"state": "', Answer) = 0) then
+    Result := 'Setup couldn''t connect Geniuz to Claude. Your memories are safe. Ask Claude to help. Tell it to read geniuz.life/help'
+  else
+    Result := '';
+end;
+
+// Give Claude Desktop its entry for Geniuz. GENIUZ_HOME goes with it: Claude, in its
+// sandbox, doesn't get this person's own environment, so the folder has to stand in the
+// entry itself. Whatever the command answers, the install goes on.
+function ConnectClaude(const Exe, Home: String; var Added: Boolean): String;
+var
+  Output: TExecOutput;
+  ResultCode, I: Integer;
+  Answer: String;
+begin
+  Answer := '';
+  try
+    if ExecAndCaptureOutput(Exe, 'mcp install --json --env ' + Quoted('GENIUZ_HOME=' + Home), '', SW_HIDE, ewWaitUntilTerminated, ResultCode, Output) then
+    begin
+      for I := 0 to GetArrayLength(Output.StdOut) - 1 do
+      begin
+        Log('Claude Desktop: ' + Output.StdOut[I]);
+        Answer := Answer + Output.StdOut[I] + #10;
+      end;
+      for I := 0 to GetArrayLength(Output.StdErr) - 1 do
+        Log('Claude Desktop (stderr): ' + Output.StdErr[I]);
+      Log(Format('Claude Desktop: the command ended with %d.', [ResultCode]));
+    end
+    else
+      Log('Claude Desktop: the command did not start: ' + SysErrorMessage(ResultCode));
+  except
+    Log('Claude Desktop: ' + GetExceptionMessage);
+  end;
+  Added := Pos('"state": "written"', Answer) > 0;
+  Result := ClaudeSaid(Answer);
+  if Result <> '' then
+    Log('Claude Desktop, said: ' + Result);
+end;
+
+// Said on the last page. Where no Claude Desktop here was given Geniuz, it stands in the
+// place of the sentence that asks for a restart, which would do nothing.
+procedure ShowClaudeOnLastPage(const Note: String; const Added: Boolean);
+var
+  Words: String;
+begin
+  if Note = '' then exit;
+  Words := WizardForm.FinishedLabel.Caption;
+  if not Added and (StringChangeEx(Words, '{#RestartClaude}', Note, True) > 0) then
+    ChangeLastPage(Words)
+  else
+    ShowOnLastPage(Note);
+end;
+// <<< claude desktop
 
 // Earlier installers added another PATH entry on every upgrade. Collapse those.
 procedure CollapsePathEntries;
@@ -391,6 +491,8 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep <> ssPostInstall then exit;
+  WizardForm.StatusLabel.Caption := 'Connecting Claude Desktop...';
+  ClaudeNote := ConnectClaude(ExpandConstant('{app}\{#MyAppExeName}'), GetDataDir(''), ClaudeAdded);
   if WizardIsTaskSelected('movefirst') then
     WizardForm.StatusLabel.Caption := 'Backing up My memory and moving it in with your other folders. A large one can take a while...';
   FirstFolderNote := MoveFirstFolder(ExpandConstant('{app}\{#MyAppExeName}'), GetDataDir(''), WizardIsTaskSelected('movefirst'));
@@ -399,7 +501,9 @@ end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
-  if CurPageID = wpFinished then ShowOnLastPage(FirstFolderNote);
+  if CurPageID <> wpFinished then exit;
+  ShowClaudeOnLastPage(ClaudeNote, ClaudeAdded);
+  ShowOnLastPage(FirstFolderNote);
 end;
 
 // A running copy would lock the files this installer has to replace.

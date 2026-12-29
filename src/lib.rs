@@ -12,6 +12,7 @@ pub mod dig;
 pub mod gist;
 pub mod pictures;
 pub mod private;
+pub mod claude_entry;
 
 use std::path::PathBuf;
 

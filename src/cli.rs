@@ -781,6 +781,9 @@ pub enum McpCommand {
         /// Example: --env GENIUZ_HOME=C:\Users\you\.geniuz
         #[arg(long, value_name = "KEY=VALUE")]
         env: Vec<String>,
+        /// Output as JSON: each config, and what became of it
+        #[arg(long)]
+        json: bool,
     },
 
     /// Check if Geniuz is configured in Claude Desktop

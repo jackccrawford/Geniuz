@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 
+use geniuz::claude_entry::{command, is_name, launcher_for, leads_to, makes_way, starts_this, to_replace, NAME};
 use geniuz::db::{DatabaseManager, MemoryEntry};
 use geniuz::embedding::{self, EmbeddingBackend};
 use geniuz::folders::{parse_address, search_across, Registry, Search};
@@ -1103,6 +1104,7 @@ fn recall_open(reg: &Registry, args: &Value) -> Option<(String, bool)> {
     if wanted.len() > OPEN_AT_MOST {
         return Some((format!("Error: open takes at most {} addresses; this call gave {}. Open them in parts.", OPEN_AT_MOST, wanted.len()), true));
     }
+    let away = reg.archived();
     let mut dbs: std::collections::HashMap<String, Result<DatabaseManager, String>> = std::collections::HashMap::new();
     let (mut parts, mut opened) = (Vec::new(), 0);
     for a in &wanted {
@@ -1117,7 +1119,8 @@ fn recall_open(reg: &Registry, args: &Value) -> Option<(String, bool)> {
             Ok(db) => match db.get_by_uuid_prefix(&memory) {
                 Ok(Some(entry)) => {
                     opened += 1;
-                    parts.push(format!("── {}\n{}", address, format_opened(entry, db)));
+                    let archived = away.iter().find(|f| f.short_id().eq_ignore_ascii_case(&folder)).map(|f| format!("{}\n", geniuz::folders::read_archived(&f.name)));
+                    parts.push(format!("── {}\n{}{}", address, format_opened(entry, db), archived.unwrap_or_default()));
                 }
                 Ok(None) => parts.push(format!("── {}: no memory {} in folder {}.", address, memory, folder)),
                 Err(e) => parts.push(format!("── {}: {}", address, e)),
@@ -1146,6 +1149,7 @@ fn recall_by_address(reg: &Registry, args: &Value) -> Option<(String, bool)> {
             }
         }
     }
+    let by_id = ["query", "thread"].iter().any(|key| found_anywhere.get(*key) != args.get(*key));
     let args = &found_anywhere;
     let field = |key: &str| args.get(key).and_then(|v| v.as_str()).and_then(parse_address);
     let opened = field("query");
@@ -1156,9 +1160,16 @@ fn recall_by_address(reg: &Registry, args: &Value) -> Option<(String, bool)> {
         Ok(db) => db,
         Err(e) => return Some((format!("Error: {}", e), true)),
     };
+    // An archived folder is said, since a reply there is refused; and for an ID alone, which
+    // folder it was found in.
+    let from = |memory: &str| match reg.archived().iter().find(|f| f.short_id().eq_ignore_ascii_case(&folder)) {
+        Some(f) => Some(geniuz::folders::read_archived(&f.name)),
+        None if by_id => reg.find(&folder).ok().map(|f| format!("read the folder {}: {}", f.name, db.address(memory))),
+        None => None,
+    };
     if let Some((_, memory)) = opened {
         return Some(match db.get_by_uuid_prefix(&memory) {
-            Ok(Some(entry)) => (format_opened(entry, &db), false),
+            Ok(Some(entry)) => (format_opened(entry, &db) + &from(&memory).map(|line| line + "\n").unwrap_or_default(), false),
             Ok(None) => (format!("Error: No memory {} in folder {}.", memory, folder), true),
             Err(e) => (format!("Error: {}", e), true),
         });
@@ -1166,7 +1177,11 @@ fn recall_by_address(reg: &Registry, args: &Value) -> Option<(String, bool)> {
     let (_, memory) = thread?;
     let mut rewritten = args.clone();
     rewritten["thread"] = json!(memory);
-    Some(execute_recall(&db, None, &rewritten))
+    let (said, is_err) = execute_recall(&db, None, &rewritten);
+    Some(match from(&memory).filter(|_| !is_err) {
+        Some(line) => (crate::before_the_scope(&said, &line), false),
+        None => (said, is_err),
+    })
 }
 
 /// Whether this text begins with two path separators, of either kind. On Windows such a
@@ -2287,27 +2302,6 @@ mod tests {
         assert!(reg.find("New").is_err() && reg.find("Kitchen garden").is_ok());
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_path_is_looked_for_on_its_own_drive() {
-        for (path, drive) in [
-            ("/usr/local/bin/geniuz", "/"), ("/Volumes/Work/bin/geniuz", "/Volumes/Work"), ("/mnt/work/geniuz", "/mnt/work"),
-            ("/media/sam/WORK/bin/geniuz", "/media/sam/WORK"), ("/run/media/sam/WORK/bin/geniuz", "/run/media/sam/WORK"),
-        ] {
-            assert_eq!(drive_of(std::path::Path::new(path), false), std::path::PathBuf::from(drive), "{path}");
-        }
-        assert!(starts_this("/gone/geniuz", "/x/geniuz") && !starts_this("/media/nobody/OUT/geniuz", "/x/geniuz"));
-        // There, and not to be asked about: a directory that may not be entered.
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::TempDir::new().unwrap();
-        let shut = tmp.path().join("shut");
-        std::fs::create_dir(&shut).unwrap();
-        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let unknown = shut.join("geniuz");
-        if unknown.try_exists().is_err() { assert!(!starts_this(unknown.to_str().unwrap(), "/x/geniuz")); }
-        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-
     /// An app decides from these what it asks the person about: each says what its tool can do.
     #[test]
     fn every_tool_says_whether_it_only_reads() {
@@ -2402,7 +2396,7 @@ mod tests {
     fn install_replaces_any_spelling_of_the_entry() {
         let tmp = tempfile::TempDir::new().unwrap();
         let config = tmp.path().join("claude_desktop_config.json");
-        std::fs::write(&config, r#"{"mcpServers":{"geniuz":{"command":"/gone"},"other":{"command":"x"}}}"#).unwrap();
+        std::fs::write(&config, r#"{"mcpServers":{"geniuz":{"command":"/gone/geniuz"},"other":{"command":"x"}}}"#).unwrap();
         install_to_path(&config, "/Applications/Geniuz.app/geniuz", &serde_json::Map::new()).unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
         let servers = v["mcpServers"].as_object().unwrap();
@@ -2434,7 +2428,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let config = tmp.path().join("claude_desktop_config.json");
         let (notes, new) = (full("/data/notes"), full("/data/new"));
-        std::fs::write(&config, json!({"mcpServers": {"Geniuz": {"command": "/old", "env": {"GENIUZ_HOME": notes, "OTHER": "x"}}}}).to_string()).unwrap();
+        std::fs::write(&config, json!({"mcpServers": {"Geniuz": {"command": "/old/geniuz", "env": {"GENIUZ_HOME": notes, "OTHER": "x"}}}}).to_string()).unwrap();
         let written = install_to_path(&config, PROGRAM, &serde_json::Map::new()).unwrap();
         assert_eq!(env_home(&written.env), Some(notes.as_str()));
         assert!(written.left_out.is_none());
@@ -2467,7 +2461,7 @@ mod tests {
         let read = |config: &std::path::Path| -> Value { serde_json::from_str(&std::fs::read_to_string(config).unwrap()).unwrap() };
 
         std::fs::write(&config, json!({"mcpServers": {
-            "geniuz": {"command": "/gone", "env": {"GENIUZ_HOME": older}},
+            "geniuz": {"command": "/gone/geniuz", "env": {"GENIUZ_HOME": older}},
             "other": {"command": "x", "env": {"GENIUZ_HOME": theirs}},
         }}).to_string()).unwrap();
         install_to_path(&config, PROGRAM, &serde_json::Map::new()).unwrap();
@@ -2478,21 +2472,67 @@ mod tests {
         assert_eq!(servers["other"]["env"], json!({"GENIUZ_HOME": theirs}), "another server's is left alone");
 
         std::fs::write(&config, json!({"mcpServers": {
-            "GENIUZ": {"command": "/gone", "env": {"GENIUZ_HOME": stale}},
-            "Geniuz": {"command": "/old", "env": {"GENIUZ_HOME": own}},
+            "GENIUZ": {"command": "/gone/geniuz", "env": {"GENIUZ_HOME": stale}},
+            "Geniuz": {"command": "/old/geniuz", "env": {"GENIUZ_HOME": own}},
         }}).to_string()).unwrap();
         let written = install_to_path(&config, PROGRAM, &serde_json::Map::new()).unwrap();
         assert_eq!(env_home(&written.env), Some(own.as_str()));
 
         std::fs::write(&config, json!({"mcpServers": {
-            "Geniuz": {"command": "/old"},
-            "geniuz": {"command": "/older", "env": {"GENIUZ_HOME": stale}},
+            "Geniuz": {"command": "/old/geniuz"},
+            "geniuz": {"command": "/older/geniuz", "env": {"GENIUZ_HOME": stale}},
         }}).to_string()).unwrap();
         let written = install_to_path(&config, PROGRAM, &serde_json::Map::new()).unwrap();
         assert!(written.env.is_empty(), "{:?}", written.env);
         let v = read(&config);
         assert_eq!(v["mcpServers"].as_object().unwrap().len(), 1);
         assert!(v["mcpServers"]["Geniuz"].get("env").is_none(), "an entry with nothing to hand on gets none: {v}");
+    }
+
+    /// An entry called geniuz that leads to a Geniuz somewhere else (over ssh, in a container,
+    /// in the Linux of a Windows computer, at an address, through a script) is the person's
+    /// own. An install used to take it out by its name alone, and its env with it.
+    #[test]
+    fn install_leaves_an_entry_that_leads_to_another_geniuz() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (config, script) = (tmp.path().join("claude_desktop_config.json"), tmp.path().join("notes.sh"));
+        std::fs::write(&script, "").unwrap();
+        let none = serde_json::Map::new();
+        let read = || -> Value { serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap() };
+        let elsewhere = [
+            json!({"command": "wsl", "args": ["geniuz", "mcp", "serve"], "env": {"GENIUZ_HOME": "/theirs"}}),
+            json!({"command": "ssh", "args": ["box", "geniuz", "mcp", "serve"]}), json!({"command": script}), json!({"url": "https://example.org/mcp"}),
+        ];
+        for entry in &elsewhere {
+            for name in ["geniuz", "Geniuz"] {
+                let was = json!({"theme": "dark", "mcpServers": {name: entry}}).to_string();
+                std::fs::write(&config, &was).unwrap();
+                let why = match install_to_path(&config, PROGRAM, &none) { Err(Refused::LeadsElsewhere(why)) => why, _ => panic!("{was}") };
+                assert!(why.contains(&format!("an entry called \"{name}\" that starts something else")) && why.contains("nothing in it was changed"), "{why}");
+                assert!(!why.contains("mcp serve") && !why.contains("example.org"), "its arguments and address aren't said: {why}");
+                assert_eq!(std::fs::read_to_string(&config).unwrap(), was);
+                // Under another name, as the answer proposes, both are there.
+                std::fs::write(&config, json!({"mcpServers": {"geniuz-there": entry}}).to_string()).unwrap();
+                install_to_path(&config, PROGRAM, &none).unwrap();
+                assert_eq!(read()["mcpServers"], json!({"geniuz-there": entry, "Geniuz": {"command": PROGRAM, "args": ["mcp", "serve"]}}));
+            }
+        }
+        // Beside one that is ours, ours is brought up to date, with its own env and no other's,
+        // and status speaks of that one.
+        for (theirs, ours) in [("geniuz", "Geniuz"), ("Geniuz", "geniuz")] {
+            std::fs::write(&config, json!({"mcpServers": {theirs: elsewhere[0], ours: {"command": "/old/geniuz", "env": {"OTHER": "x"}}}}).to_string()).unwrap();
+            install_to_path(&config, PROGRAM, &none).unwrap();
+            assert_eq!(read()["mcpServers"], json!({theirs: elsewhere[0], ours: {"command": PROGRAM, "args": ["mcp", "serve"], "env": {"OTHER": "x"}}}));
+            assert_eq!(geniuz_entry(&read()).unwrap()["command"], PROGRAM);
+        }
+        // Another copy of Geniuz on this computer makes way, and so does an entry that starts nothing.
+        let copy = tmp.path().join("geniuz");
+        std::fs::write(&copy, "").unwrap();
+        for entry in [json!({"command": copy}), json!({"command": "geniuz.exe"}), json!({"command": "/x/geniuz.bin"}), json!({"command": ""}), json!({"command": 5}), json!({}), Value::Null] {
+            std::fs::write(&config, json!({"mcpServers": {"geniuz": entry}}).to_string()).unwrap();
+            install_to_path(&config, PROGRAM, &none).unwrap_or_else(|e| panic!("{entry}: {e}"));
+            assert_eq!(read()["mcpServers"], json!({"Geniuz": {"command": PROGRAM, "args": ["mcp", "serve"]}}), "{entry}");
+        }
     }
 
     /// Geniuz refuses to start with a GENIUZ_HOME that is not a full path, so an entry
@@ -2502,7 +2542,7 @@ mod tests {
     fn a_kept_data_folder_that_is_not_a_full_path_is_left_out_and_said() {
         let tmp = tempfile::TempDir::new().unwrap();
         let config = tmp.path().join("claude_desktop_config.json");
-        let start = json!({"mcpServers": {"Geniuz": {"command": "/old", "env": {"GENIUZ_HOME": "notes", "OTHER": "x"}}}}).to_string();
+        let start = json!({"mcpServers": {"Geniuz": {"command": "/old/geniuz", "env": {"GENIUZ_HOME": "notes", "OTHER": "x"}}}}).to_string();
         std::fs::write(&config, &start).unwrap();
         let written = install_to_path(&config, PROGRAM, &serde_json::Map::new()).unwrap();
         assert_eq!(written.left_out, Some(LeftOut::NotFullPath("notes".to_string())));
@@ -2517,6 +2557,13 @@ mod tests {
         let written = install_to_path(&config, PROGRAM, &env_of(&[("GENIUZ_HOME", &new)])).unwrap();
         assert!(written.left_out.is_none());
         assert_eq!(env_home(&written.env), Some(new.as_str()));
+    }
+
+    #[test]
+    fn a_folder_at_a_drives_root_can_be_typed_as_it_is_said() {
+        assert_eq!(quoted(r"GENIUZ_HOME=D:\", true), r#""GENIUZ_HOME=D:\\""#);
+        assert_eq!(quoted(r"GENIUZ_HOME=C:\a b", true), r#""GENIUZ_HOME=C:\a b""#);
+        assert_eq!(quoted("GENIUZ_HOME=/data/", false), r#""GENIUZ_HOME=/data/""#);
     }
 
     /// Windows takes a variable's name in either case, so there two spellings are one
@@ -2713,7 +2760,7 @@ mod tests {
             let said = install_to_path(&config, PROGRAM, &env_of(&[("GENIUZ_HOME", &full("/data/notes"))]))
                 .err()
                 .unwrap_or_else(|| panic!("{odd} took an entry"));
-            assert_eq!(said, format!("{why}, so nothing in it was changed"), "{odd}");
+            assert_eq!(said.to_string(), format!("{why}, so nothing in it was changed"), "{odd}");
             assert_eq!(std::fs::read_to_string(&config).unwrap(), odd, "not a byte of it is changed");
             let beside: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().flatten().map(|e| e.file_name()).collect();
             assert_eq!(beside, vec![std::ffi::OsString::from("claude_desktop_config.json")], "{odd}");
@@ -2764,6 +2811,11 @@ mod tests {
         assert!(!found.lines.iter().any(|l| l.contains("other")), "{:?}", found.lines);
 
         // A program that is gone: broken, and said with its path.
+        // An entry with nothing to start is no Geniuz, and is not said to be one.
+        for empty in [json!({"command": ""}), json!({})] {
+            let found = status_of(&json!({"mcpServers": {"Geniuz": empty}}));
+            assert!(!found.installed && found.lines[0] == "  Geniuz: not installed" && !found.lines.iter().any(|l| l.contains("Binary")), "{:?}", found.lines);
+        }
         let found = status_of(&json!({"mcpServers": {"Geniuz": {"command": "/no/such/geniuz"}}}));
         assert!(!found.installed && found.takes_an_entry);
         assert!(found.lines[0].starts_with("  Geniuz: broken"), "{:?}", found.lines);
@@ -3850,53 +3902,10 @@ fn geniuz_binary_path() -> String {
         .unwrap_or_else(|_| "geniuz".to_string())
 }
 
-/// The file another program should start. The install script puts the program at
-/// `geniuz.bin` beside a small `geniuz` launcher that tells it where its bundled
-/// library is. A build from before 5.1.0 can't find that library when `geniuz.bin`
-/// is started directly, and stops (Lunar, 10 Nov 2026: every connection `mcp
-/// install` wrote on Linux was dead). Later builds find it themselves, and the
-/// launcher is still the name a person knows, so it is still the one written.
-fn launcher_for(exe: &std::path::Path) -> std::path::PathBuf {
-    if exe.extension().and_then(|e| e.to_str()) == Some("bin") {
-        let launcher = exe.with_extension("");
-        if launcher.is_file() {
-            return launcher;
-        }
-    }
-    exe.to_path_buf()
-}
-
-#[cfg(test)]
-mod launcher_tests {
-    use super::launcher_for;
-
-    #[test]
-    fn a_connection_names_the_launcher_not_the_program_behind_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let program = dir.path().join("geniuz.bin");
-        std::fs::write(&program, b"").unwrap();
-        // No launcher beside it: the program itself is all there is.
-        assert_eq!(launcher_for(&program), program);
-        let launcher = dir.path().join("geniuz");
-        std::fs::write(&launcher, b"").unwrap();
-        assert_eq!(launcher_for(&program), launcher);
-        // An ordinary install has no .bin and is left alone.
-        assert_eq!(launcher_for(&launcher), launcher);
-    }
-}
-
 /// macOS runs a quarantined app from a random path that disappears when it quits,
 /// and a disk image disappears when it's ejected. A connection saved there breaks.
 fn is_temporary_location(path: &str) -> bool {
     path.contains("/AppTranslocation/") || path.starts_with("/Volumes/")
-}
-
-/// The one entry Geniuz keeps in a Claude Desktop config. Older versions and the
-/// menubar app wrote other spellings, so match them all when reading or replacing.
-const SERVER_KEY: &str = "Geniuz";
-
-fn is_server_key(key: &str) -> bool {
-    key.eq_ignore_ascii_case(SERVER_KEY)
 }
 
 /// Parse `KEY=VALUE` strings into a JSON object suitable for the MCP
@@ -3925,29 +3934,80 @@ fn parse_env_args(env_args: &[String]) -> Result<serde_json::Map<String, serde_j
     Ok(env_map)
 }
 
-pub fn install(env_args: &[String]) -> Result<String, String> {
+/// Why a config was not given Geniuz's entry. Nothing in it was changed.
+#[derive(Debug)]
+enum Refused {
+    /// It has an entry of Geniuz's name that leads to a Geniuz somewhere else: see [`makes_way`].
+    LeadsElsewhere(String),
+    Failed(String),
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self { Refused::Failed(why) }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let (Refused::LeadsElsewhere(why) | Refused::Failed(why)) = self;
+        f.write_str(why)
+    }
+}
+
+/// What an install did with each place a config may be.
+struct Installed {
+    binary: String,
+    /// Whether this command line named GENIUZ_HOME, with a folder or with nothing.
+    given_home: bool,
+    written: Vec<(std::path::PathBuf, EntryEnv)>,
+    /// A config that is there and couldn't take the entry, and a place where none could be
+    /// made: the first is a Claude without Geniuz, the second usually no Claude at all.
+    not_added: Vec<(std::path::PathBuf, Refused)>,
+    not_made: Vec<(std::path::PathBuf, Refused)>,
+}
+
+fn install_everywhere(env_args: &[String]) -> Result<Installed, String> {
     let binary = geniuz_binary_path();
     if is_temporary_location(&binary) {
         return Err("Geniuz is running from a temporary location, so a connection saved now would break. \
 Drag Geniuz to Applications, open it from there, and run this again.".to_string());
     }
     let env_map = parse_env_args(env_args)?;
-    let paths = config_paths();
-    let mut written: Vec<(std::path::PathBuf, EntryEnv)> = Vec::new();
-    // A config that is there and couldn't take the entry, and a place where none could
-    // be made: the first is a Claude without Geniuz, the second usually no Claude at all.
-    let mut not_added = Vec::new();
-    let mut not_made = Vec::new();
     let given_home = env_map.keys().any(|name| same_env_name(name, "GENIUZ_HOME", cfg!(windows)));
-
-    for config_file in &paths {
-        let was_there = std::fs::symlink_metadata(config_file).is_ok();
-        match install_to_path(config_file, &binary, &env_map) {
-            Ok(entry) => written.push((config_file.clone(), entry)),
-            Err(e) if was_there => not_added.push(format!("{}: {}", config_file.display(), e)),
-            Err(e) => not_made.push(format!("{}: {}", config_file.display(), e)),
+    let mut done = Installed { binary, given_home, written: Vec::new(), not_added: Vec::new(), not_made: Vec::new() };
+    for config_file in config_paths() {
+        let was_there = std::fs::symlink_metadata(&config_file).is_ok();
+        match install_to_path(&config_file, &done.binary, &env_map) {
+            Ok(entry) => done.written.push((config_file, entry)),
+            Err(e) if was_there => done.not_added.push((config_file, e)),
+            Err(e) => done.not_made.push((config_file, e)),
         }
     }
+    Ok(done)
+}
+
+/// `mcp install --json`: each config and what became of it, and whether any has the entry
+/// now. The Windows installer reads `state`, to say on its last page what Claude can't: that
+/// an entry was left, or a config not read. A quote inside a path or a reason is escaped, so
+/// neither can pass for a state.
+pub fn install_json(env_args: &[String]) -> Result<(String, bool), String> {
+    let done = install_everywhere(env_args)?;
+    let of = |config: &std::path::Path, state: &str, why: Option<&Refused>| {
+        let mut one = json!({ "config": config.display().to_string(), "state": state });
+        if let Some(why) = why { one["why"] = json!(why.to_string()); }
+        one
+    };
+    let configs: Vec<Value> = done.written.iter().map(|(c, _)| of(c, "written", None))
+        .chain(done.not_added.iter().map(|(c, why)| of(c, match why { Refused::LeadsElsewhere(_) => "leads_elsewhere", Refused::Failed(_) => "not_added" }, Some(why))))
+        .chain(done.not_made.iter().map(|(c, why)| of(c, "not_made", Some(why)))).collect();
+    let added = !done.written.is_empty();
+    let said = json!({ "ok": added, "action": "mcp install", "binary": done.binary, "configs": configs });
+    Ok((serde_json::to_string_pretty(&said).map_err(|e| e.to_string())?, added))
+}
+
+pub fn install(env_args: &[String]) -> Result<String, String> {
+    let Installed { binary, given_home, written, not_added, not_made } = install_everywhere(env_args)?;
+    let named = |all: Vec<(std::path::PathBuf, Refused)>| all.iter().map(|(c, why)| format!("{}: {}", c.display(), why)).collect::<Vec<_>>();
+    let (not_added, not_made) = (named(not_added), named(not_made));
 
     if written.is_empty() {
         return Err(format!(
@@ -3977,6 +4037,10 @@ Drag Geniuz to Applications, open it from there, and run this again.".to_string(
             }
         }
         lines.push(format!("  Binary: {}", binary));
+    }
+    let (this, default) = (geniuz::data_dir(), geniuz::default_data_dir());
+    if let Some(line) = another_folder_line(written.iter().map(|(_, entry)| entry), given_home, &this, &default) {
+        lines.push(format!("  {}", line));
     }
     lines.push(String::new());
     lines.push("  Restart Claude Desktop to activate.".to_string());
@@ -4051,38 +4115,6 @@ struct TakenOut {
     left: Vec<String>,
 }
 
-/// Whether an entry's program is this Geniuz: the same file, an absolute path at which there
-/// is nothing any more, or the bare name. Anything else is a way to a Geniuz that is not this
-/// one (ssh, docker, wsl, an address), and is not ours to take out. Nor is a path on a drive
-/// that isn't connected just now.
-fn starts_this(program: &str, ours: &str) -> bool {
-    let path = std::path::Path::new(program);
-    if matches!(program.to_ascii_lowercase().as_str(), "geniuz" | "geniuz.exe") { return true; }
-    if !path.is_absolute() { return false; }
-    match path.try_exists() {
-        Ok(true) => {
-            let real = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-            real(path) == real(std::path::Path::new(ours))
-        }
-        // Gone, and not only out of reach with the drive it is on.
-        Ok(false) => drive_of(path, cfg!(windows)).try_exists().unwrap_or(false),
-        // Something is there that can't be asked about, as an app alias on Windows is.
-        Err(_) => false,
-    }
-}
-
-/// Where the drive a path is on would be mounted, by the places systems use for that.
-fn drive_of(path: &std::path::Path, windows: bool) -> std::path::PathBuf {
-    let depth = match windows {
-        true => 2,                                                   // C:\ or \\server\share\
-        false if path.starts_with("/run/media") => 5,                // /run/media/USER/DRIVE
-        false if path.starts_with("/media") => 4,                    // /media/USER/DRIVE
-        false if path.starts_with("/Volumes") || path.starts_with("/mnt") => 3,
-        false => 1,
-    };
-    path.components().take(depth).collect()
-}
-
 /// Takes out the entries under Geniuz's name that start this one: see [`starts_this`]. The
 /// file is written only where one was taken out. Every other setting keeps its name and
 /// value, though the order of the names can change; one that can't be read as settings is
@@ -4094,8 +4126,8 @@ fn uninstall_from_path(config_file: &std::path::Path, ours: &str) -> Result<Take
     let mut config: Value = serde_json::from_str(&content).map_err(|e| format!("parse failed, so nothing in it was changed: {}", e))?;
     let Some(servers) = config.get_mut("mcpServers").and_then(|s| s.as_object_mut()) else { return Ok(done) };
     servers.retain(|key, entry| {
-        if !is_server_key(key) { return true; }
-        let program = entry.get("command").and_then(|c| c.as_str()).unwrap_or_default();
+        if !is_name(key) { return true; }
+        let program = command(entry).unwrap_or_default();
         if starts_this(program, ours) { done.taken += 1; return false; }
         done.left.push(if program.is_empty() { "one with no program of its own".to_string() } else { program.to_string() });
         true
@@ -4204,6 +4236,21 @@ fn data_folder_lines(entry: &EntryEnv, given_home: bool) -> Vec<String> {
     lines
 }
 
+/// Said where an entry names no data folder and this command uses another than the default:
+/// Claude doesn't get this shell's GENIUZ_HOME, so it would find none of what is kept here.
+fn another_folder_line<'a>(mut written: impl Iterator<Item = &'a EntryEnv>, given_home: bool, this: &std::path::Path, default: &std::path::Path) -> Option<String> {
+    (!given_home && this != default && written.any(|entry| env_home(&entry.env).is_none())).then(|| format!(
+        "Claude will use the default folder, {}, and this command uses another, {}. To give Claude the same one: geniuz mcp install --env {}",
+        default.display(), shown(&this.to_string_lossy()), quoted(&shown(&format!("GENIUZ_HOME={}", this.display())), cfg!(windows))
+    ))
+}
+
+/// In quotes, to be typed as one argument. On Windows a backslash before the closing quote
+/// makes that quote part of the argument, as in "D:\", so it is written twice there.
+fn quoted(text: &str, windows: bool) -> String {
+    format!("\"{}{}\"", text, if windows && text.ends_with('\\') { "\\" } else { "" })
+}
+
 /// What `mcp status` says of the data folder Geniuz's entry gives Claude: the one it
 /// names, that it names none, or that what it names is no folder Geniuz can use.
 fn status_data_folder_lines(env: &serde_json::Map<String, serde_json::Value>, default: &std::path::Path) -> Vec<String> {
@@ -4258,7 +4305,7 @@ fn install_to_path(
     config_file: &std::path::Path,
     binary: &str,
     env_map: &serde_json::Map<String, serde_json::Value>,
-) -> Result<EntryEnv, String> {
+) -> Result<EntryEnv, Refused> {
     let mut config: serde_json::Value = if config_file.exists() {
         serde_json::from_str(&read_config(config_file)?)
             .map_err(|e| format!("parse failed: {}", e))?
@@ -4270,11 +4317,30 @@ fn install_to_path(
         serde_json::json!({})
     };
 
-    // What the entry already here hands Geniuz when Claude starts it: the data folder the
+    let servers = servers_in(&mut config)
+        .map_err(|why| format!("{}, so nothing in it was changed", why))?;
+    // An entry of this name that leads to a Geniuz somewhere else is the person's own, and
+    // stays. Where it is the only one, there is no name left for this Geniuz to go under.
+    let replaced = to_replace(servers, binary);
+    let (ours, others): (Vec<_>, Vec<_>) = servers.iter().filter(|(key, _)| is_name(key)).partition(|(_, entry)| makes_way(entry, binary));
+    if let (None, Some((key, other))) = (replaced, others.first()) {
+        return Err(Refused::LeadsElsewhere(format!(
+            "it has an entry called \"{}\" that starts something else ({}), so nothing in it was changed. To have Claude start this Geniuz as well, give that entry another name in the file and run this again",
+            shown(key), shown(leads_to(other))
+        )));
+    }
+    let key = match replaced {
+        Some((key, _)) if others.iter().any(|(other, _)| *other == NAME) => key.to_string(),
+        _ => NAME.to_string(),
+    };
+
+    // What the entry it replaces hands Geniuz when Claude starts it: the data folder the
     // Windows installer wrote, or anything a person added. An install that names no --env
     // keeps it. It used to write the entry without it, so the entry no longer told Claude
     // which data folder to use. A name given now replaces the one kept.
-    let written = laid_over(entry_env(&config), env_map, cfg!(windows));
+    let kept = replaced.and_then(|(_, entry)| entry.get("env")).and_then(|env| env.as_object()).cloned().unwrap_or_default();
+    let gone: Vec<String> = ours.iter().map(|(key, _)| key.to_string()).collect();
+    let written = laid_over(kept, env_map, cfg!(windows));
 
     let mut entry = serde_json::json!({
         "command": binary,
@@ -4283,10 +4349,8 @@ fn install_to_path(
     if !written.env.is_empty() {
         entry["env"] = serde_json::Value::Object(written.env.clone());
     }
-    let servers = servers_in(&mut config)
-        .map_err(|why| format!("{}, so nothing in it was changed", why))?;
-    servers.retain(|key, _| !is_server_key(key));
-    servers.insert(SERVER_KEY.to_string(), entry);
+    servers.retain(|key, _| !gone.contains(key));
+    servers.insert(key, entry);
 
     let formatted = serde_json::to_string_pretty(&config)
         .map_err(|e| format!("serialize failed: {}", e))?;
@@ -4330,8 +4394,7 @@ fn servers_in(config: &mut serde_json::Value) -> Result<&mut serde_json::Map<Str
 }
 
 /// The `env` block of the Geniuz entry in a Claude Desktop config, or nothing. The entry
-/// is chosen first, Geniuz's own name before one an older version spelled differently,
-/// and then its env is read: an entry of the right name with no env has none, whatever
+/// is chosen first (see [`geniuz::claude_entry::of`]), and then its env is read: an entry of the right name with no env has none, whatever
 /// another spelling beside it holds.
 fn entry_env(config: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
     geniuz_entry(config)
@@ -4341,12 +4404,10 @@ fn entry_env(config: &serde_json::Value) -> serde_json::Map<String, serde_json::
         .unwrap_or_default()
 }
 
-/// Geniuz's entry in a Claude Desktop config: the one under its own name, or else one
-/// an older version spelled differently. Install and status read the same one.
+/// Geniuz's entry in a Claude Desktop config: the one an install would bring up to date.
+/// Install, status and the window read the same one (see [`geniuz::claude_entry`]).
 fn geniuz_entry(config: &serde_json::Value) -> Option<&serde_json::Value> {
-    let servers = config.get("mcpServers")?.as_object()?;
-    servers.get(SERVER_KEY)
-        .or_else(|| servers.iter().find(|(key, _)| is_server_key(key)).map(|(_, entry)| entry))
+    geniuz::claude_entry::of(config, &geniuz_binary_path())
 }
 
 /// The `env` a new entry gets: what the entry had, with what is given now laid over it.
@@ -4602,10 +4663,12 @@ struct ConfigStatus {
 fn config_status(config: &serde_json::Value, default: &std::path::Path, this: &std::path::Path) -> ConfigStatus {
     let mut lines = Vec::new();
     let entry = geniuz_entry(config);
-    let command = entry.and_then(|e| e.get("command")).and_then(|c| c.as_str());
+    let command = entry.and_then(command);
     // A path that's gone means Claude can't start Geniuz, whatever the config says.
     let missing = command.is_some_and(|c| c.contains('/') && !std::path::Path::new(c).exists());
-    let installed = entry.is_some() && !missing;
+    // Nor can it with an entry that names nothing to start, which an install replaces.
+    let nothing = entry.is_some_and(|e| command.is_none() && e.get("url").is_none());
+    let installed = entry.is_some() && !missing && !nothing;
     // The same question install asks, of a copy: the config itself is only read here.
     let odd = servers_in(&mut config.clone()).err();
 

@@ -2,7 +2,7 @@
 
 Your AI starts every conversation from zero. Geniuz keeps what matters, the calls you made and the reasons behind them, on your own computer, where any AI you use can find it. It is free and MIT licensed, and it has no account or cloud.
 
-This wiki describes version 5.6.0 of Geniuz. It lives in the repo beside the code.
+This wiki describes version 5.6.1 of Geniuz. It lives in the repo beside the code.
 
 ## Where to go next
 
@@ -12,3 +12,4 @@ This wiki describes version 5.6.0 of Geniuz. It lives in the repo beside the cod
 - [What is in a folder's file](the-file.md): what the file holds, and the command that shows each part.
 - [Why it is built this way](why.md): the design decisions, and what each one costs.
 - [Glossary](glossary.md): the words Geniuz uses.
+- [When something isn't right](help.md): Claude doesn't show Geniuz, and what Setup's last page may say.

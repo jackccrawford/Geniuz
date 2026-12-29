@@ -49,25 +49,48 @@ nonisolated enum ClaudeConfig {
         return named as? [String: Any]
     }
 
-    /// Geniuz's entry among the servers: the one under its own name, or else one an
-    /// older version or a person spelled differently. `geniuz mcp install` and
-    /// `geniuz mcp status` choose the same way, so with two spellings in one file every
-    /// program reads the same entry, every time.
+    /// Whether Geniuz's entry may take the place of this one: where it starts a Geniuz on
+    /// this Mac, by any name the program has had (`clawmark` was the first), or nothing: an
+    /// empty entry, or a program that is gone. A program of another name (ssh, docker, a
+    /// script) and an address lead to a Geniuz the person chose, and stay. `geniuz mcp
+    /// install` goes by the same rule (`makes_way` in src/claude_entry.rs).
+    static func makesWay(_ entry: Any) -> Bool {
+        guard let entry = entry as? [String: Any] else { return true }
+        let command = (entry["command"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !command.isEmpty else { return entry["url"] == nil }
+        if ["geniuz", "geniuz.exe", "geniuz.bin", "clawmark", "clawmark.exe"].contains((command as NSString).lastPathComponent.lowercased()) { return true }
+        guard command.hasPrefix("/"), !FileManager.default.fileExists(atPath: command) else { return false }
+        // Gone, and not only out of reach with the drive it is on.
+        let parts = (command as NSString).pathComponents
+        guard parts.count > 2, parts[1] == "Volumes" else { return true }
+        return FileManager.default.fileExists(atPath: "/Volumes/\(parts[2])")
+    }
+
+    /// The names Geniuz's entry stands under among the servers, in any spelling, its own
+    /// first: `ours` make way for it, and `theirs` lead to a Geniuz somewhere else.
+    static func entries(in servers: [String: Any]) -> (ours: [String], theirs: [String]) {
+        let named = servers.keys.filter { $0.lowercased() == name.lowercased() }
+            .sorted { ($0 == name ? "" : $0) < ($1 == name ? "" : $1) }
+        return (named.filter { makesWay(servers[$0]!) }, named.filter { !makesWay(servers[$0]!) })
+    }
+
+    /// Geniuz's entry among the servers: one that makes way before one that leads
+    /// elsewhere, and its own name before another spelling. `geniuz mcp install`,
+    /// `geniuz mcp status` and the window choose the same way, so with two spellings in one
+    /// file every program reads the same entry, every time.
     static func entry(in servers: [String: Any]) -> [String: Any]? {
-        if let own = servers[name] as? [String: Any] { return own }
-        return servers.keys.sorted()
-            .filter { $0.lowercased() == name.lowercased() }
-            .compactMap { servers[$0] as? [String: Any] }
-            .first
+        let (ours, theirs) = entries(in: servers)
+        return (ours + theirs).lazy.compactMap { servers[$0] as? [String: Any] }.first
     }
 
     /// The settings with Geniuz's entry in them, for a file that holds `data` now (nil
     /// where there is no file yet). Nil where the file is to be left as it is: its bytes
-    /// aren't settings, or something else is where the servers are named.
+    /// aren't settings, something else is where the servers are named, or the one entry of
+    /// Geniuz's name leads to a Geniuz somewhere else.
     ///
-    /// One entry is left, under Geniuz's name, whatever other spellings were there. It
-    /// keeps what the entry had (its `env`, which names the data folder) and starts
-    /// `command`. Everything else in the file is kept.
+    /// One entry of ours is left, under Geniuz's name, whatever other spellings were there.
+    /// It keeps what the entry had (its `env`, which names the data folder) and starts
+    /// `command`. Everything else in the file is kept, an entry that leads elsewhere too.
     static func withGeniuz(command: String, in data: Data?) -> [String: Any]? {
         var settings: [String: Any] = [:]
         var named: [String: Any] = [:]
@@ -76,13 +99,13 @@ nonisolated enum ClaudeConfig {
             settings = read
             named = servers
         }
-        var entry = entry(in: named) ?? [:]
-        for key in named.keys where key.lowercased() == name.lowercased() {
-            named.removeValue(forKey: key)
-        }
+        let (ours, theirs) = entries(in: named)
+        if ours.isEmpty && !theirs.isEmpty { return nil }
+        var entry = ours.lazy.compactMap { named[$0] as? [String: Any] }.first ?? [:]
+        for key in ours { named.removeValue(forKey: key) }
         entry["command"] = command
         entry["args"] = ["mcp", "serve"]
-        named[name] = entry
+        named[theirs.contains(name) ? ours[0] : name] = entry
         settings["mcpServers"] = named
         return settings
     }

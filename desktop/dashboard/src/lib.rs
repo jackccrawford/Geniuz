@@ -255,12 +255,10 @@ struct ClaudeDesktop {
 
 /// What Claude Desktop's settings say of Geniuz: whether there is an entry for it,
 /// and the data directory that entry names, if it names one. The entry is the one
-/// called Geniuz, in any capitals; a name that only contains the word is another
-/// program's.
+/// called Geniuz, in any capitals, and one that starts a Geniuz on this computer before
+/// one that leads elsewhere; a name that only contains the word is another program's.
 fn claude_entry(config: &serde_json::Value) -> (bool, Option<String>) {
-    let entry = config.get("mcpServers").and_then(|m| m.as_object()).and_then(|servers| {
-        servers.get("Geniuz").or_else(|| servers.iter().find(|(k, _)| k.eq_ignore_ascii_case("geniuz")).map(|(_, v)| v))
-    });
+    let entry = geniuz::claude_entry::of(config, "geniuz");
     let home = entry
         .and_then(|e| e.get("env"))
         .and_then(|env| env.as_object())
@@ -2829,6 +2827,11 @@ mod tests {
         assert_eq!(
             read(r#"{"mcpServers": {"GENIUZ": {"env": {"GENIUZ_HOME": "/shout"}}, "Geniuz": {"env": {"GENIUZ_HOME": "/own"}}}}"#),
             (true, Some("/own".to_string()))
+        );
+        // One that leads to a Geniuz elsewhere doesn't stand in for the one here.
+        assert_eq!(
+            read(r#"{"mcpServers": {"Geniuz": {"command": "ssh", "env": {"GENIUZ_HOME": "/theirs"}}, "geniuz": {"command": "/x/geniuz", "env": {"GENIUZ_HOME": "/here"}}}}"#),
+            (true, Some("/here".to_string()))
         );
         // Nothing usable named: an empty value, one that is not text, no env at all.
         for env in [r#"{"GENIUZ_HOME": ""}"#, r#"{"GENIUZ_HOME": 7}"#, r#"{"OTHER": "/x"}"#, r#""not a list""#] {

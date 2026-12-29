@@ -29,9 +29,12 @@ file and the script disagree, the script is right; fix this file.
   Nothing is written under `HKLM`; there is no machine-level policy key.
 - **Post-install steps, hidden:** `icacls` grants ALL APPLICATION PACKAGES
   modify rights on the memory folder (so sandboxed Claude Desktop can open the
-  database); `geniuz mcp install --env GENIUZ_HOME=<folder>` writes the Claude
-  Desktop MCP config with the path embedded (sandboxed Claude does not inherit
-  the user's environment).
+  database); `geniuz mcp install --json --env GENIUZ_HOME=<folder>` writes the
+  Claude Desktop MCP config with the path embedded (sandboxed Claude does not
+  inherit the user's environment). Where Claude Desktop was not given Geniuz (an
+  entry of that name leads somewhere else, or its settings file can't be read),
+  the last page says so in place of the advice to restart Claude, and the setup
+  log has the whole answer.
 - **The first folder.** Then, before anything starts the dashboard, the
   installer runs `geniuz folder move-first --json` on the chosen memory folder,
   if the box for it is ticked:
